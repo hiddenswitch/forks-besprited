@@ -38,3 +38,12 @@ local f = assert(io.open('passed','w')); f:write('ok'); f:close()
 """)
     run(aseprite, "-b", "saved.aseprite", "--script", "verify.lua")
     assert (fixture / "passed").read_text() == "ok"
+    run(besprited, "-b", "original.aseprite", "--scale", "2", "--save-as", "scaled.aseprite")
+    (fixture / "verify-scale.lua").write_text("""
+local slice = app.activeSprite.slices[1]
+assert(slice.bounds == Rectangle(4,6,16,20))
+assert(slice.center == Rectangle(2,4,10,12))
+assert(slice.pivot == Point(6,8))
+assert(slice.data == 'Spellsource fixture')
+""")
+    run(aseprite, "-b", "scaled.aseprite", "--script", "verify-scale.lua")
