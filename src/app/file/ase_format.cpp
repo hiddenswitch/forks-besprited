@@ -413,10 +413,10 @@ bool AseFormat::onLoad(FileOp* fop)
 
           case ASE_FILE_CHUNK_COLOR_PROFILE:
           {
-            (void)reader.word();  //  type
-            (void)reader.word();  //  flags
-            (void)reader.dword(); //  gamma
-            reader.skip(8);
+            reader.require(16);
+            auto& profile = sprite->colorProfileBytes();
+            profile.resize(reader.remaining());
+            reader.read(profile.data(), profile.size());
             break;
           }
 
@@ -624,6 +624,12 @@ bool AseFormat::onSave(FileOp* fop)
       for (; it != end; ++it)
         ase_file_write_layers(f, &frame_header, *it);
 
+      const auto& profile = sprite->colorProfileBytes();
+      if (!profile.empty())
+      {
+        ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_COLOR_PROFILE);
+        fwrite(profile.data(), 1, profile.size(), f);
+      }
       for (const auto& slice : sprite->slices())
       {
         {

@@ -130,6 +130,9 @@ public:
   void setFrameRangeDuration(frame_t from, frame_t to, int msecs);
   void setDurationForAllFrames(int msecs);
 
+  std::vector<uint8_t>& colorProfileBytes() { return m_colorProfileBytes; }
+  const std::vector<uint8_t>& colorProfileBytes() const { return m_colorProfileBytes; }
+
   std::vector<Slice>& slices() { return m_slices; }
   const std::vector<Slice>& slices() const { return m_slices; }
 
@@ -176,6 +179,7 @@ private:
   color_t m_transparentColor;
 
   std::vector<Slice> m_slices;
+  std::vector<uint8_t> m_colorProfileBytes;
   FrameTags m_frameTags;
 
   // Disable default constructor and copying
