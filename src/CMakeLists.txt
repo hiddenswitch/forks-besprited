@@ -159,7 +159,8 @@ endif()
 
 if(EMSCRIPTEN)
   add_dependencies(besprited copy_data)
-  target_link_options(besprited PRIVATE --pre-js "${PROJECT_SOURCE_DIR}/emscripten/project-file.js"
+  target_link_options(besprited PRIVATE --shell-file "${PROJECT_SOURCE_DIR}/emscripten/editor.html"
+    --pre-js "${PROJECT_SOURCE_DIR}/emscripten/project-file.js"
     --preload-file "${CMAKE_BINARY_DIR}/bin/data@/data"
     "SHELL:-s PTHREAD_POOL_SIZE=4" "SHELL:-s ALLOW_MEMORY_GROWTH=1"
     "-sMAX_WEBGL_VERSION=2" "-sEXPORTED_RUNTIME_METHODS=cwrap"
