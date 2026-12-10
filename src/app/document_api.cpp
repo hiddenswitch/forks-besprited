@@ -80,7 +80,7 @@ void DocumentApi::setSpriteTransparentColor(Sprite* sprite, color_t maskColor)
 
 void DocumentApi::cropSprite(Sprite* sprite, const gfx::Rect& bounds)
 {
-  setSpriteSize(sprite, bounds.w, bounds.h);
+  m_transaction.execute(new cmd::SetSpriteSize(sprite, bounds.w, bounds.h, cmd::SetSpriteSize::Slices::Translate, -bounds.x, -bounds.y));
 
   app::Document* doc = static_cast<app::Document*>(sprite->document());
   std::vector<Layer*> layers;

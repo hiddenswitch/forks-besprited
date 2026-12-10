@@ -255,6 +255,7 @@ bool AseFormat::onLoad(FileOp* fop)
   // Prepare variables for layer chunks
   Layer* last_layer = sprite->folder();
   WithUserData* last_object_with_user_data = nullptr;
+  doc::Slice* lastSlice = nullptr;
   int current_level = -1;
   std::vector<ASE_Layer> layers; // In file order
   AseTilemaps tilemaps;
@@ -317,6 +318,8 @@ bool AseFormat::onLoad(FileOp* fop)
         AseReader reader(f, chunk_size - 6);
         try
         {
+          if (chunk_type != ASE_FILE_CHUNK_USER_DATA)
+            lastSlice = nullptr;
           switch (chunk_type)
           {
 
@@ -394,6 +397,13 @@ bool AseFormat::onLoad(FileOp* fop)
 
           case ASE_FILE_CHUNK_USER_DATA:
           {
+            if (lastSlice)
+            {
+              lastSlice->userData.resize(reader.remaining());
+              reader.read(lastSlice->userData.data(), lastSlice->userData.size());
+              lastSlice = nullptr;
+              break;
+            }
             UserData userData;
             ase_file_read_user_data_chunk(reader, &userData);
             if (last_object_with_user_data)
@@ -416,8 +426,37 @@ bool AseFormat::onLoad(FileOp* fop)
             tilemaps.readTileset(reader, sprite.get());
             break;
 
-          case ASE_FILE_CHUNK_SLICES:
           case ASE_FILE_CHUNK_SLICE:
+          {
+            doc::Slice slice;
+            const auto count = reader.dword();
+            slice.flags = reader.dword();
+            slice.reserved = reader.dword();
+            slice.name = reader.string();
+            const size_t keySize = 20 + ((slice.flags & 1) ? 16 : 0) + ((slice.flags & 2) ? 8 : 0);
+            if (count > reader.remaining() / keySize)
+              throw base::Exception("Truncated ASE slice keys.");
+            slice.keys.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+              doc::SliceKey k;
+              k.frame = reader.dword();
+              k.x = static_cast<int32_t>(reader.dword());
+              k.y = static_cast<int32_t>(reader.dword());
+              k.width = reader.dword();
+              k.height = reader.dword();
+              if (slice.flags & 1)
+                for (auto& value : k.center) value = reader.dword();
+              if (slice.flags & 2)
+                for (auto& value : k.pivot) value = static_cast<int32_t>(reader.dword());
+              slice.keys.push_back(k);
+            }
+            sprite->slices().push_back(std::move(slice));
+            lastSlice = &sprite->slices().back();
+            last_object_with_user_data = nullptr;
+            break;
+          }
+          case ASE_FILE_CHUNK_SLICES:
             // Not supported; neither is their user data.
             last_object_with_user_data = nullptr;
             break;
@@ -584,6 +623,34 @@ bool AseFormat::onSave(FileOp* fop)
       // Write layer chunks
       for (; it != end; ++it)
         ase_file_write_layers(f, &frame_header, *it);
+
+      for (const auto& slice : sprite->slices())
+      {
+        {
+          ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_SLICE);
+          fputl(slice.keys.size(), f);
+          fputl(slice.flags, f);
+          fputl(slice.reserved, f);
+          ase_file_write_string(f, slice.name);
+          for (const auto& k : slice.keys)
+          {
+            fputl(k.frame, f);
+            fputl(k.x, f);
+            fputl(k.y, f);
+            fputl(k.width, f);
+            fputl(k.height, f);
+            if (slice.flags & 1)
+              for (auto value : k.center) fputl(value, f);
+            if (slice.flags & 2)
+              for (auto value : k.pivot) fputl(value, f);
+          }
+        }
+        if (!slice.userData.empty())
+        {
+          ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_USER_DATA);
+          fwrite(slice.userData.data(), 1, slice.userData.size(), f);
+        }
+      }
 
       // Writer frame tags
       if (sprite->frameTags().size() > 0)

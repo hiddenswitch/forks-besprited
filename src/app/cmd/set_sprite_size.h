@@ -9,6 +9,7 @@
 
 #include "app/cmd.h"
 #include "app/cmd/with_sprite.h"
+#include "doc/slice.h"
 
 namespace app::cmd
 {
@@ -18,7 +19,8 @@ class SetSpriteSize : public Cmd,
                       public WithSprite
 {
 public:
-  SetSpriteSize(const Sprite* sprite, int newWidth, int newHeight);
+  enum class Slices { Keep, Scale, Translate };
+  SetSpriteSize(const Sprite* sprite, int newWidth, int newHeight, Slices mode = Slices::Keep, int dx = 0, int dy = 0);
 
 protected:
   void onExecute() override;
@@ -27,6 +29,8 @@ protected:
   [[nodiscard]] size_t onMemSize() const override { return sizeof(*this); }
 
 private:
+  bool m_transformSlices;
+  std::vector<doc::Slice> m_otherSlices;
   uint32_t m_oldWidth;
   uint32_t m_oldHeight;
   uint32_t m_newWidth;

@@ -381,6 +381,7 @@ Document* Document::duplicate(DuplicateType type) const
     spriteCopy->setFrameDuration(i, sourceSprite->frameDuration(i));
 
   // Copy frame tags
+  spriteCopy->slices() = sourceSprite->slices();
   for (const FrameTag* tag : sourceSprite->frameTags())
     spriteCopy->frameTags().add(new FrameTag(*tag));
 

@@ -18,6 +18,7 @@
 #include "doc/object.h"
 #include "doc/pixel_format.h"
 #include "doc/sprite_position.h"
+#include "doc/slice.h"
 #include "gfx/rect.h"
 
 #include <vector>
@@ -129,6 +130,9 @@ public:
   void setFrameRangeDuration(frame_t from, frame_t to, int msecs);
   void setDurationForAllFrames(int msecs);
 
+  std::vector<Slice>& slices() { return m_slices; }
+  const std::vector<Slice>& slices() const { return m_slices; }
+
   const FrameTags& frameTags() const { return m_frameTags; }
   FrameTags& frameTags() { return m_frameTags; }
 
@@ -171,6 +175,7 @@ private:
   // Transparent color used in indexed images
   color_t m_transparentColor;
 
+  std::vector<Slice> m_slices;
   FrameTags m_frameTags;
 
   // Disable default constructor and copying
