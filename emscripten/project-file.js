@@ -34,6 +34,34 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     return false;
   }
 
+  let operation;
+  const dispatch = path => Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}}));
+  Module.workshopFailed = message => {
+    if (!operation) return;
+    connection.postMessage({type:'operation-failed', id:operation, message});
+    operation = undefined;
+  };
+  Module.workshopPainted = () => requestAnimationFrame(() => requestAnimationFrame(() => dispatch('/tmp/workshop-capture')));
+  Module.workshopFrame = (ptr, w, h, stride) => {
+    if (!operation) return;
+    const id = operation;
+    const pixels = new Uint8ClampedArray(w*h*4);
+    for (let y = 0; y < h; y++) pixels.set(HEAPU8.subarray(ptr+y*stride, ptr+y*stride+w*4), y*w*4);
+    // The SDL RGB display's fourth byte is unused on some platforms.
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+    const output = document.createElement('canvas');
+    output.width = w; output.height = h;
+    output.getContext('2d').putImageData(new ImageData(pixels,w,h),0,0);
+    output.toBlob(async blob => {
+      try {
+        if (!blob) throw new Error('Editor screenshot failed');
+        const bytes = await blob.arrayBuffer();
+        connection.postMessage({type:'operation-frame', id, bytes}, [bytes]);
+        operation = undefined;
+      } catch (error) { Module.workshopFailed(error.message); }
+    }, 'image/png');
+  };
+
   function handleHostMessage({ data }) {
     if (!data || typeof data !== 'object') return;
     if (data.type === 'open' && ready && !opened && data.bytes instanceof ArrayBuffer) {
@@ -43,6 +71,25 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       FS.writeFile(file, new Uint8Array(data.bytes));
       opened = true;
       Module.canvas.dispatchEvent(new CustomEvent('readFile', { detail: { path: file } }));
+    } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
+      operation = data.id;
+      try {
+        if (data.action === 'capture') dispatch('/tmp/workshop-capture');
+        else if (data.action === 'paint') {
+          const points = data.pixels;
+          if (!Array.isArray(points) || !points.length || points.length > 4096) throw new Error('Invalid pixel batch');
+          const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
+          const frame = data.frame ?? -1, layer = data.layer ?? -1;
+          if (!integer(frame,-1,65535) || !integer(layer,-1,65535)) throw new Error('Invalid frame or layer');
+          const lines = points.map(({x,y,rgba}) => {
+            if (!integer(x,0,65535) || !integer(y,0,65535) || !Array.isArray(rgba) || rgba.length !== 4 ||
+                !rgba.every(n => integer(n,0,255))) throw new Error('Invalid RGBA pixel');
+            return [x,y,(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0].join(' ');
+          });
+          FS.writeFile('/tmp/workshop-paint', [frame+' '+layer+' '+lines.length,...lines].join('\n'));
+          dispatch('/tmp/workshop-paint');
+        } else throw new Error('Unknown editor operation');
+      } catch (error) { Module.workshopFailed(error.message); }
     } else if (data.type === 'saved' || data.type === 'save-failed') {
       const finish = pending.get(data.id);
       if (finish) finish(data.type === 'saved');

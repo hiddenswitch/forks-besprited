@@ -25,6 +25,18 @@ const host = `<style>*{margin:0}iframe{width:100vw;height:100vh;border:0}</style
 const iframe = document.querySelector('iframe');
 iframe.onload = () => {
   const {port1, port2} = new MessageChannel();
+  window.operation = body => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => reject(new Error("Timed out awaiting live editor")),15000);
+    function receive({data}) {
+      if (data.id !== id) return;
+      clearTimeout(timer); port1.removeEventListener("message",receive);
+      if (data.type === "operation-frame") resolve(Array.from(new Uint8Array(data.bytes)));
+      else reject(new Error(data.message));
+    }
+    port1.addEventListener("message",receive);
+    port1.postMessage({...body, type:"editor-operation", id});
+  });
   port1.onmessage = async ({data}) => {
     if (data.type === 'ready') {
       const bytes = await (await fetch('/fixture')).arrayBuffer();
@@ -115,12 +127,56 @@ async function checkBrush(browser, kind) {
   } finally { await page.close(); }
 }
 
+async function checkEditorOperations(browser) {
+  const page = await browser.newPage({viewport:{width:800,height:650}});
+  try {
+    await page.goto('http://127.0.0.1:'+server.address().port);
+    await page.waitForFunction(()=>typeof window.operation==="function");
+    const png = bytes => PNG.sync.read(Buffer.from(bytes));
+    const capture = async command => png(await page.evaluate(command=>window.operation(command),command));
+    const matches = (image,color) => {
+      let count=0;
+      for (let i=0;i<image.data.length;i+=4) if (color.every((v,c)=>image.data[i+c]===v)) count++;
+      return count;
+    };
+    await page.waitForFunction(()=>document.querySelector('iframe').contentWindow.Module?.projectFileReady);
+    let original;
+    for (let i=0;i<40;i++) {
+      try { original=await capture({action:'capture'}); if (matches(original,red)>0) break; } catch {}
+      await page.waitForTimeout(100);
+    }
+    assert(original && matches(original,red)>0,'captured native editor displays the source sprite');
+    const first=[18,212,171,255], second=[252,211,56,255];
+    for (const [idx,color] of [first,second].entries()) {
+      const pixels = Array.from({length:64},(_,i)=>({x:32+i%8,y:32+Math.floor(i/8),rgba:color}));
+      const actual = await capture({action:'paint',frame:0,layer:0,pixels});
+      const screenCount=matches(actual,color);
+      if(idx===1) assert.equal(matches(actual,first),0,'second pass replaces the first mark');
+      const onScreen=PNG.sync.read(await page.frameLocator('iframe').locator('canvas').screenshot());
+      const bytes=Buffer.from(await page.evaluate(()=>window.saved));
+      const dest=path.join(tmp,'review-'+idx+'.aseprite'), flat=dest+'.png';
+      fs.writeFileSync(dest,bytes);
+      execFileSync(aseprite,['-b',dest,'--save-as',flat]);
+      assert.equal(matches(PNG.sync.read(fs.readFileSync(flat)),color),64,'saved native file contains the exact batch');
+      assert(screenCount>=64,'native screenshot contains the edited pixels');
+      assert(matches(onScreen,color)>=64,'browser canvas contains the same edit');
+      if (process.env.BESPRITED_REVIEW_DIR) {
+        fs.mkdirSync(process.env.BESPRITED_REVIEW_DIR,{recursive:true});
+        fs.writeFileSync(path.join(process.env.BESPRITED_REVIEW_DIR,'pass-'+(idx+1)+'.png'),PNG.sync.write(actual));
+        fs.copyFileSync(dest,path.join(process.env.BESPRITED_REVIEW_DIR,'pass-'+(idx+1)+'.aseprite'));
+      }
+    }
+    console.log("Two native edit, screenshot and saved-document checks passed");
+  } finally { await page.close(); }
+}
+
 (async () => {
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   let browser;
   try {
     browser = await chromium.launch({executablePath:process.env.CHROMIUM,
       args:['--enable-unsafe-swiftshader']});
+    await checkEditorOperations(browser);
     for (const kind of ['mouse','pen','touch']) await checkBrush(browser,kind);
   } finally {
     if (browser) await browser.close();

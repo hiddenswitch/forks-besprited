@@ -48,6 +48,19 @@
 #include "ui/intern.h"
 #include "ui/ui.h"
 
+#ifdef __EMSCRIPTEN__
+#include "app/context_access.h"
+#include "app/transaction.h"
+#include "app/util/expand_cel_canvas.h"
+#include "doc/color.h"
+#include "doc/image.h"
+#include "doc/layer.h"
+#include "doc/primitives.h"
+#include "filters/tiled_mode.h"
+#include <emscripten.h>
+#include <fstream>
+#endif
+
 #include <algorithm>
 #include <list>
 #include <vector>
@@ -387,6 +400,78 @@ void defer_invalid_rect(const gfx::Rect& rc)
   defered_invalid_region.createUnion(defered_invalid_region, gfx::Region(rc));
 }
 
+#ifdef __EMSCRIPTEN__
+// Enter through the normal UI event queue so paints share the editor's undo history.
+static void handleWorkshopEdit(UIContext* ctx, bool capture)
+{
+  try
+  {
+    auto* document = ctx->activeDocument();
+    if (!document || document->filename() != "/tmp/project.aseprite")
+      throw std::runtime_error("Activate the project document in Besprited.");
+    if (capture)
+    {
+      auto* surface = main_display->getSurface();
+      she::SurfaceLock lock(surface);
+      const int w = surface->width(), h = surface->height();
+      if (w < 1 || h < 2 || size_t(w) * h > 16777216)
+        throw std::runtime_error("Editor viewport is unavailable or exceeds 16 megapixels.");
+      MAIN_THREAD_EM_ASM({
+        Module.workshopFrame($0, $1, $2, $3);
+      }, surface->getData(0, 0), w, h, surface->getData(0, 1) - surface->getData(0, 0));
+      return;
+    }
+    std::ifstream input("/tmp/workshop-paint");
+    int frame, layerIndex, count;
+    if (!(input >> frame >> layerIndex >> count) || count < 1 || count > 4096)
+      throw std::runtime_error("Invalid pixel batch.");
+    {
+      ContextWriter writer(ctx, 500);
+      auto* sprite = writer.sprite();
+      auto* layer = layerIndex < 0 ? writer.layer() : sprite->indexToLayer(doc::LayerIndex(layerIndex));
+      if (frame < 0) frame = writer.frame();
+      if (frame >= sprite->totalFrames() || !layer || !layer->isImage() || !layer->isVisible() || !layer->isEditable())
+        throw std::runtime_error("Choose a visible, unlocked image layer and an existing frame.");
+      if (sprite->pixelFormat() != doc::IMAGE_RGB)
+        throw std::runtime_error("RGBA painting requires an RGB sprite.");
+      struct Pixel { int x, y; doc::color_t color; };
+      std::vector<Pixel> pixels;
+      gfx::Region region;
+      for (int i = 0; i < count; ++i)
+      {
+        Pixel pixel;
+        if (!(input >> pixel.x >> pixel.y >> pixel.color) || pixel.x < 0 || pixel.y < 0 ||
+            pixel.x >= sprite->width() || pixel.y >= sprite->height())
+          throw std::runtime_error("A pixel is outside the sprite.");
+        region |= gfx::Region(gfx::Rect(pixel.x, pixel.y, 1, 1));
+        pixels.push_back(pixel);
+      }
+      auto site = *writer.site();
+      site.layer(layer);
+      site.frame(frame);
+      Transaction tx(ctx, "Workshop pixel edit");
+      ExpandCelCanvas cel(site, layer, filters::TiledMode::NONE, tx, ExpandCelCanvas::NeedsSource);
+      cel.validateDestCanvas(region);
+      for (const auto& p : pixels)
+        put_pixel(cel.getDestCanvas(), p.x-cel.getCel()->x(), p.y-cel.getCel()->y(), p.color);
+      cel.commit();
+      tx.commit();
+      document->notifySpritePixelsModified(sprite, region, frame);
+      if (auto* editor = ctx->activeEditor()) { editor->setFrame(frame); editor->setLayer(layer); }
+    }
+    ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    if (document->isModified()) throw std::runtime_error("Could not save the edited document.");
+    manager->invalidate();
+    manager->flushRedraw();
+    MAIN_THREAD_EM_ASM({ Module.workshopPainted(); });
+  }
+  catch (const std::exception& e)
+  {
+    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+  }
+}
+#endif
+
 // Manager event handler.
 bool CustomizedGuiManager::onProcessMessage(Message* msg)
 {
@@ -414,6 +499,13 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
 
     for (const auto& fn : files)
     {
+#ifdef __EMSCRIPTEN__
+      if (fn == "/tmp/workshop-paint" || fn == "/tmp/workshop-capture")
+      {
+        handleWorkshopEdit(ctx, fn == "/tmp/workshop-capture");
+        continue;
+      }
+#endif
       // If the document is already open, select it.
       Document* doc = static_cast<Document*>(ctx->documents().getByFileName(fn));
       if (doc)
