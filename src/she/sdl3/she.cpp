@@ -1104,6 +1104,21 @@ public:
         continue;
 
       case SDL_EVENT_MOUSE_WHEEL:
+#ifdef __EMSCRIPTEN__
+        if (sdlEvent.wheel.integer_x == 0 && sdlEvent.wheel.integer_y == 0)
+          continue;
+        event.setType(Event::MouseWheel);
+        event.setModifiers(getSheModifiers());
+        {
+          float x, y;
+          SDL_GetMouseState(&x, &y);
+          event.setPosition(toSurfacePoint(x, y));
+        }
+        event.setWheelDelta({-sdlEvent.wheel.integer_x, -sdlEvent.wheel.integer_y});
+        event.setPreciseWheel(false);
+        event.setPointerType(PointerType::Mouse);
+        return;
+#else
         event.setType(Event::MouseWheel);
         event.setModifiers(getSheModifiers());
         {
@@ -1137,6 +1152,7 @@ public:
           event.setPointerType(PointerType::Mouse);
         }
         return;
+#endif
 
 #if SDL_MAJOR_VERSION > 3 || (SDL_MAJOR_VERSION == 3 && SDL_MINOR_VERSION >= 4)
       case SDL_EVENT_PINCH_UPDATE:

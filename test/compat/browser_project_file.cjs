@@ -27,7 +27,18 @@ function editor() {
   const window = { parent, addEventListener: (_, fn) => { connect = fn; } };
   const port = { postMessage: m => events.push(m) };
   const Module = { canvas: { dispatchEvent: e => events.push(e) } };
-  const context = { parent, window, location: { origin }, Module, ArrayBuffer, Uint8Array, DataView, setTimeout, clearTimeout,
+  const context = { parent, window, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
+    requestAnimationFrame: fn => fn(),
+    ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ putImageData() {} }),
+        toBlob: cb => cb({ arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer }),
+      }),
+    },
+    HEAPU8: new Uint8Array(64),
     CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
     FS: { writeFile: (path,data) => files.set(path, data), readFile: path => files.get(path) } };
   vm.runInNewContext(fs.readFileSync(resolve(__dirname, "../../emscripten/project-file.js"), "utf8"), context);
@@ -63,3 +74,56 @@ for (const [chunkType, command] of [[0x2007, "save"], [0x2023, "save-copy"]]) {
     assert.deepEqual(new Uint8Array(retry.bytes), new Uint8Array(data));
   });
 }
+
+test("Editor operations dispatch capture, paint, undo, redo, and save", async () => {
+  const e = editor();
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  assert.equal(e.events.pop().type, "ready");
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007) } });
+  assert.equal(e.events.pop().type, "readFile");
+
+  e.port.onmessage({ data: { type: "editor-operation", id: "op-cap", action: "capture" } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
+  e.Module.workshopFrame(0, 2, 2, 8);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(
+    { type: e.events.at(-1).type, id: e.events.at(-1).id },
+    { type: "operation-frame", id: "op-cap" }
+  );
+  e.events.length = 0;
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-paint",
+      action: "paint",
+      frame: 0,
+      layer: 0,
+      pixels: [{ x: 1, y: 2, rgba: [10, 20, 30, 255] }],
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  e.Module.workshopPainted();
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
+  e.Module.workshopFrame(0, 2, 2, 8);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(e.events.pop().id, "op-paint");
+
+  for (const [id, payload, expectedCmd] of [
+    ["op-undo", { action: "undo", steps: 2 }, "undo 2"],
+    ["op-redo", { action: "redo", steps: 1 }, "redo 1"],
+    ["op-save", { action: "save" }, "save 1"],
+  ]) {
+    e.port.onmessage({ data: { type: "editor-operation", id, ...payload } });
+    const dispatched = e.events.pop();
+    assert.equal(dispatched.type, "readFile");
+    assert.equal(dispatched.detail.path, "/tmp/workshop-command");
+    assert.equal(e.files.get("/tmp/workshop-command"), expectedCmd);
+    e.Module.workshopPainted();
+    assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
+    e.Module.workshopFrame(0, 2, 2, 8);
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(e.events.pop().id, id);
+  }
+});

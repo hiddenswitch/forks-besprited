@@ -1,0 +1,730 @@
+#!/usr/bin/env node
+// Benchmark & UI crispness harness for Besprited browser editor:
+//   node test/compat/browser_pan_benchmark.cjs <web-bin-dir> <artifact-out-dir> [label]
+//
+// Exercises an isolated 16-layer 1280x720 .aseprite document (never touching any active user session):
+//   1. Panning at 1x (100%) with realistic coalesced high-rate pointermove batches
+//   2. Panning at 4x (400%) and 8x (800%) with Pixel Grid enabled
+//   3. Panning at 4x while concurrent MCP paint + capture operations run over MessageChannel
+//   4. Backing-resolution, CSS image-rendering, and screenshot crispness audit across DPR 1, 1.25, 1.5, 2.0
+
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+
+const extraModules = path.resolve(__dirname, "../../../besprited-mcp/node_modules");
+if (fs.existsSync(extraModules) && !module.paths.includes(extraModules)) {
+  module.paths.push(extraModules);
+}
+
+const { chromium } = require("playwright-core");
+const { PNG } = require("pngjs");
+
+const webDir = path.resolve(
+  process.argv[2] || "/home/administrator/.cache/besprited/v1.26.12-spellsource.4"
+);
+const outDir = path.resolve(
+  process.argv[3] || path.resolve(__dirname, "../../../bench-artifacts/before")
+);
+const label = process.argv[4] || path.basename(outDir);
+const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
+const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
+
+function generateLayered1280x720Fixture(tmpDir) {
+  const asePath = path.join(tmpDir, "riviera_bench_1280x720_16layers.aseprite");
+  const luaPath = path.join(tmpDir, "gen_1280x720.lua");
+
+  // 16 layers at 1280x720 with transparent regions (exposing checkered bg),
+  // semi-transparent lighting/shadow layers, fine 1px pixel-art patterns, and high-frequency detail
+  // so every pan step changes the center pixel signature deterministically.
+  const lua = `
+local W, H = 1280, 720
+local spr = Sprite(W, H, ColorMode.RGB)
+local pal = Palette(64)
+for i = 0, 63 do
+  pal:setColor(i, Color{
+    r = (i * 41 + 19) % 256,
+    g = (i * 73 + 53) % 256,
+    b = (i * 109 + 97) % 256,
+    a = 255
+  })
+end
+spr:setPalette(pal)
+
+local baseLayer = spr.layers[1]
+baseLayer.name = "01_sky_backdrop"
+
+local layerSpecs = {
+  { name = "01_sky_backdrop",     opacity = 255, step = 3,  bandY0 = 0,   bandY1 = 520 },
+  { name = "02_distant_hills",    opacity = 255, step = 5,  bandY0 = 120, bandY1 = 620 },
+  { name = "03_sea_reflection",   opacity = 220, step = 4,  bandY0 = 240, bandY1 = 720 },
+  { name = "04_promenade_tiles",  opacity = 255, step = 2,  bandY0 = 320, bandY1 = 720 },
+  { name = "05_building_facades", opacity = 255, step = 6,  bandY0 = 60,  bandY1 = 600 },
+  { name = "06_window_frames",    opacity = 255, step = 7,  bandY0 = 80,  bandY1 = 580 },
+  { name = "07_awnings_stripes",  opacity = 255, step = 3,  bandY0 = 180, bandY1 = 540 },
+  { name = "08_AmbientOcclusion", opacity = 128, step = 4,  bandY0 = 60,  bandY1 = 700 },
+  { name = "09_cafe_tables",      opacity = 255, step = 8,  bandY0 = 360, bandY1 = 700 },
+  { name = "10_umbrellas",        opacity = 255, step = 9,  bandY0 = 260, bandY1 = 640 },
+  { name = "11_foliage_palms",    opacity = 255, step = 5,  bandY0 = 20,  bandY1 = 520 },
+  { name = "12_characters_idle",  opacity = 255, step = 11, bandY0 = 300, bandY1 = 680 },
+  { name = "13_props_dishes",     opacity = 255, step = 7,  bandY0 = 340, bandY1 = 680 },
+  { name = "14_warm_sunlight",    opacity = 96,  step = 5,  bandY0 = 0,   bandY1 = 720 },
+  { name = "15_rim_highlights",   opacity = 180, step = 6,  bandY0 = 40,  bandY1 = 700 },
+  { name = "16_ui_markers_1px",   opacity = 255, step = 4,  bandY0 = 0,   bandY1 = 720 },
+}
+
+for idx = 1, #layerSpecs do
+  local spec = layerSpecs[idx]
+  local layer = idx == 1 and baseLayer or spr:newLayer()
+  layer.name = spec.name
+  layer.opacity = spec.opacity
+  local img = Image(W, H, ColorMode.RGB)
+  local rBase = (idx * 47 + 23) % 230 + 20
+  local gBase = (idx * 83 + 61) % 230 + 20
+  local bBase = (idx * 131 + 17) % 230 + 20
+  local step = spec.step
+  for y = spec.bandY0, spec.bandY1 - 1 do
+    local ty = math.floor(y / 8)
+    local py = y % 8
+    for x = 0, W - 1 do
+      local tx = math.floor(x / 8)
+      local px = x % 8
+      -- Leave ~30% transparent tiles so checkered bg & multi-layer alpha compositing are both exercised
+      local tileHash = (tx * 7 + ty * 13 + idx * 5) % (step + 3)
+      if tileHash < step then
+        local isBorder = (px == 0 or py == 0)
+        local isAccent = (px == 4 and py == 4)
+        local shade = isBorder and -28 or (isAccent and 32 or (((tx + ty) % 2) * 12))
+        local r = math.max(0, math.min(255, rBase + shade))
+        local g = math.max(0, math.min(255, gBase + shade))
+        local b = math.max(0, math.min(255, bBase + shade))
+        local a = (tileHash == 0 and idx % 2 == 0) and 168 or spec.opacity
+        img:drawPixel(x, y, app.pixelColor.rgba(r, g, b, a))
+      end
+    end
+  end
+  spr:newCel(layer, 1, img, Point(0, 0))
+end
+
+spr:saveCopyAs(${JSON.stringify(asePath)})
+`;
+  fs.writeFileSync(luaPath, lua);
+  execFileSync(aseprite, ["-b", "--script", luaPath]);
+  return fs.readFileSync(asePath);
+}
+
+function stats(values) {
+  if (!values.length) {
+    return { count: 0, mean: 0, median: 0, p95: 0, max: 0, min: 0 };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const pick = (q) => sorted[Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1)))];
+  return {
+    count: sorted.length,
+    min: Number(sorted[0].toFixed(2)),
+    mean: Number((sum / sorted.length).toFixed(2)),
+    median: Number(pick(0.5).toFixed(2)),
+    p95: Number(pick(0.95).toFixed(2)),
+    max: Number(sorted[sorted.length - 1].toFixed(2)),
+  };
+}
+
+function cropUpscaledNearest(png, x0, y0, w, h, zoom = 4) {
+  const cx0 = Math.max(0, Math.min(png.width - 1, Math.round(x0)));
+  const cy0 = Math.max(0, Math.min(png.height - 1, Math.round(y0)));
+  const cw = Math.max(1, Math.min(png.width - cx0, Math.round(w)));
+  const ch = Math.max(1, Math.min(png.height - cy0, Math.round(h)));
+  const out = new PNG({ width: cw * zoom, height: ch * zoom });
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const si = ((cy0 + y) * png.width + (cx0 + x)) * 4;
+      for (let dy = 0; dy < zoom; dy++) {
+        for (let dx = 0; dx < zoom; dx++) {
+          const di = ((y * zoom + dy) * out.width + (x * zoom + dx)) * 4;
+          out.data[di] = png.data[si];
+          out.data[di + 1] = png.data[si + 1];
+          out.data[di + 2] = png.data[si + 2];
+          out.data[di + 3] = png.data[si + 3];
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const hostHtml = () => `<!doctype html>
+<meta charset="utf-8">
+<style>*{margin:0}html,body,iframe{width:100vw;height:100vh;border:0;overflow:hidden;display:block;background:#202020}</style>
+<iframe id="editor" src="/besprited.html"></iframe>
+<script>
+const iframe = document.getElementById("editor");
+window.__ready = false;
+window.__opened = false;
+let opSeq = 0;
+iframe.addEventListener("load", () => {
+  const { port1, port2 } = new MessageChannel();
+  window.__port = port1;
+  window.__runOperation = (payload) => new Promise((resolve, reject) => {
+    const id = "bench-op-" + (++opSeq);
+    const timer = setTimeout(() => reject(new Error("Operation timeout: " + id)), 60000);
+    function onMsg({ data }) {
+      if (!data || data.id !== id) return;
+      clearTimeout(timer);
+      port1.removeEventListener("message", onMsg);
+      if (data.type === "operation-frame" || data.type === "operation-ack") {
+        resolve(data);
+      } else {
+        reject(new Error(data.message || ("Unexpected: " + data.type)));
+      }
+    }
+    port1.addEventListener("message", onMsg);
+    port1.postMessage({ ...payload, type: "editor-operation", id });
+  });
+  port1.onmessage = async ({ data }) => {
+    if (!data) return;
+    if (data.type === "save" || data.type === "save-copy") {
+      port1.postMessage({ type: "saved", id: data.id });
+      return;
+    }
+    if (data.type === "ready") {
+      window.__ready = true;
+      const bytes = await (await fetch("/fixture.aseprite")).arrayBuffer();
+      port1.postMessage({ type: "open", name: "riviera_1280x720.aseprite", bytes }, [bytes]);
+      for (let attempt = 0; attempt < 100; attempt++) {
+        await new Promise((r) => setTimeout(r, 100));
+        try {
+          await window.__runOperation({ action: "capture" });
+          window.__opened = true;
+          break;
+        } catch (err) {
+          window.__lastOpenErr = String(err);
+        }
+      }
+    }
+  };
+  iframe.contentWindow.postMessage({ type: "besprited:connect" }, location.origin, [port2]);
+});
+</script>`;
+
+function startServer(fixtureBytes) {
+  const mimeByExt = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".data": "application/octet-stream",
+  };
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    res.setHeader("Cache-Control", "no-store");
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(hostHtml());
+      return;
+    }
+    if (urlPath === "/fixture.aseprite") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(fixtureBytes);
+      return;
+    }
+    const clean = path.basename(urlPath);
+    const filePath = path.join(webDir, clean);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": mimeByExt[path.extname(clean)] || "application/octet-stream",
+    });
+    fs.createReadStream(filePath).pipe(res);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({ server, baseUrl: `http://127.0.0.1:${server.address().port}` });
+    });
+  });
+}
+
+// Injects lightweight WebGL presentation instrumentation into the iframe window
+// so we measure exact SDL_RenderPresent (gl.drawArrays) timestamps and pixel-shift latencies.
+function webglProbeInitScript() {
+  if (window === window.top) return;
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  window.__glStats = {
+    measuring: false,
+    presents: [],
+    pendingInputAt: null,
+    lastSig: 0,
+    inputLatencies: [],
+    pixelShifts: 0,
+  };
+  HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+    if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+      attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
+    }
+    const ctx = origGetContext.call(this, type, attrs);
+    if (ctx && !ctx.__bespritedWrapped && (type === "webgl" || type === "webgl2" || type === "experimental-webgl")) {
+      ctx.__bespritedWrapped = true;
+      const origDrawArrays = ctx.drawArrays.bind(ctx);
+      const probeBuf = new Uint8Array(64 * 4);
+      const computeSig = () => {
+        const w = ctx.drawingBufferWidth;
+        const h = ctx.drawingBufferHeight;
+        if (w < 80 || h < 80) return 0;
+        ctx.readPixels((w >> 1) - 32, h >> 1, 64, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf);
+        let h32 = 2166136261;
+        for (let i = 0; i < probeBuf.length; i++) {
+          h32 ^= probeBuf[i];
+          h32 = Math.imul(h32, 16777619);
+        }
+        return h32 >>> 0;
+      };
+      ctx.drawArrays = function (mode, first, count) {
+        const ret = origDrawArrays(mode, first, count);
+        const st = window.__glStats;
+        if (st.measuring) {
+          const now = performance.now();
+          st.presents.push(now);
+          const sig = computeSig();
+          if (sig !== st.lastSig) {
+            st.pixelShifts++;
+            st.lastSig = sig;
+            if (st.pendingInputAt !== null) {
+              st.inputLatencies.push(now - st.pendingInputAt);
+              st.pendingInputAt = null;
+            }
+          }
+        }
+        return ret;
+      };
+      window.__readCenterSig = computeSig;
+    }
+    return ctx;
+  };
+}
+
+async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3 } = {}) {
+  return await frame.evaluate(
+    async ({ frames, coalescedPerFrame, stepX, stepY }) => {
+      const canvas = document.getElementById("canvas");
+      const rect = canvas.getBoundingClientRect();
+      const startX = Math.round(rect.left + rect.width * 0.52);
+      const startY = Math.round(rect.top + rect.height * 0.50);
+
+      const waitRaf = () => new Promise((r) => requestAnimationFrame(r));
+      const dispatchMouse = (type, x, y, buttons, button = 1) => {
+        canvas.dispatchEvent(
+          new MouseEvent(type, {
+            clientX: x,
+            clientY: y,
+            button,
+            buttons,
+            bubbles: true,
+            cancelable: true,
+            view: window,
+          })
+        );
+      };
+      const dispatchCoalescedPointerMove = (samples, buttons = 4) => {
+        const make = (pt) =>
+          new PointerEvent("pointermove", {
+            clientX: pt.x,
+            clientY: pt.y,
+            button: -1,
+            buttons,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+            bubbles: true,
+            cancelable: true,
+            view: window,
+          });
+        const ev = make(samples[samples.length - 1]);
+        Object.defineProperty(ev, "getCoalescedEvents", {
+          value: () => samples.map(make),
+        });
+        canvas.dispatchEvent(ev);
+      };
+
+      // Position mouse in editor center & start middle-button drag pan
+      dispatchMouse("mousemove", startX, startY, 0, 0);
+      await waitRaf();
+      await waitRaf();
+
+      const st = window.__glStats;
+      st.presents = [];
+      st.inputLatencies = [];
+      st.pixelShifts = 0;
+      st.lastSig = window.__readCenterSig ? window.__readCenterSig() : 0;
+      st.pendingInputAt = null;
+
+      canvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          clientX: startX,
+          clientY: startY,
+          button: 1,
+          buttons: 4,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          bubbles: true,
+          cancelable: true,
+          view: window,
+        })
+      );
+      dispatchMouse("mousedown", startX, startY, 4, 1);
+      await waitRaf();
+
+      st.measuring = true;
+      const t0 = performance.now();
+      const rafTimestamps = [];
+      let curX = startX;
+      let curY = startY;
+
+      for (let f = 0; f < frames; f++) {
+        const dir = f % 30 < 15 ? -1 : 1;
+        const samples = [];
+        for (let s = 1; s <= coalescedPerFrame; s++) {
+          samples.push({
+            x: curX + dir * ((stepX * s) / coalescedPerFrame),
+            y: curY + dir * ((stepY * s) / coalescedPerFrame),
+          });
+        }
+        curX = Math.round(samples[samples.length - 1].x);
+        curY = Math.round(samples[samples.length - 1].y);
+
+        if (st.pendingInputAt === null) {
+          st.pendingInputAt = performance.now();
+        }
+        dispatchCoalescedPointerMove(samples, 4);
+        dispatchMouse("mousemove", curX, curY, 4, 1);
+
+        // Also simulate mid-frame high-rate mouse polling wakeup (4ms later)
+        await new Promise((r) => setTimeout(r, 4));
+        const midX = curX + dir;
+        dispatchCoalescedPointerMove([{ x: midX, y: curY }], 4);
+        dispatchMouse("mousemove", midX, curY, 4, 1);
+        curX = midX;
+
+        const rafNow = await waitRaf();
+        rafTimestamps.push(rafNow);
+      }
+
+      // Allow final queued frame to present
+      await waitRaf();
+      await waitRaf();
+      const totalElapsedMs = performance.now() - t0;
+      st.measuring = false;
+
+      dispatchMouse("mouseup", curX, curY, 0, 1);
+      canvas.dispatchEvent(
+        new PointerEvent("pointerup", {
+          clientX: curX,
+          clientY: curY,
+          button: 1,
+          buttons: 0,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          bubbles: true,
+          cancelable: true,
+          view: window,
+        })
+      );
+
+      const presentDeltas = [];
+      for (let i = 1; i < st.presents.length; i++) {
+        presentDeltas.push(st.presents[i] - st.presents[i - 1]);
+      }
+      const rafDeltas = [];
+      for (let i = 1; i < rafTimestamps.length; i++) {
+        rafDeltas.push(rafTimestamps[i] - rafTimestamps[i - 1]);
+      }
+
+      return {
+        dispatchedFrames: frames,
+        totalElapsedMs: Number(totalElapsedMs.toFixed(2)),
+        presentedFrames: st.presents.length,
+        pixelShifts: st.pixelShifts,
+        effectivePresentedFps: Number(((st.pixelShifts * 1000) / totalElapsedMs).toFixed(2)),
+        presentDeltas,
+        rafDeltas,
+        inputLatencies: st.inputLatencies,
+      };
+    },
+    { frames, coalescedPerFrame, stepX, stepY }
+  );
+}
+
+async function runPerformanceBenchmarks(browser, baseUrl) {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    deviceScaleFactor: 1,
+  });
+  await context.addInitScript(webglProbeInitScript);
+  const page = await context.newPage();
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__opened === true, null, { timeout: 30000 });
+    await page.waitForTimeout(400);
+
+    const frame = page.frames().find((f) => f.url().includes("/besprited.html"));
+    assert.ok(frame, "Found besprited iframe");
+    const canvas = frame.locator("#canvas");
+    await canvas.focus();
+
+    // Ensure 100% zoom (1x) and centered sprite
+    await page.keyboard.press("1");
+    await page.keyboard.press("Shift+C");
+    await page.waitForTimeout(250);
+
+    // Warmup 10-frame pan
+    await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 4, stepY: 2 });
+    await page.waitForTimeout(200);
+
+    // 1. Pan at 1x (100%)
+    const pan1xRaw = await runPanSequence(frame, {
+      frames: 60,
+      coalescedPerFrame: 6,
+      stepX: 6,
+      stepY: 4,
+    });
+
+    // Enable Pixel Grid (Alt+Shift+G) and zoom to 400% (key '3')
+    await canvas.focus();
+    await page.keyboard.press("Alt+Shift+G");
+    await page.keyboard.press("3");
+    await page.keyboard.press("Shift+C");
+    await page.waitForTimeout(250);
+
+    // 2. Pan at 4x (400%) with Pixel Grid enabled
+    const pan4xRaw = await runPanSequence(frame, {
+      frames: 60,
+      coalescedPerFrame: 6,
+      stepX: 8,
+      stepY: 5,
+    });
+
+    // Zoom to 800% (key '4') with Pixel Grid enabled
+    await canvas.focus();
+    await page.keyboard.press("4");
+    await page.keyboard.press("Shift+C");
+    await page.waitForTimeout(250);
+
+    // 3. Pan at 8x (800%) with Pixel Grid enabled
+    const pan8xRaw = await runPanSequence(frame, {
+      frames: 60,
+      coalescedPerFrame: 6,
+      stepX: 10,
+      stepY: 6,
+    });
+
+    // 4. Pan at 4x concurrently with live MCP paint + capture operations
+    await canvas.focus();
+    await page.keyboard.press("3");
+    await page.keyboard.press("Shift+C");
+    await page.waitForTimeout(200);
+
+    const mcpTrafficPromise = page.evaluate(async () => {
+      const mcpLatencies = [];
+      for (let i = 0; i < 4; i++) {
+        const t0 = performance.now();
+        await window.__runOperation({
+          action: "paint",
+          pixels: [
+            { x: 600 + i * 3, y: 340 + i * 2, rgba: [250, 80, 220, 255] },
+            { x: 601 + i * 3, y: 340 + i * 2, rgba: [250, 80, 220, 255] },
+          ],
+        });
+        mcpLatencies.push(performance.now() - t0);
+        await new Promise((r) => setTimeout(r, 35));
+        const t1 = performance.now();
+        await window.__runOperation({ action: "capture" });
+        mcpLatencies.push(performance.now() - t1);
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      return mcpLatencies;
+    });
+
+    const [panDuringMcpRaw, mcpLatencies] = await Promise.all([
+      runPanSequence(frame, { frames: 60, coalescedPerFrame: 6, stepX: 8, stepY: 5 }),
+      mcpTrafficPromise,
+    ]);
+
+    const summarize = (raw) => ({
+      dispatchedFrames: raw.dispatchedFrames,
+      presentedFrames: raw.presentedFrames,
+      pixelShifts: raw.pixelShifts,
+      totalElapsedMs: raw.totalElapsedMs,
+      effectivePresentedFps: raw.effectivePresentedFps,
+      presentFrameTimeMs: stats(raw.presentDeltas),
+      rafIntervalMs: stats(raw.rafDeltas),
+      inputToPresentLatencyMs: stats(raw.inputLatencies),
+    });
+
+    return {
+      pan1x: summarize(pan1xRaw),
+      pan4xGrid: summarize(pan4xRaw),
+      pan8xGrid: summarize(pan8xRaw),
+      pan4xDuringMcp: {
+        ...summarize(panDuringMcpRaw),
+        mcpRoundTripMs: stats(mcpLatencies),
+      },
+    };
+  } finally {
+    await context.close();
+  }
+}
+
+async function runCrispnessAudit(browser, baseUrl) {
+  const dprs = [1, 1.25, 1.5, 2];
+  const results = {};
+
+  for (const dpr of dprs) {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor: dpr,
+    });
+    const page = await context.newPage();
+    try {
+      await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => window.__opened === true, null, { timeout: 30000 });
+      await page.waitForTimeout(350);
+
+      const frame = page.frames().find((f) => f.url().includes("/besprited.html"));
+      assert.ok(frame, "Found besprited iframe");
+      const canvas = frame.locator("#canvas");
+      await canvas.focus();
+
+      // Enable Pixel Grid and zoom to 800% so UI fonts, icons, AND pixel grid are all visible in one crispness shot
+      await page.keyboard.press("Alt+Shift+G");
+      await page.keyboard.press("4");
+      await page.keyboard.press("Shift+C");
+      await page.waitForTimeout(300);
+
+      const metrics = await frame.evaluate(() => {
+        const c = document.getElementById("canvas");
+        const r = c.getBoundingClientRect();
+        const cs = getComputedStyle(c);
+        const gl = c.getContext("webgl2") || c.getContext("webgl");
+        return {
+          devicePixelRatio: window.devicePixelRatio,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          cssWidth: Number(r.width.toFixed(4)),
+          cssHeight: Number(r.height.toFixed(4)),
+          expectedBackingWidth: Number((r.width * window.devicePixelRatio).toFixed(4)),
+          expectedBackingHeight: Number((r.height * window.devicePixelRatio).toFixed(4)),
+          canvasWidth: c.width,
+          canvasHeight: c.height,
+          drawingBufferWidth: gl ? gl.drawingBufferWidth : c.width,
+          drawingBufferHeight: gl ? gl.drawingBufferHeight : c.height,
+          backingToExpectedRatioX: Number((c.width / (r.width * window.devicePixelRatio)).toFixed(4)),
+          backingToExpectedRatioY: Number((c.height / (r.height * window.devicePixelRatio)).toFixed(4)),
+          fractionalResidualX: Number(Math.abs(c.width - r.width * window.devicePixelRatio).toFixed(4)),
+          fractionalResidualY: Number(Math.abs(c.height - r.height * window.devicePixelRatio).toFixed(4)),
+          imageRendering: cs.imageRendering,
+        };
+      });
+
+      const dprTag = String(dpr).replace(".", "_");
+      const shotBuf = await canvas.screenshot({ timeout: 10000 });
+      const shotPath = path.join(outDir, `ui_8x_grid_dpr_${dprTag}.png`);
+      fs.writeFileSync(shotPath, shotBuf);
+
+      const png = PNG.sync.read(shotBuf);
+      // Save 4x nearest-neighbor inspection crops:
+      //   1. Top-left menu bar + tabs + bitmap font glyphs
+      //   2. Right-side tool icons
+      //   3. Center 800% sprite pixels + 1px pixel grid + checkered transparency
+      const menuCrop = cropUpscaledNearest(png, 0, 0, Math.round(280 * dpr), Math.round(90 * dpr), 3);
+      const menuCropPath = path.join(outDir, `crop_menu_font_dpr_${dprTag}.png`);
+      fs.writeFileSync(menuCropPath, PNG.sync.write(menuCrop));
+
+      const gridCrop = cropUpscaledNearest(
+        png,
+        Math.round(png.width * 0.46),
+        Math.round(png.height * 0.42),
+        Math.round(140 * dpr),
+        Math.round(110 * dpr),
+        3
+      );
+      const gridCropPath = path.join(outDir, `crop_pixel_grid_dpr_${dprTag}.png`);
+      fs.writeFileSync(gridCropPath, PNG.sync.write(gridCrop));
+
+      results[`dpr_${dpr}`] = {
+        ...metrics,
+        screenshotWidth: png.width,
+        screenshotHeight: png.height,
+        files: {
+          full: shotPath,
+          menuFontCrop: menuCropPath,
+          pixelGridCrop: gridCropPath,
+        },
+      };
+    } finally {
+      await context.close();
+    }
+  }
+  return results;
+}
+
+async function main() {
+  fs.mkdirSync(outDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-pan-bench-"));
+  let serverInfo;
+  let browser;
+  try {
+    console.log(`[bench:${label}] Generating 16-layer 1280x720 fixture in ${tmpDir}...`);
+    const fixtureBytes = generateLayered1280x720Fixture(tmpDir);
+    console.log(`[bench:${label}] Fixture size: ${fixtureBytes.length} bytes; serving ${webDir}`);
+
+    serverInfo = await startServer(fixtureBytes);
+    browser = await chromium.launch({
+      executablePath: chromeExecutable,
+      headless: true,
+      args: [
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
+        "--no-sandbox",
+      ],
+    });
+
+    console.log(`[bench:${label}] Running panning performance & input-latency benchmarks...`);
+    const performance = await runPerformanceBenchmarks(browser, serverInfo.baseUrl);
+
+    console.log(`[bench:${label}] Running DPR (1, 1.25, 1.5, 2) crispness & screenshot audit...`);
+    const crispness = await runCrispnessAudit(browser, serverInfo.baseUrl);
+
+    const report = {
+      label,
+      webDir,
+      timestamp: new Date().toISOString(),
+      document: { width: 1280, height: 720, layers: 16, bytes: fixtureBytes.length },
+      performance,
+      crispness,
+    };
+
+    const reportPath = path.join(outDir, "report.json");
+    fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    if (browser) await browser.close();
+    if (serverInfo) serverInfo.server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

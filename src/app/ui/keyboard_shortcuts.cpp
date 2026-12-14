@@ -71,6 +71,9 @@ const char* get_shortcut(tinyxml2::XMLElement* elem)
 #elif defined __APPLE__
   if (!shortcut)
     shortcut = elem->Attribute("mac");
+#elif defined __EMSCRIPTEN__
+  if (!shortcut)
+    shortcut = elem->Attribute("web");
 #else
   if (!shortcut)
     shortcut = elem->Attribute("linux");
