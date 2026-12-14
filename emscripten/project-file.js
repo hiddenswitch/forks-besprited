@@ -88,6 +88,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
           });
           FS.writeFile('/tmp/workshop-paint', [frame+' '+layer+' '+lines.length,...lines].join('\n'));
           dispatch('/tmp/workshop-paint');
+        } else if (data.action === 'undo' || data.action === 'redo' || data.action === 'save') {
+          const steps = data.action === 'save' ? 1 : (data.steps ?? 1);
+          if (!Number.isInteger(steps) || steps < 1 || steps > 32) throw new Error('Invalid undo or redo step count');
+          FS.writeFile('/tmp/workshop-command', data.action + ' ' + steps);
+          dispatch('/tmp/workshop-command');
         } else throw new Error('Unknown editor operation');
       } catch (error) { Module.workshopFailed(error.message); }
     } else if (data.type === 'saved' || data.type === 'save-failed') {

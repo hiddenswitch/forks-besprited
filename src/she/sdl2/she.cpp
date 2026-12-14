@@ -1086,6 +1086,8 @@ public:
 #endif
 
       case SDL_MOUSEWHEEL:
+        if (sdlEvent.wheel.x == 0 && sdlEvent.wheel.y == 0)
+          continue;
         event.setType(Event::MouseWheel);
         event.setModifiers(getSheModifiers());
         event.setWheelDelta({-sdlEvent.wheel.x, -sdlEvent.wheel.y});

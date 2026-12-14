@@ -22,6 +22,7 @@
         onAbort() { status.textContent = 'The editor could not start. Reopen it to retry.'; }
       };
       canvas.addEventListener('pointerdown', () => canvas.focus());
+      canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
       document.addEventListener('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') event.preventDefault();
       });

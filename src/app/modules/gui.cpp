@@ -470,6 +470,42 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
   }
 }
+
+static void handleWorkshopCommand(UIContext* ctx)
+{
+  try
+  {
+    auto* document = ctx->activeDocument();
+    if (!document || document->filename() != "/tmp/project.aseprite")
+      throw std::runtime_error("Activate the project document in Besprited.");
+    std::ifstream input("/tmp/workshop-command");
+    std::string action;
+    int steps = 1;
+    if (!(input >> action >> steps) || steps < 1 || steps > 32)
+      throw std::runtime_error("Invalid editor command.");
+    if (action == "undo" || action == "redo")
+    {
+      auto* cmd =
+          CommandsModule::instance()->getCommandByName(action == "undo" ? CommandId::Undo : CommandId::Redo);
+      for (int i = 0; i < steps; ++i)
+        ctx->executeCommand(cmd);
+    }
+    else if (action != "save")
+    {
+      throw std::runtime_error("Unknown editor command.");
+    }
+    ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    if (document->isModified())
+      throw std::runtime_error("Could not save the edited document.");
+    manager->invalidate();
+    manager->flushRedraw();
+    MAIN_THREAD_EM_ASM({ Module.workshopPainted(); });
+  }
+  catch (const std::exception& e)
+  {
+    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+  }
+}
 #endif
 
 // Manager event handler.
@@ -503,6 +539,11 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
       if (fn == "/tmp/workshop-paint" || fn == "/tmp/workshop-capture")
       {
         handleWorkshopEdit(ctx, fn == "/tmp/workshop-capture");
+        continue;
+      }
+      if (fn == "/tmp/workshop-command")
+      {
+        handleWorkshopCommand(ctx);
         continue;
       }
 #endif
