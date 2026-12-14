@@ -285,7 +285,7 @@ void Manager::generateMessagesFromSheEvents()
   she::Event lastMouseMoveEvent;
   she::Event pendingMove;
 
-  // Only the newest of consecutive mouse moves is handled.
+  // Hover only needs the last position. A drag needs the complete path.
   auto flushPendingMove = [&]
   {
     if (pendingMove.type() == she::Event::None)
@@ -372,6 +372,8 @@ void Manager::generateMessagesFromSheEvents()
     case she::Event::MouseMove:
     {
       pendingMove = sheEvent;
+      if (m_mouseButtons != kButtonNone)
+        flushPendingMove();
       lastMouseMoveEvent = sheEvent;
       break;
     }

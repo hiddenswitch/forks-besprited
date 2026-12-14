@@ -37,9 +37,12 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <deque>
+#include <map>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -53,6 +56,25 @@ float get_pen_pressure()
   return penPressure;
 }
 } // namespace ui
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+extern "C"
+{
+  void onPointerEvent(int isPen, float pressure)
+  {
+    if (isPen)
+    {
+      penPressure = pressure > 0 ? pressure : 0.0001f;
+    }
+    else
+    {
+      penPressure = 0;
+    }
+  }
+}
+extern bool cfginit();
+#endif
 
 static she::System* g_instance = nullptr;
 static std::unordered_map<int, she::Event::MouseButton> mouseButtonMapping = {
@@ -229,8 +251,614 @@ she::KeyModifiers getSheModifiers()
   return static_cast<she::KeyModifiers>(mod);
 }
 
+#ifdef __EMSCRIPTEN__
+// clang-format off
+EM_JS(void, sync_canvas_backing_size, (int* outW, int* outH), {
+  const canvas = Module.canvas;
+  const dpr = window.devicePixelRatio || 1;
+  const hostW = document.documentElement.clientWidth || window.innerWidth || 1;
+  const hostH = document.documentElement.clientHeight || window.innerHeight || 1;
+  const backingW = Math.max(1, Math.floor(hostW * dpr));
+  const backingH = Math.max(1, Math.floor(hostH * dpr));
+  const cssW = (backingW / dpr) + 'px';
+  const cssH = (backingH / dpr) + 'px';
+  if (canvas.style.width !== cssW) canvas.style.width = cssW;
+  if (canvas.style.height !== cssH) canvas.style.height = cssH;
+  HEAP32[outW >> 2] = backingW;
+  HEAP32[outH >> 2] = backingH;
+});
+// clang-format on
+
+// Sends fingers and styluses to C++ (onTouchPointer) and leaves the mouse to SDL, and makes the
+// hidden text box an on-screen keyboard types into (onTypedText, onTypedKey).
+EM_JS(void, setup_touch_and_typing, (), {
+  const canvas = Module.canvas;
+  canvas.style.touchAction = 'none'; // the page must not scroll or zoom under the fingers
+
+  const mouse = Module.cwrap('onPointerEvent', '', [ 'number', 'number' ]);
+  const touch = Module.cwrap('onTouchPointer', '', [ 'number', 'number', 'number', 'number', 'number', 'number' ]);
+  const types = {pointerdown : 0, pointermove : 1, pointerup : 2, pointercancel : 3};
+  const listener = event =>
+  {
+    const moves = event.type == 'pointermove' ? event.getCoalescedEvents?.() : null;
+    if (event.pointerType == 'mouse')
+    {
+      mouse(0, 0);
+      // SDL3 handles the final pointermove on #canvas. Replay earlier coalesced
+      // hardware samples into SDL3's pointer handler so freehand strokes keep every point.
+      if (event.buttons && moves?.length > 1 && canvas.sdlEventHandlerPointerGeneric)
+      {
+        for (const sample of moves.slice(0, -1))
+        {
+          canvas.sdlEventHandlerPointerGeneric({
+            pointerType : 'mouse',
+            pointerId : event.pointerId,
+            button : -1,
+            buttons : event.buttons,
+            type : 'pointermove',
+            movementX : sample.movementX || 0,
+            movementY : sample.movementY || 0,
+            clientX : sample.clientX,
+            clientY : sample.clientY
+          });
+        }
+      }
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const r = canvas.getBoundingClientRect();
+    const sx = (canvas.width || 1) / (r.width || 1);
+    const sy = (canvas.height || 1) / (r.height || 1);
+    for (const sample of (moves?.length ? moves : [event]))
+      touch(types[event.type], event.pointerId, event.pointerType == 'pen' ? 1 : 0, (sample.clientX - r.left) * sx,
+            (sample.clientY - r.top) * sy, sample.pressure);
+  };
+  for (const type in types)
+    canvas.addEventListener(type, listener, {capture : true});
+
+  const typing = document.createElement('input');
+  typing.id = 'typing';
+  const attributes = {
+    autocapitalize : 'off',
+    autocorrect : 'off',
+    autocomplete : 'off',
+    spellcheck : 'false',
+    enterkeyhint : 'done',
+    'aria-label' : 'Typing for Besprited'
+  };
+  for (const name in attributes)
+    typing.setAttribute(name, attributes[name]);
+  typing.style.cssText =
+      'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;font-size:16px;pointer-events:none';
+  document.body.appendChild(typing);
+
+  const text = Module.cwrap('onTypedText', '', ['string']);
+  const key = Module.cwrap('onTypedKey', '', [ 'number', 'number', 'number', 'number', 'number' ]);
+  const reset = () =>
+  {
+    typing.value = ' ';
+    typing.setSelectionRange(1, 1);
+  };
+  typing.addEventListener('focus', reset);
+  typing.addEventListener(
+      'input', event => {
+        if (event.inputType && event.inputType.startsWith('delete'))
+        {
+          key(1, 8, 0, 0, 0);
+          key(0, 8, 0, 0, 0);
+        }
+        else if (event.data)
+          text(event.data);
+        reset();
+      });
+  const named = [ 9, 13, 27, 35, 36, 37, 38, 39, 40, 46 ];
+  for (const type of['keydown', 'keyup'])
+    typing.addEventListener(
+        type, event => {
+          event.stopPropagation();
+          const shortcut = event.ctrlKey || event.metaKey || event.altKey;
+          if (!named.includes(event.keyCode) && !(shortcut && event.keyCode >= 48 && event.keyCode <= 90))
+            return;
+          event.preventDefault();
+          key(type == 'keydown' ? 1 : 0, event.keyCode, event.ctrlKey || event.metaKey ? 1 : 0, event.shiftKey ? 1 : 0,
+              event.altKey ? 1 : 0);
+        });
+  typing.addEventListener('keypress', event => event.stopPropagation());
+
+  let textRect = null, putAway = 0;
+  Module.setTextRect = (x, y, w, h, scale) =>
+  {
+    clearTimeout(putAway);
+    if (w <= 0 || h <= 0)
+    {
+      textRect = null;
+      putAway = setTimeout(() =>
+                                {
+                                  if (!textRect && document.activeElement == typing)
+                                    typing.blur();
+                                },
+                           100);
+      return;
+    }
+    const r = canvas.getBoundingClientRect();
+    const cssScaleX = ((r.width || 1) * (scale || 1)) / (canvas.width || 1);
+    const cssScaleY = ((r.height || 1) * (scale || 1)) / (canvas.height || 1);
+    const cx = x * cssScaleX, cy = y * cssScaleY, cw = w * cssScaleX, ch = h * cssScaleY;
+    textRect = {x : cx, y : cy, w : cw, h : ch};
+    Object.assign(typing.style,
+                  {left : (r.left + cx) + 'px', top : (r.top + cy) + 'px', width : cw + 'px', height : ch + 'px'});
+  };
+  for (const type of['touchstart', 'touchmove', 'touchend', 'touchcancel'])
+    canvas.addEventListener(type,
+                            event =>
+                                    {
+                                      event.preventDefault();
+                                      const t = event.changedTouches[0];
+                                      if (type != 'touchend' || event.touches.length || !t || !textRect)
+                                        return;
+                                      const r = canvas.getBoundingClientRect();
+                                      const x = t.clientX - r.left, y = t.clientY - r.top;
+                                      if (x >= textRect.x && y >= textRect.y && x < textRect.x + textRect.w &&
+                                          y < textRect.y + textRect.h)
+                                        typing.focus();
+                                    },
+                            {passive : false});
+
+  const button = document.getElementById('keyboard');
+  if (button)
+  {
+    let wasUp = false;
+    button.addEventListener('pointerdown', () => { wasUp = document.activeElement == typing; });
+    button.addEventListener('click', () => wasUp ? typing.blur() : typing.focus());
+  }
+});
+static int oldWidth, oldHeight;
+
+static void addEventListener(const std::string& name, void (*function)(void*), void* data = nullptr)
+{
+  // clang-format off
+  EM_ASM({
+    Module.canvas.addEventListener(UTF8ToString($0), (event) => {
+      window.event = event;
+      dynCall('vi', $1, [$2]);
+    });
+  }, name.c_str(), function, data);
+  // clang-format on
+}
+
+static bool wrapped;
+static void patchEventListeners()
+{
+  if (wrapped)
+    return;
+  // clang-format off
+  wrapped = EM_ASM_INT({
+    let handle = 0;
+    if (typeof JSEvents !== 'undefined' && JSEvents.eventHandlers) {
+      JSEvents.eventHandlers.forEach(handler => {
+        if (handler.eventTypeString == 'keydown' || handler.eventTypeString == 'keyup') {
+          handle = handler.callbackfunc;
+          let tmp = getWasmTableEntry(handle);
+          function wrapper(...args) {
+            let ret = tmp(...args);
+            let keyCode = HEAP32[(args[1] >> 2) + 9];
+            return ret && keyCode != 86;
+          }
+          if (tmp.name != wrapper.name)
+            wasmTableMirror[handle] = wrapper;
+        }
+      });
+    }
+    return !!handle;
+  });
+  // clang-format on
+}
+#endif
+
 static std::deque<she::Event> keybuffer;
 static bool display_has_mouse = false;
+
+#ifdef __EMSCRIPTEN__
+namespace
+{
+enum
+{
+  kPointerDown,
+  kPointerMove,
+  kPointerUp,
+  kPointerCancel
+};
+constexpr double kTapMs = 300;
+constexpr double kTapPx = 12;
+constexpr double kFingerDragPx = 3;
+constexpr double kDoubleTapMs = 300;
+
+struct Finger
+{
+  double x, y;
+};
+std::map<int, Finger> fingers;
+bool stylusSeen = false;
+bool penDown = false;
+
+struct Gesture
+{
+  double t0, x0, y0, lx, ly;
+  int max = 1;
+  bool moved = false, drawing = false, drew = false, done = false;
+  std::vector<Finger> initialMoves;
+  enum
+  {
+    Undecided,
+    Zoom,
+    Scroll
+  } mode = Undecided;
+  double cx, cy, d0;
+  double dRef;
+  double px, py;
+  double sx = 0, sy = 0;
+};
+std::optional<Gesture> g;
+double lastTap = -1e9, lastTapX, lastTapY;
+unsigned pointerEvents = 0;
+
+int displayScale()
+{
+  return she::unique_display ? she::unique_display->scale() : 1;
+}
+
+double backingPerCss()
+{
+  const double dpr = emscripten_get_device_pixel_ratio();
+  return dpr > 0.0 ? dpr : 1.0;
+}
+
+void post(she::Event::Type type, double x, double y, she::PointerType pointer = she::PointerType::Mouse,
+          float pressure = 0, she::Event::MouseButton button = she::Event::NoneButton)
+{
+  if (type == she::Event::MouseLeave)
+    display_has_mouse = false;
+  else if (!display_has_mouse)
+  {
+    display_has_mouse = true;
+    post(she::Event::MouseEnter, x, y, pointer);
+  }
+  she::Event ev;
+  ev.setType(type);
+  ev.setPosition(gfx::Point(int(x) / displayScale(), int(y) / displayScale()));
+  ev.setModifiers(she::kKeyNoneModifier);
+  ev.setPointerType(pointer);
+  ev.setPressure(pressure);
+  ev.setButton(button);
+  she::EventQueue::instance()->queueEvent(ev);
+}
+
+void key(she::Event::Type type, she::KeyScancode scancode, she::KeyModifiers modifiers, int unicodeChar = 0)
+{
+  she::Event ev;
+  ev.setType(type);
+  ev.setScancode(scancode);
+  ev.setModifiers(modifiers);
+  ev.setUnicodeChar(unicodeChar);
+  she::EventQueue::instance()->queueEvent(ev);
+}
+
+void press(she::KeyScancode scancode, she::KeyModifiers modifiers, int unicodeChar = 0)
+{
+  key(she::Event::KeyDown, scancode, modifiers, unicodeChar);
+  key(she::Event::KeyUp, scancode, modifiers, unicodeChar);
+}
+
+void leaveSoon()
+{
+  emscripten_async_call(
+      [](void* events)
+      {
+        if (uintptr_t(events) == pointerEvents && fingers.empty() && !penDown)
+          post(she::Event::MouseLeave, 0, 0);
+      },
+      (void*)uintptr_t(pointerEvents), 300);
+}
+
+void click(double x, double y)
+{
+  post(she::Event::MouseMove, x, y);
+  post(she::Event::MouseDown, x, y, she::PointerType::Mouse, 1, she::Event::LeftButton);
+  post(she::Event::MouseUp, x, y, she::PointerType::Mouse, 0, she::Event::LeftButton);
+  double now = emscripten_get_now();
+  const double tapDist = 2 * kTapPx * backingPerCss();
+  if (now - lastTap < kDoubleTapMs && std::hypot(x - lastTapX, y - lastTapY) < tapDist)
+  {
+    post(she::Event::MouseDoubleClick, x, y, she::PointerType::Mouse, 0, she::Event::LeftButton);
+    lastTap = -1e9;
+  }
+  else
+  {
+    lastTap = now;
+    lastTapX = x;
+    lastTapY = y;
+  }
+}
+
+void startDrawing()
+{
+  g->drawing = g->drew = true;
+  post(she::Event::MouseMove, g->x0, g->y0);
+  post(she::Event::MouseDown, g->x0, g->y0, she::PointerType::Mouse, 1, she::Event::LeftButton);
+  for (const auto& point : g->initialMoves)
+    post(she::Event::MouseMove, point.x, point.y, she::PointerType::Mouse, 1);
+  g->initialMoves.clear();
+}
+
+void stopDrawing()
+{
+  if (!g->drawing)
+    return;
+  g->drawing = false;
+  post(she::Event::MouseUp, g->lx, g->ly, she::PointerType::Mouse, 0, she::Event::LeftButton);
+}
+
+void endGesture(bool lifted)
+{
+  if (!g)
+    return;
+  stopDrawing();
+  if (lifted && !g->moved && !g->drew)
+  {
+    bool quick = emscripten_get_now() - g->t0 < kTapMs;
+    if (g->max == 1 && (quick || !stylusSeen))
+      click(g->x0, g->y0);
+    else if (quick && g->max == 2)
+      press(she::kKeyZ, she::kKeyCtrlModifier);
+    else if (quick && g->max == 3)
+      press(she::kKeyY, she::kKeyCtrlModifier);
+  }
+  leaveSoon();
+  g.reset();
+}
+
+struct Centre
+{
+  double x, y, d;
+};
+Centre centre()
+{
+  auto a = fingers.begin()->second, b = std::next(fingers.begin())->second;
+  return {(a.x + b.x) / 2, (a.y + b.y) / 2, std::hypot(a.x - b.x, a.y - b.y)};
+}
+
+void onPen(int type, double x, double y, float pressure)
+{
+  stylusSeen = true;
+  if (type == kPointerDown)
+  {
+    endGesture(false);
+    fingers.clear();
+    penDown = true;
+  }
+  if (penDown && type != kPointerUp && type != kPointerCancel)
+  {
+    penPressure = pressure > 0 ? pressure : 1;
+    if (type == kPointerDown)
+    {
+      post(she::Event::MouseMove, x, y, she::PointerType::Pen, penPressure);
+      post(she::Event::MouseDown, x, y, she::PointerType::Pen, penPressure, she::Event::LeftButton);
+    }
+    else
+      post(she::Event::MouseMove, x, y, she::PointerType::Pen, penPressure);
+  }
+  else if (penDown)
+  {
+    penDown = false;
+    post(she::Event::MouseUp, x, y, she::PointerType::Pen, penPressure, she::Event::LeftButton);
+    penPressure = 0;
+    leaveSoon();
+  }
+  else
+  {
+    penPressure = 0;
+    post(she::Event::MouseMove, x, y, she::PointerType::Pen, 0);
+  }
+}
+
+void onFinger(int type, int id, double x, double y)
+{
+  double now = emscripten_get_now();
+  const double dpr = backingPerCss();
+  const double tapPx = kTapPx * dpr;
+  const double dragPx = kFingerDragPx * dpr;
+
+  if (type == kPointerDown)
+  {
+    if (penDown)
+      return;
+    fingers[id] = {x, y};
+    if (!g)
+    {
+      g.emplace();
+      g->t0 = now;
+      g->x0 = g->lx = x;
+      g->y0 = g->ly = y;
+    }
+    else if (!g->done)
+    {
+      g->max = std::max<int>(g->max, fingers.size());
+      stopDrawing();
+      if (fingers.size() == 2)
+      {
+        Centre c = centre();
+        g->cx = c.x;
+        g->cy = c.y;
+        g->d0 = g->dRef = c.d;
+      }
+    }
+    return;
+  }
+
+  auto it = fingers.find(id);
+  if (it == fingers.end())
+    return;
+
+  if (type == kPointerMove)
+  {
+    it->second = {x, y};
+    if (!g || g->done)
+      return;
+    if (fingers.size() == 1 && g->max == 1)
+    {
+      g->lx = x;
+      g->ly = y;
+      if (std::hypot(x - g->x0, y - g->y0) > tapPx)
+        g->moved = true;
+      if (g->drawing)
+        post(she::Event::MouseMove, x, y, she::PointerType::Mouse, 1);
+      else if (!stylusSeen)
+      {
+        if (g->initialMoves.empty() || x != g->initialMoves.back().x || y != g->initialMoves.back().y)
+          g->initialMoves.push_back({x, y});
+        if (std::hypot(x - g->x0, y - g->y0) >= dragPx)
+          startDrawing();
+      }
+    }
+    else if (fingers.size() >= 2)
+    {
+      Centre c = centre();
+      if (g->mode == Gesture::Undecided)
+      {
+        double slide = std::hypot(c.x - g->cx, c.y - g->cy);
+        double spread = std::abs(c.d - g->d0);
+        if (slide <= tapPx && spread <= tapPx)
+          return;
+        g->moved = true;
+        g->mode = (spread > slide ? Gesture::Zoom : Gesture::Scroll);
+        g->px = g->cx;
+        g->py = g->cy;
+        post(she::Event::MouseMove, c.x, c.y);
+      }
+      if (g->mode == Gesture::Scroll)
+      {
+        g->sx += g->px - c.x;
+        g->sy += g->py - c.y;
+        g->px = c.x;
+        g->py = c.y;
+        int scale = displayScale();
+        gfx::Point delta(int(g->sx / scale), int(g->sy / scale));
+        if (delta.x || delta.y)
+        {
+          g->sx -= delta.x * scale;
+          g->sy -= delta.y * scale;
+          she::Event ev;
+          ev.setType(she::Event::MouseWheel);
+          ev.setPosition(gfx::Point(int(c.x) / scale, int(c.y) / scale));
+          ev.setModifiers(she::kKeyNoneModifier);
+          ev.setPointerType(she::PointerType::Multitouch);
+          ev.setWheelDelta(delta);
+          ev.setPreciseWheel(true);
+          she::EventQueue::instance()->queueEvent(ev);
+        }
+      }
+      else if (std::abs(c.d / g->dRef - 1) > 0.02)
+      {
+        she::Event ev;
+        ev.setType(she::Event::TouchMagnify);
+        ev.setPosition(gfx::Point(int(c.x) / displayScale(), int(c.y) / displayScale()));
+        ev.setModifiers(she::kKeyNoneModifier);
+        ev.setMagnification(c.d / g->dRef - 1);
+        she::EventQueue::instance()->queueEvent(ev);
+        g->dRef = c.d;
+      }
+    }
+    return;
+  }
+
+  fingers.erase(it);
+  if (!g)
+    return;
+  if (type == kPointerCancel)
+    g->moved = true;
+  if (fingers.empty())
+    endGesture(true);
+  else if (fingers.size() < 2 && g->max >= 2)
+    g->done = true;
+}
+
+she::KeyScancode scancodeFromKeyCode(int keyCode)
+{
+  if (keyCode >= 'A' && keyCode <= 'Z')
+    return she::KeyScancode(she::kKeyA + keyCode - 'A');
+  if (keyCode >= '0' && keyCode <= '9')
+    return she::KeyScancode(she::kKey0 + keyCode - '0');
+  switch (keyCode)
+  {
+  case 8:
+    return she::kKeyBackspace;
+  case 9:
+    return she::kKeyTab;
+  case 13:
+    return she::kKeyEnter;
+  case 27:
+    return she::kKeyEsc;
+  case 35:
+    return she::kKeyEnd;
+  case 36:
+    return she::kKeyHome;
+  case 37:
+    return she::kKeyLeft;
+  case 38:
+    return she::kKeyUp;
+  case 39:
+    return she::kKeyRight;
+  case 40:
+    return she::kKeyDown;
+  case 46:
+    return she::kKeyDel;
+  }
+  return she::kKeyNil;
+}
+} // namespace
+
+extern "C"
+{
+  void onTouchPointer(int type, int id, int isPen, double x, double y, float pressure)
+  {
+    ++pointerEvents;
+    if (isPen)
+      onPen(type, x, y, pressure);
+    else
+      onFinger(type, id, x, y);
+  }
+
+  void onTypedText(const char* text)
+  {
+    std::string str = text;
+    base::utf8_const_iterator it(str.begin()), end(str.end());
+    for (; it != end; ++it)
+      press(she::kKeyNil, she::kKeyNoneModifier, *it);
+  }
+
+  void onTypedKey(int down, int keyCode, int ctrl, int shift, int alt)
+  {
+    she::KeyScancode scancode = scancodeFromKeyCode(keyCode);
+    if (scancode == she::kKeyNil)
+      return;
+    int modifiers =
+        (ctrl ? she::kKeyCtrlModifier : 0) | (shift ? she::kKeyShiftModifier : 0) | (alt ? she::kKeyAltModifier : 0);
+    if (down)
+    {
+      key(she::Event::KeyDown, scancode, she::KeyModifiers(modifiers));
+      return;
+    }
+    emscripten_async_call(
+        [](void* arg)
+        {
+          auto packed = uintptr_t(arg);
+          key(she::Event::KeyUp, she::KeyScancode(packed & 0xffff), she::KeyModifiers(packed >> 16));
+        },
+        (void*)(uintptr_t(scancode) | uintptr_t(modifiers) << 16), 50);
+  }
+}
+#endif
 
 namespace she
 {
@@ -265,6 +893,9 @@ public:
 
   SDL3EventQueue()
   {
+#if defined(__EMSCRIPTEN__)
+    setup_touch_and_typing();
+#endif
     if (reverseKeyCodeMapping.empty())
     {
       for (auto& entry : keyCodeMapping)
@@ -279,15 +910,17 @@ public:
   {
     for (auto& entry : sdl::windowIdToDisplay)
     {
+#ifdef __EMSCRIPTEN__
+      entry.second->requestRepaint();
+#else
       entry.second->flip({0, 0, entry.second->width(), entry.second->height()});
       entry.second->present();
+#endif
     }
   }
 
   void refresh()
   {
-    if (!m_events.empty())
-      return;
     Event event;
     while (true)
     {
@@ -354,6 +987,9 @@ public:
       case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
       case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
       {
+#ifdef __EMSCRIPTEN__
+        continue;
+#else
         auto it = sdl::windowIdToDisplay.find(static_cast<int>(sdlEvent.window.windowID));
         if (it == sdl::windowIdToDisplay.end())
           continue;
@@ -363,6 +999,7 @@ public:
         event.setType(Event::ResizeDisplay);
         event.setDisplay(display);
         return;
+#endif
       }
 
       case SDL_EVENT_WINDOW_MOUSE_LEAVE:
@@ -413,32 +1050,11 @@ public:
           m_events.push(ev);
         }
 
-        // Drain excess SDL_EVENT_MOUSE_MOTION and SDL_EVENT_FINGER_MOTION
-        // events, keeping only the most recent.
-        {
-          SDL_Event nextEvent;
-          while (SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_MOTION) > 0)
-          {
-            sdlEvent = nextEvent;
-          }
-          while (SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_EVENT_FINGER_MOTION, SDL_EVENT_FINGER_MOTION) > 0)
-          {
-            penPressure = std::max(nextEvent.tfinger.pressure, 0.0001f);
-          }
-        }
-
+        // Preserve event order, especially queued motion on opposite sides of
+        // a button transition. The UI coalesces hover and panning moves.
         event.setType(Event::MouseMove);
         event.setModifiers(getSheModifiers());
         event.setPosition(toSurfacePoint(sdlEvent.motion.x, sdlEvent.motion.y));
-
-        {
-          const int hasFingerEvent =
-              SDL_PeepEvents(&sdlEvent, 1, SDL_PEEKEVENT, SDL_EVENT_FINGER_MOTION, SDL_EVENT_FINGER_MOTION);
-          if (hasFingerEvent)
-          {
-            penPressure = std::max<>(sdlEvent.tfinger.pressure, 0.0001f);
-          }
-        }
 
         if (sdlEvent.motion.which == SDL_PEN_MOUSEID)
         {
@@ -734,6 +1350,7 @@ public:
   {
     shutdown = true;
     sleeping = false;
+    sleeping.notify_one();
     if (mainThread.joinable())
       mainThread.join();
     SDL_Quit();
@@ -741,7 +1358,7 @@ public:
   }
 
   SDL3Clipboard m_clipboard;
-  bool shutdown{false};
+  std::atomic<bool> shutdown{false};
   std::thread mainThread;
   std::thread::id mainThreadId;
   std::thread::id gfxThreadId;
@@ -790,12 +1407,9 @@ public:
     }
     else if (isMainThread())
     {
-      sleeping = true;
-      while (sleeping)
-      {
-        using namespace std::chrono_literals;
-        std::this_thread::sleep_for(10ms);
-      }
+      sleeping.store(true, std::memory_order_release);
+      if (!shutdown.load(std::memory_order_acquire))
+        sleeping.wait(true);
     }
   }
 
@@ -803,30 +1417,104 @@ public:
   int run(std::function<int()>&& func) override
   {
     gfxThreadId = std::this_thread::get_id();
+#ifndef __EMSCRIPTEN__
     mainThreadId = gfxThreadId;
     return func();
+#else
+    m_func = std::move(func);
+
+    addEventListener("readFile",
+                     [](void*)
+                     {
+                       // clang-format off
+                       auto str = (char*)EM_ASM_PTR({ return stringToNewUTF8(event.detail.path); });
+                       // clang-format on
+                       std::string path = str;
+                       free(str);
+                       Event event;
+                       event.setType(Event::DropFiles);
+                       event.setFiles({path});
+                       static_cast<SDL3EventQueue*>(EventQueue::instance())->queueEvent(event);
+                     });
+
+    EM_ASM({ Module.projectFileReady?.(); });
+    emscripten_set_main_loop(
+        []
+        {
+          if (!cfginit())
+            return;
+          auto sys = static_cast<SDL3System*>(g_instance);
+          sys->mainThread = std::thread{[]
+                                        {
+                                          auto sys = static_cast<SDL3System*>(g_instance);
+                                          sys->mainThreadId = std::this_thread::get_id();
+                                          sys->m_func();
+                                        }};
+          emscripten_cancel_main_loop();
+          emscripten_set_main_loop(
+              []
+              {
+                patchEventListeners();
+                static_cast<SDL3System*>(g_instance)->refresh();
+              },
+              0, true);
+        },
+        0, true);
+    return 0;
+#endif
   }
 
-  void refresh()
+  void refresh(bool presentFrame = true)
   {
-    if (!sleeping)
+    if (!sleeping.load(std::memory_order_acquire))
     {
       static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
       return;
     }
-    int frames = 5;
-    do
+#ifdef __EMSCRIPTEN__
+    if (!presentFrame && gfxQueue.empty())
     {
-      for (auto& fn : gfxQueue)
+      for (const auto& entry : sdl::windowIdToDisplay)
       {
-        fn();
+        if (entry.second->hasPendingPresent())
+        {
+          static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
+          return;
+        }
       }
-      gfxQueue.clear();
-      sleeping = false;
+    }
+    int width = oldWidth;
+    int height = oldHeight;
+    if (presentFrame)
+      sync_canvas_backing_size(&width, &height);
+    if (width && height && (oldWidth != width || oldHeight != height) && !sdl::windowIdToDisplay.empty())
+    {
+      oldWidth = width;
+      oldHeight = height;
+      for (auto& entry : sdl::windowIdToDisplay)
+      {
+        auto display = entry.second;
+        SDL_SetWindowSize(display->m_window, width, height);
+        display->setWidth(width);
+        display->setHeight(height);
+        display->recreateSurface();
+        Event event;
+        event.setType(Event::ResizeDisplay);
+        event.setDisplay(display);
+        static_cast<SDL3EventQueue*>(EventQueue::instance())->queueEvent(event);
+      }
+    }
+#endif
+    for (auto& fn : gfxQueue)
+      fn();
+    gfxQueue.clear();
+    if (presentFrame)
       for (auto& entry : sdl::windowIdToDisplay)
         entry.second->present();
-      static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
-    } while (sleeping && --frames);
+    static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
+    // The worker owns the drawing buffers until the next handoff.
+    sleeping.store(false, std::memory_order_release);
+    sleeping.notify_one();
   }
 
   void activateApp() override
@@ -1005,6 +1693,14 @@ void set_input_rect(const gfx::Rect& rect)
 {
   if (!unique_display)
     return;
+#ifdef __EMSCRIPTEN__
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        if (Module.setTextRect)
+          Module.setTextRect($0, $1, $2, $3, $4);
+      },
+      rect.x, rect.y, rect.w, rect.h, unique_display->scale());
+#endif
   auto window = unique_display->window();
   if (rect.isEmpty())
   {
@@ -1025,6 +1721,14 @@ void clear_keyboard_buffer()
 {
   keybuffer.clear();
 }
+
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE void pumpBrowserInput()
+{
+  if (g_instance && !sdl::windowIdToDisplay.empty())
+    static_cast<SDL3System*>(g_instance)->refresh(false);
+}
+#endif
 
 } // namespace she
 
@@ -1065,6 +1769,12 @@ int main(const int argc, char* argv[])
   // existing SDL_EVENT_FINGER_MOTION-based pressure tracking above with a
   // second, less precise pressure value - see #263 (R5).
   SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS, "0");
+
+#ifdef __EMSCRIPTEN__
+  // Fingers and styluses go through setup_touch_and_typing -> onTouchPointer.
+  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+  SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
+#endif
 
 #if defined(__linux__) && !defined(__ANDROID__)
   // Prefer a native Wayland window over XWayland when running in a Wayland

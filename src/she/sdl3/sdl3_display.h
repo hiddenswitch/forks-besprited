@@ -7,6 +7,9 @@
 #pragma once
 
 #include "she/display.h"
+#ifdef __EMSCRIPTEN__
+#include "gfx/region.h"
+#endif
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -31,6 +34,8 @@ public:
   bool setIcon(Surface*) override;
   [[nodiscard]] int width() const override;
   [[nodiscard]] int height() const override;
+  void setWidth(int width) { m_width = width; }
+  void setHeight(int height) { m_height = height; }
   [[nodiscard]] int originalWidth() const override;
   [[nodiscard]] int originalHeight() const override;
   void setOriginalWidth(int width);
@@ -58,6 +63,10 @@ public:
   void* nativeHandle() override;
 
   void present() override;
+#ifdef __EMSCRIPTEN__
+  void requestRepaint() { m_repaintRequested = true; }
+  [[nodiscard]] bool hasPendingPresent() const { return m_dirty || m_repaintRequested; }
+#endif
   SDL_Renderer* renderer() { return m_renderer; }
   SDL_Window* window() { return m_window; }
 
@@ -76,6 +85,10 @@ private:
   int m_restoredHeight;
   bool m_isFullscreen = false;
   bool m_dirty = true;
+#ifdef __EMSCRIPTEN__
+  gfx::Region m_dirtyRegion;
+  bool m_repaintRequested = false;
+#endif
 };
 
 extern SDL3Display* unique_display;

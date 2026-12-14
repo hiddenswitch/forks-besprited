@@ -66,7 +66,12 @@ SDL3Display::SDL3Display(int width, int height, int scale)
   instance()->gfx(
       [&]
       {
-        m_window = SDL_CreateWindow("", width, height, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+#ifdef __EMSCRIPTEN__
+        const SDL_WindowFlags windowFlags = 0;
+#else
+        const SDL_WindowFlags windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
+        m_window = SDL_CreateWindow("", width, height, windowFlags);
         if (!m_window)
           throw DisplayCreationException(SDL_GetError());
 
@@ -187,6 +192,7 @@ void SDL3Display::recreateSurface()
   if (!m_scale)
     return;
   auto newSurface = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
+  SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newSurface->nativeHandle()), SDL_BLENDMODE_NONE);
   if (m_surface)
   {
     m_surface->blitTo(newSurface, 0, 0, 0, 0, width(), height());
@@ -195,6 +201,18 @@ void SDL3Display::recreateSurface()
   m_dirty = true;
   m_surface = newSurface;
   she::sdl::screen = newSurface;
+
+#ifdef __EMSCRIPTEN__
+  newSurface = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
+  SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newSurface->nativeHandle()), SDL_BLENDMODE_NONE);
+  if (m_doublebuffer)
+  {
+    m_doublebuffer->blitTo(newSurface, 0, 0, 0, 0, width(), height());
+    m_doublebuffer->dispose();
+  }
+  m_doublebuffer = newSurface;
+  m_dirtyRegion = gfx::Rect(0, 0, newSurface->width(), newSurface->height());
+#endif
 }
 
 Surface* SDL3Display::getSurface()
@@ -204,14 +222,36 @@ Surface* SDL3Display::getSurface()
 
 void SDL3Display::present()
 {
-  if (!m_dirty || !she::instance()->isGfxThread() || !m_surface)
+  if (!she::instance()->isGfxThread() || !m_surface)
+    return;
+#ifdef __EMSCRIPTEN__
+  if (m_repaintRequested)
+  {
+    m_dirty = true;
+    m_dirtyRegion = gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
+    m_repaintRequested = false;
+  }
+#endif
+  if (!m_dirty)
     return;
   m_dirty = false;
 
   if (m_renderer)
   {
+#ifdef __EMSCRIPTEN__
+    SDL_Texture* texture = nullptr;
+    for (const auto& rect : m_dirtyRegion)
+    {
+      const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
+      texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
+    }
+    m_dirtyRegion.clear();
+    if (!texture)
+      return;
+#else
     const SDL_Rect empty{.x = 0, .y = 0, .w = 0, .h = 0};
     auto texture = static_cast<SDL3Surface*>(m_surface)->getTexture(&empty);
+#endif
     SDL_RenderTexture(m_renderer, texture, nullptr, nullptr);
     SDL_RenderPresent(m_renderer);
   }
@@ -226,8 +266,15 @@ void SDL3Display::flip(const gfx::Rect& bounds)
   {
     const SDL_Rect rect{.x = bounds.x, .y = bounds.y, .w = bounds.w, .h = bounds.h};
     SDL_Rect dst{.x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h};
+#ifdef __EMSCRIPTEN__
+    m_dirtyRegion |=
+        gfx::Region(bounds.createIntersection(gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height())));
+    SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
+                    static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst);
+#else
     SDL_BlitSurfaceScaled(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
                           static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst, SDL_SCALEMODE_NEAREST);
+#endif
     return;
   }
 

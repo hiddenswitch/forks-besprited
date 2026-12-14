@@ -751,7 +751,7 @@ void Editor::drawSpriteUnclippedRect(ui::Graphics* g, const gfx::Rect& _rc)
   }
 }
 
-void Editor::drawSpriteClipped(const gfx::Region& updateRegion)
+void Editor::drawSpriteClipped(const gfx::Region& updateRegion, bool onlyChangedPixels)
 {
   Region screenRegion;
   getDrawableRegion(screenRegion, kCutTopWindows);
@@ -761,9 +761,21 @@ void Editor::drawSpriteClipped(const gfx::Region& updateRegion)
 
   for (const Rect& updateRect : updateRegion)
   {
+    // The stroke changed pixels in this sprite rectangle. Leave the viewport
+    // background and decorations outside it in the existing framebuffer.
+    // Tiled mode also draws translated copies beyond the central sprite.
+    const bool clipToPixels = onlyChangedPixels && m_docPref.tiled.mode() == filters::TiledMode::NONE;
+    Rect changedPixels;
+    if (clipToPixels)
+    {
+      auto source = updateRect;
+      if (m_zoom.scale() < 1.0)
+        source.inflate(int(1. / m_zoom.scale()), int(1. / m_zoom.scale()));
+      changedPixels = editorToScreen(source);
+    }
     for (const Rect& screenRect : screenRegion)
     {
-      IntersectClip clip(&screenGraphics, screenRect);
+      IntersectClip clip(&screenGraphics, clipToPixels ? screenRect.createIntersection(changedPixels) : screenRect);
       if (clip)
         drawSpriteUnclippedRect(editorGraphics.get(), updateRect);
     }

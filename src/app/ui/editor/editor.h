@@ -149,7 +149,7 @@ public:
   void updateEditor();
 
   // Draws the sprite taking care of the whole clipping region.
-  void drawSpriteClipped(const gfx::Region& updateRegion);
+  void drawSpriteClipped(const gfx::Region& updateRegion, bool onlyChangedPixels = false);
   void drawSpriteUnclippedRect(ui::Graphics* g, const gfx::Rect& rc);
 
   void flashCurrentLayer();

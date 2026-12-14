@@ -16,3 +16,5 @@ After the iframe loads, transfer one MessagePort to it using `{type: "besprited:
 A native Save waits for the host's response. A failure or timeout keeps the document dirty. A .png export is distinct from saving the editable layered document.
 
 Run `node --test test/compat/browser_project_file.cjs` for the message handshake and failed-save retry tests. Run `test/compat/slice_roundtrip.py` using Python with `ASEPRITE` and `BESPRITED` set to the native binaries for the file-compatibility check.
+
+With Playwright, pngjs and the Aseprite CLI installed, run `node test/compat/browser_brush.cjs /path/to/web/bin` against the compiled browser bundle. The test opens a real sprite, draws curves with coalesced mouse, pen and touch samples, saves through the native editor and checks the resulting pixels. Set `CHROMIUM` to use a system Chromium executable.
