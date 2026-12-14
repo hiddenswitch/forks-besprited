@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#define qoi_encode besprited_qoi_encode
+#define qoi_decode besprited_qoi_decode
 #define QOI_IMPLEMENTATION
 #include <qoi.h>
 

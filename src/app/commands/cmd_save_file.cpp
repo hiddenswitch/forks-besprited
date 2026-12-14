@@ -38,6 +38,12 @@
 
 #include <memory>
 
+#ifdef __EMSCRIPTEN__
+#include <atomic>
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+
 namespace app
 {
 
@@ -149,6 +155,30 @@ static bool save_document_in_background(const Context* context, const Document* 
     return false;
   }
 
+#ifdef __EMSCRIPTEN__
+  if (document->filename() == "/tmp/project.aseprite")
+  {
+    // The editor runs on a pthread. Keep the browser event loop available for the host's acknowledgement.
+    std::atomic<int32_t> result{0};
+    MAIN_THREAD_EM_ASM({
+      const slot = $0;
+      const path = UTF8ToString($1);
+      const finish = ok => {
+        Atomics.store(HEAP32, slot >>> 2, ok ? 1 : -1);
+        Atomics.notify(HEAP32, slot >>> 2, 1);
+      };
+      Promise.resolve().then(() => Module.persistProjectFile(path)).then(finish, () => finish(false));
+    }, &result, document->filename().c_str());
+    while (!result.load())
+      emscripten_futex_wait(&result, 0, 1000);
+    if (result.load() < 0)
+    {
+      Console().error("Project save failed. Your edits are still open; save again to retry.");
+      const_cast<Document*>(document)->impossibleToBackToSavedState();
+      return false;
+    }
+  }
+#endif
   if (context->isUIAvailable() && App::instance()->isGui())
   {
     App::instance()->recentFiles()->addRecentFile(document->filename().c_str());

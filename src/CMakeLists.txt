@@ -157,6 +157,17 @@ if((WIN32 OR APPLE) AND NOT GEN_ONLY)
   set_target_properties(besprited PROPERTIES OUTPUT_NAME Besprited)
 endif()
 
+if(EMSCRIPTEN)
+  add_dependencies(besprited copy_data)
+  target_link_options(besprited PRIVATE --pre-js "${PROJECT_SOURCE_DIR}/emscripten/project-file.js"
+    --preload-file "${CMAKE_BINARY_DIR}/bin/data@/data"
+    "SHELL:-s PTHREAD_POOL_SIZE=4" "SHELL:-s ALLOW_MEMORY_GROWTH=1"
+    "-sMAX_WEBGL_VERSION=2" "-sEXPORTED_RUNTIME_METHODS=cwrap"
+    "-sEXPORTED_FUNCTIONS=_main,_onPointerEvent,_onTouchPointer,_onTypedText,_onTypedKey"
+    "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=\$stringToNewUTF8")
+  set_target_properties(besprited PROPERTIES SUFFIX ".html")
+endif()
+
 # Add libresprite as an alias target for backward compatibility
 add_custom_target(libresprite DEPENDS besprited)
 

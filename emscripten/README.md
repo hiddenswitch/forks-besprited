@@ -1,0 +1,18 @@
+# Embedded Besprited
+
+The browser editor uses SDL2 and pthreads. Serve the HTML, JS, WASM, worker scripts and data together over HTTPS with cross-origin isolation enabled. Check `window.crossOriginIsolated` before opening the widget. The embedding page and editor must share an origin.
+
+Build the toolchain image in this directory. Inside the toolchain, set `VCPKG_ROOT` to a writable checkout of microsoft/vcpkg at `0dd40d9109fe8ba51ef830f351234549de3b6adc` with its bootstrap script run. Set `BUILD_DIR` to an absolute writable path, then run `emscripten/build.sh`. The host generator and the WebAssembly build use separate build directories.
+
+## Opening and saving
+
+After the iframe loads, transfer one MessagePort to it using `{type: "besprited:connect"}` and the exact site origin. Each iframe edits one project document. The parent retains the project credentials and associates its port with the selected asset.
+
+1. On `ready`, send `{type: "open", bytes}`, where bytes is the layered .aseprite file as an ArrayBuffer.
+2. Handle `open-failed` by displaying its message. On `conversion-required`, explain that Save will produce a separate asset.
+3. On `{type: "save", id, bytes}`, commit the file and project revision under the current user's project permissions. Reply with `{type: "saved", id}` after commit or `{type: "save-failed", id}` on error.
+4. On `save-copy`, create a separate asset instead of replacing the original. Request identifiers are local to the iframe session; combine them with the editor session ID for idempotent persistence.
+
+A native Save waits for the host's response. A failure or timeout keeps the document dirty. A .png export is distinct from saving the editable layered document.
+
+Run `node --test test/compat/browser_project_file.cjs` for the message handshake and failed-save retry tests. Run `test/compat/slice_roundtrip.py` using Python with `ASEPRITE` and `BESPRITED` set to the native binaries for the file-compatibility check.

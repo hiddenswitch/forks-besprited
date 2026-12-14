@@ -1,3 +1,10 @@
+set(BESPRITED_GENERATOR "${CMAKE_BINARY_DIR}/bin/gen" CACHE FILEPATH "Host executable used to generate source files")
+if(CMAKE_CROSSCOMPILING)
+  set(BESPRITED_GENERATOR_DEPENDENCY "${BESPRITED_GENERATOR}")
+else()
+  set(BESPRITED_GENERATOR_DEPENDENCY gen)
+endif()
+
 # Aseprite    | Copyright (C) 2001-2016 David Capello
 # LibreSprite | Copyright (C) 2021-2026 LibreSprite contributors
 # Besprited   | Copyright (C) 2026      Veritaware
@@ -10,11 +17,11 @@ foreach(widget_file ${widget_files})
 
   add_custom_command(
     OUTPUT ${output_fn}
-    COMMAND ${CMAKE_BINARY_DIR}/bin/gen --input ${widget_file} --widgetid ${widget_name} > ${output_fn}.tmp
+    COMMAND ${BESPRITED_GENERATOR} --input ${widget_file} --widgetid ${widget_name} > ${output_fn}.tmp
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${output_fn}.tmp ${output_fn}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     MAIN_DEPENDENCY ${widget_file}
-    DEPENDS gen)
+    DEPENDS ${BESPRITED_GENERATOR_DEPENDENCY})
 
   list(APPEND generated_files ${output_fn})
 endforeach()
@@ -25,21 +32,21 @@ set(pref_xml ${CMAKE_SOURCE_DIR}/data/pref.xml)
 set(output_fn ${CMAKE_CURRENT_BINARY_DIR}/pref.xml.h)
 add_custom_command(
   OUTPUT ${output_fn}
-  COMMAND ${CMAKE_BINARY_DIR}/bin/gen --input ${pref_xml} --pref-h > ${output_fn}.tmp
+  COMMAND ${BESPRITED_GENERATOR} --input ${pref_xml} --pref-h > ${output_fn}.tmp
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${output_fn}.tmp ${output_fn}
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   MAIN_DEPENDENCY ${pref_xml}
-  DEPENDS gen)
+  DEPENDS ${BESPRITED_GENERATOR_DEPENDENCY})
 list(APPEND generated_files ${output_fn})
 
 set(output_fn ${CMAKE_CURRENT_BINARY_DIR}/pref.xml.cpp)
 add_custom_command(
   OUTPUT ${output_fn}
-  COMMAND ${CMAKE_BINARY_DIR}/bin/gen --input ${pref_xml} --pref-cpp > ${output_fn}.tmp
+  COMMAND ${BESPRITED_GENERATOR} --input ${pref_xml} --pref-cpp > ${output_fn}.tmp
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${output_fn}.tmp ${output_fn}
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   MAIN_DEPENDENCY ${pref_xml}
-  DEPENDS gen)
+  DEPENDS ${BESPRITED_GENERATOR_DEPENDENCY})
 list(APPEND generated_files ${output_fn})
 
 # Generate generated_skin.h from data/skins/default/skin.xml
@@ -47,11 +54,11 @@ set(skin_xml ${CMAKE_SOURCE_DIR}/data/skins/default/skin.xml)
 set(output_fn ${CMAKE_CURRENT_BINARY_DIR}/skin.xml.h)
 add_custom_command(
   OUTPUT ${output_fn}
-  COMMAND ${CMAKE_BINARY_DIR}/bin/gen --input ${skin_xml} --skin > ${output_fn}.tmp
+  COMMAND ${BESPRITED_GENERATOR} --input ${skin_xml} --skin > ${output_fn}.tmp
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${output_fn}.tmp ${output_fn}
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   MAIN_DEPENDENCY ${skin_xml}
-  DEPENDS gen)
+  DEPENDS ${BESPRITED_GENERATOR_DEPENDENCY})
 list(APPEND generated_files ${output_fn})
 
 # Directory where generated files by "gen" utility will stay.
@@ -369,6 +376,7 @@ add_library(app-lib
   script/api/file_script.cpp
   script/api/filesystem_script.cpp
   script/api/http_internal.cpp
+  script/api/http_internal_wasm.cpp
   script/api/http_script.cpp
   script/api/server_script.cpp
   script/api/server_script_wasm.cpp
