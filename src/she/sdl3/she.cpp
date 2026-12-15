@@ -255,18 +255,38 @@ she::KeyModifiers getSheModifiers()
 #ifdef __EMSCRIPTEN__
 // clang-format off
 EM_JS(void, sync_canvas_backing_size, (int* outW, int* outH), {
-  const canvas = Module.canvas;
-  const dpr = window.devicePixelRatio || 1;
-  const hostW = document.documentElement.clientWidth || window.innerWidth || 1;
-  const hostH = document.documentElement.clientHeight || window.innerHeight || 1;
-  const backingW = Math.max(1, Math.floor(hostW * dpr));
-  const backingH = Math.max(1, Math.floor(hostH * dpr));
-  const cssW = (backingW / dpr) + 'px';
-  const cssH = (backingH / dpr) + 'px';
-  if (canvas.style.width !== cssW) canvas.style.width = cssW;
-  if (canvas.style.height !== cssH) canvas.style.height = cssH;
-  HEAP32[outW >> 2] = backingW;
-  HEAP32[outH >> 2] = backingH;
+  let state = Module._backingSizeCache;
+  if (!state) {
+    state = Module._backingSizeCache = { w: 0, h: 0, dirty: true };
+    const markDirty = () => { state.dirty = true; };
+    window.addEventListener('resize', markDirty, { passive: true });
+    if (typeof ResizeObserver !== 'undefined' && document.documentElement) {
+      try {
+        const ro = new ResizeObserver(markDirty);
+        ro.observe(document.documentElement);
+      } catch {}
+    }
+  }
+  if (state.dirty || state.w <= 4 || state.h <= 4 || state.lastDpr !== (window.devicePixelRatio || 1)) {
+    const canvas = Module.canvas;
+    const dpr = window.devicePixelRatio || 1;
+    const hostW = window.innerWidth || document.documentElement.clientWidth || 1;
+    const hostH = window.innerHeight || document.documentElement.clientHeight || 1;
+    const backingW = Math.max(1, Math.floor(hostW * dpr));
+    const backingH = Math.max(1, Math.floor(hostH * dpr));
+    const cssW = (backingW / dpr) + 'px';
+    const cssH = (backingH / dpr) + 'px';
+    if (canvas.style.width !== cssW) canvas.style.width = cssW;
+    if (canvas.style.height !== cssH) canvas.style.height = cssH;
+    state.w = backingW;
+    state.h = backingH;
+    state.lastDpr = dpr;
+    if (backingW > 4 && backingH > 4) {
+      state.dirty = false;
+    }
+  }
+  HEAP32[outW >> 2] = state.w;
+  HEAP32[outH >> 2] = state.h;
 });
 // clang-format on
 
@@ -915,6 +935,8 @@ class SDL3EventQueue : public EventQueue
 public:
   PointerType pointerType = PointerType::Mouse;
   std::chrono::steady_clock::time_point lastUpTime = std::chrono::steady_clock::now();
+  uint8_t lastUpButton = 0;
+  gfx::Point lastUpPos{-9999, -9999};
 
   SDL3EventQueue()
   {
@@ -1232,7 +1254,8 @@ public:
       {
         auto type = sdlEvent.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? Event::MouseDown : Event::MouseUp;
         event.setType(type);
-        event.setPosition(toSurfacePoint(sdlEvent.button.x, sdlEvent.button.y));
+        const gfx::Point surfacePos = toSurfacePoint(sdlEvent.button.x, sdlEvent.button.y);
+        event.setPosition(surfacePos);
         event.setButton(mouseButtonMapping[sdlEvent.button.button]);
         event.setModifiers(getSheModifiers());
 
@@ -1257,15 +1280,25 @@ public:
         // still follows). ui::Widget turns it back into a mouse down, so
         // emitting it after the release left a press with no release,
         // which kept a freehand stroke running after a quick double tap.
+        // Only synthesize double-click for left-button presses near the
+        // previous left-button release so right-clicks never misfire.
         if (sdlEvent.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
         {
           using namespace std::chrono_literals;
-          if (delta < 200ms)
+          if (sdlEvent.button.button == SDL_BUTTON_LEFT &&
+              lastUpButton == SDL_BUTTON_LEFT &&
+              delta < 200ms &&
+              std::abs(surfacePos.x - lastUpPos.x) <= 6 &&
+              std::abs(surfacePos.y - lastUpPos.y) <= 6)
+          {
             event.setType(Event::MouseDoubleClick);
+          }
         }
         else
         {
           lastUpTime = now;
+          lastUpButton = sdlEvent.button.button;
+          lastUpPos = surfacePos;
         }
 
         return;
@@ -1414,6 +1447,7 @@ public:
   }
 
   void queueEvent(const Event& event) override { m_events.push(event); }
+  [[nodiscard]] bool hasQueuedEvents() const { return !m_events.empty(); }
 
 private:
   base::concurrent_queue<Event> m_events;
@@ -1525,6 +1559,11 @@ public:
                        event.setType(Event::DropFiles);
                        event.setFiles({path});
                        static_cast<SDL3EventQueue*>(EventQueue::instance())->queueEvent(event);
+                       if (auto* sys = static_cast<SDL3System*>(g_instance))
+                       {
+                         sys->sleeping.store(false, std::memory_order_seq_cst);
+                         sys->sleeping.notify_one();
+                       }
                      });
 
     EM_ASM({ Module.projectFileReady?.(); });
@@ -1544,6 +1583,11 @@ public:
           emscripten_set_main_loop(
               []
               {
+                static double s_lastLoopMs = 0.0;
+                const double nowMs = emscripten_get_now();
+                if (nowMs - s_lastLoopMs < 4.0)
+                  return;
+                s_lastLoopMs = nowMs;
                 patchEventListeners();
                 static_cast<SDL3System*>(g_instance)->refresh();
               },

@@ -186,6 +186,16 @@ private:
   std::uint64_t m_flatCacheKey = 0;
   doc::ImageBufferPtr m_flatCacheBuffer;
   std::unique_ptr<doc::Image> m_flatCacheImage;
+
+  std::uint64_t m_sandwichKey = 0;
+  std::uint64_t m_sandwichLayerId = 0;
+  bool m_sandwichAboveAllNormal = false;
+  doc::ImageBufferPtr m_sandwichBelowBuffer;
+  std::unique_ptr<doc::Image> m_sandwichBelowImage;
+  doc::ImageBufferPtr m_sandwichAboveBuffer;
+  std::unique_ptr<doc::Image> m_sandwichAboveImage;
+  doc::ImageBufferPtr m_sandwichScratchBuffer;
+
   doc::ImageBufferPtr m_checkeredBgBuffer;
 };
 

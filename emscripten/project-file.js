@@ -48,23 +48,84 @@ if (typeof window !== 'undefined' && window.parent !== window) {
 
   function getPngWorker() {
     if (pngWorker !== undefined) return pngWorker;
-    if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' ||
+        typeof URL.createObjectURL !== 'function' ||
+        (typeof CompressionStream === 'undefined' && typeof OffscreenCanvas === 'undefined')) {
       pngWorker = null;
       return null;
     }
     try {
       const code = [
+        'const crcTable = new Uint32Array(256);',
+        'for (let n = 0; n < 256; n++) {',
+        '  let c = n;',
+        '  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);',
+        '  crcTable[n] = c >>> 0;',
+        '}',
+        'function crc32(typeBytes, dataBytes) {',
+        '  let c = 0xffffffff;',
+        '  for (let i = 0; i < typeBytes.length; i++) c = crcTable[(c ^ typeBytes[i]) & 0xff] ^ (c >>> 8);',
+        '  for (let i = 0; i < dataBytes.length; i++) c = crcTable[(c ^ dataBytes[i]) & 0xff] ^ (c >>> 8);',
+        '  return (c ^ 0xffffffff) >>> 0;',
+        '}',
+        'function makeChunk(typeStr, dataBytes) {',
+        '  const t = new Uint8Array([typeStr.charCodeAt(0), typeStr.charCodeAt(1), typeStr.charCodeAt(2), typeStr.charCodeAt(3)]);',
+        '  const out = new Uint8Array(12 + dataBytes.length);',
+        '  const dv = new DataView(out.buffer);',
+        '  dv.setUint32(0, dataBytes.length, false);',
+        '  out.set(t, 4);',
+        '  out.set(dataBytes, 8);',
+        '  dv.setUint32(8 + dataBytes.length, crc32(t, dataBytes), false);',
+        '  return out;',
+        '}',
+        'async function encodePngCpu(srcBytes, width, height) {',
+        '  const rowBytes = width * 4;',
+        '  const stride = rowBytes + 1;',
+        '  const raw = new Uint8Array(stride * height);',
+        '  for (let y = 0; y < height; y++) {',
+        '    const dstOff = y * stride;',
+        '    raw[dstOff] = 0;',
+        '    raw.set(srcBytes.subarray(y * rowBytes, (y + 1) * rowBytes), dstOff + 1);',
+        '  }',
+        '  const cs = new CompressionStream("deflate");',
+        '  const writer = cs.writable.getWriter();',
+        '  writer.write(raw);',
+        '  writer.close();',
+        '  const idatPayload = new Uint8Array(await new Response(cs.readable).arrayBuffer());',
+        '  const ihdr = new Uint8Array(13);',
+        '  const idv = new DataView(ihdr.buffer);',
+        '  idv.setUint32(0, width, false);',
+        '  idv.setUint32(4, height, false);',
+        '  ihdr[8] = 8;',
+        '  ihdr[9] = 6;',
+        '  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);',
+        '  const cIhdr = makeChunk("IHDR", ihdr);',
+        '  const cIdat = makeChunk("IDAT", idatPayload);',
+        '  const cIend = makeChunk("IEND", new Uint8Array(0));',
+        '  const png = new Uint8Array(sig.length + cIhdr.length + cIdat.length + cIend.length);',
+        '  let off = 0;',
+        '  for (const part of [sig, cIhdr, cIdat, cIend]) { png.set(part, off); off += part.length; }',
+        '  return png.buffer;',
+        '}',
         'let canvas, ctx;',
         'self.onmessage = async ({ data }) => {',
-        '  const { seq, width, height, buffer } = data;',
+        '  const { seq, width, height, buffer, sharedBuffer, byteOffset } = data;',
         '  try {',
-        '    if (!canvas || canvas.width !== width || canvas.height !== height) {',
-        '      canvas = new OffscreenCanvas(width, height);',
-        '      ctx = canvas.getContext("2d");',
+        '    const src = sharedBuffer ? new Uint8Array(sharedBuffer, byteOffset, width * height * 4) : new Uint8Array(buffer);',
+        '    let pngBytes;',
+        '    if (typeof CompressionStream !== "undefined") {',
+        '      pngBytes = await encodePngCpu(src, width, height);',
+        '    } else {',
+        '      if (!canvas || canvas.width !== width || canvas.height !== height) {',
+        '        canvas = new OffscreenCanvas(width, height);',
+        '        ctx = canvas.getContext("2d");',
+        '      }',
+        '      const pixels = new Uint8ClampedArray(width * height * 4);',
+        '      pixels.set(src);',
+        '      ctx.putImageData(new ImageData(pixels, width, height), 0, 0);',
+        '      const blob = await canvas.convertToBlob({ type: "image/png" });',
+        '      pngBytes = await blob.arrayBuffer();',
         '    }',
-        '    ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);',
-        '    const blob = await canvas.convertToBlob({ type: "image/png" });',
-        '    const pngBytes = await blob.arrayBuffer();',
         '    self.postMessage({ seq, pngBytes }, [pngBytes]);',
         '  } catch (err) {',
         '    self.postMessage({ seq, error: err && err.message ? err.message : String(err) });',
@@ -80,7 +141,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (data.error) cb.reject(new Error(data.error));
         else cb.resolve(data.pngBytes);
       };
-      pngWorker.onerror = () => {
+      pngWorker.onerror = (err) => {
+        for (const [, cb] of pngWorkerCallbacks) {
+          cb.reject(new Error(err && err.message ? err.message : 'PNG worker failed'));
+        }
+        pngWorkerCallbacks.clear();
         pngWorker = null;
       };
     } catch {
@@ -89,8 +154,12 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     return pngWorker;
   }
 
-  const dispatch = path => Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}}));
+  const dispatch = path => {
+    Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
+  };
   Module.workshopFailed = message => {
+    Module._workshopAsyncSave = false;
+    Module._pendingWorkshopSave = undefined;
     if (!operation) return;
     pendingData = undefined;
     connection.postMessage({type:'operation-failed', id:operation, message});
@@ -112,6 +181,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       connection.postMessage({type:'operation-failed', id, message: error.message});
     }
   };
+  function liveHeapU8() {
+    if (typeof wasmMemory !== 'undefined' && wasmMemory && wasmMemory.buffer) {
+      return new Uint8Array(wasmMemory.buffer);
+    }
+    return HEAPU8;
+  }
+
   Module.workshopBinaryResult = (jsonStr, ptr, byteLength) => {
     if (!operation) return;
     const id = operation;
@@ -120,7 +196,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     try {
       const data = JSON.parse(jsonStr);
       const raw = new Uint8Array(byteLength);
-      if (byteLength > 0) raw.set(HEAPU8.subarray(ptr, ptr + byteLength));
+      if (byteLength > 0) raw.set(liveHeapU8().subarray(ptr, ptr + byteLength));
       const bytes = raw.buffer;
       connection.postMessage({type:'operation-binary', id, data, bytes}, [bytes]);
     } catch (error) {
@@ -131,19 +207,38 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     if (!operation) return;
     const id = operation;
     const data = pendingData;
+    const savePromise = Module._pendingWorkshopSave;
+    Module._workshopAsyncSave = false;
+    Module._pendingWorkshopSave = undefined;
     pendingData = undefined;
     const byteLength = w * h * 4;
-    const pixels = new Uint8ClampedArray(byteLength);
-    pixels.set(HEAPU8.subarray(ptr, ptr + byteLength));
+    const worker = getPngWorker();
+    const heap = liveHeapU8();
+    const canShareDirectly = Boolean(
+      worker && typeof SharedArrayBuffer !== 'undefined' && heap.buffer instanceof SharedArrayBuffer
+    );
+    let fallbackPixels = null;
+    if (!canShareDirectly) {
+      fallbackPixels = new Uint8ClampedArray(byteLength);
+      fallbackPixels.set(heap.subarray(ptr, ptr + byteLength));
+    }
     const encodeAndSend = async () => {
       try {
+        if (savePromise) {
+          const savedOk = await savePromise;
+          if (!savedOk) throw new Error('Could not save the edited document.');
+        }
         let bytes;
-        const worker = getPngWorker();
         if (worker) {
           const seq = ++pngWorkerSeq;
+          const curBuf = liveHeapU8().buffer;
           bytes = await new Promise((resolve, reject) => {
             pngWorkerCallbacks.set(seq, { resolve, reject });
-            worker.postMessage({ seq, width: w, height: h, buffer: pixels.buffer }, [pixels.buffer]);
+            if (canShareDirectly) {
+              worker.postMessage({ seq, width: w, height: h, sharedBuffer: curBuf, byteOffset: ptr });
+            } else {
+              worker.postMessage({ seq, width: w, height: h, buffer: fallbackPixels.buffer }, [fallbackPixels.buffer]);
+            }
           });
         } else {
           if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
@@ -152,7 +247,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
               : Object.assign(document.createElement('canvas'), { width: w, height: h });
             captureCtx = captureCanvas.getContext('2d');
           }
-          captureCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
+          captureCtx.putImageData(new ImageData(fallbackPixels, w, h), 0, 0);
           const blob = captureCanvas.convertToBlob
             ? await captureCanvas.convertToBlob({ type: 'image/png' })
             : await new Promise(resolve => captureCanvas.toBlob(resolve, 'image/png'));
@@ -166,8 +261,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         operation = undefined;
       } catch (error) { Module.workshopFailed(error.message); }
     };
-    if (waitPresent) requestAnimationFrame(() => { encodeAndSend(); });
-    else encodeAndSend();
+    encodeAndSend();
   };
 
   function encodePaintBatch(batch, integer) {
@@ -193,9 +287,17 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       if (copyOnly) connection.postMessage({type: 'conversion-required'});
       FS.writeFile(file, new Uint8Array(data.bytes));
       opened = true;
-      Module.canvas.dispatchEvent(new CustomEvent('readFile', { detail: { path: file } }));
+      dispatch(file);
     } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
       operation = data.id;
+      Module._pendingWorkshopSave = undefined;
+      Module._workshopAsyncSave = (
+        data.action === 'paint' ||
+        data.action === 'undo' ||
+        data.action === 'redo' ||
+        data.action === 'save' ||
+        data.action === 'set-layer-visibility'
+      );
       try {
         if (data.action === 'capture') dispatch('/tmp/workshop-capture');
         else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
@@ -242,6 +344,12 @@ if (typeof window !== 'undefined' && window.parent !== window) {
           dispatch('/tmp/workshop-command');
         } else throw new Error('Unknown editor operation');
       } catch (error) { Module.workshopFailed(error.message); }
+    } else if (data.type === 'editor-operation' && typeof data.id === 'string') {
+      connection.postMessage({
+        type: 'operation-failed',
+        id: data.id,
+        message: !ready || !opened ? 'Document is not open yet.' : 'Another editor operation is already in progress.',
+      });
     } else if (data.type === 'saved' || data.type === 'save-failed') {
       const finish = pending.get(data.id);
       if (finish) finish(data.type === 'saved');
@@ -259,9 +367,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     ready = true;
     connection?.postMessage({ type: 'ready' });
   };
-  Module.persistProjectFile = (path) => {
-    if (!connection || !opened || path !== file) return Promise.resolve(false);
-    const bytes = FS.readFile(file).slice().buffer;
+  function sendSaveBufferToHost(bytes) {
     const id = ++serial;
     return new Promise(resolve => {
       const timeout = setTimeout(() => finish(false), 60000);
@@ -274,5 +380,20 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       try { connection.postMessage({ type: copyOnly ? 'save-copy' : 'save', id, bytes }, [bytes]); }
       catch { finish(false); }
     });
+  }
+  Module.persistProjectBytes = (ptr, byteLength) => {
+    try {
+      if (!connection || !opened || !ptr || byteLength < 128) return Promise.resolve(false);
+      const bytes = new Uint8Array(byteLength);
+      bytes.set(liveHeapU8().subarray(ptr, ptr + byteLength));
+      return sendSaveBufferToHost(bytes.buffer);
+    } catch {
+      return Promise.resolve(false);
+    }
+  };
+  Module.persistProjectFile = (path) => {
+    if (!connection || !opened || path !== file) return Promise.resolve(false);
+    const bytes = FS.readFile(file).slice().buffer;
+    return sendSaveBufferToHost(bytes);
   };
 }

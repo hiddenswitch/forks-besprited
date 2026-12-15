@@ -51,6 +51,7 @@
 #ifdef __EMSCRIPTEN__
 #include "app/context_access.h"
 #include "app/transaction.h"
+#include "app/ui/editor/drawing_state.h"
 #include "app/ui/timeline.h"
 #include "app/util/expand_cel_canvas.h"
 #include "doc/blend_internals.h"
@@ -415,29 +416,110 @@ void defer_invalid_rect(const gfx::Rect& rc)
 }
 
 #ifdef __EMSCRIPTEN__
+extern bool g_workshopAsyncSaveActive;
+
+struct ScopedWorkshopAsyncSave
+{
+  bool prev;
+  ScopedWorkshopAsyncSave() : prev(g_workshopAsyncSaveActive) { g_workshopAsyncSaveActive = true; }
+  ~ScopedWorkshopAsyncSave() { g_workshopAsyncSaveActive = prev; }
+};
+
+static void emitWorkshopFailedAsync(const std::string& msg)
+{
+  static std::string s_errRing[4];
+  static size_t s_errSlot = 0;
+  auto& slot = s_errRing[s_errSlot];
+  s_errSlot = (s_errSlot + 1) & 3;
+  slot = msg;
+  MAIN_THREAD_ASYNC_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, slot.c_str());
+}
+
+static void emitWorkshopSetDataAsync(const std::string& json)
+{
+  static std::string s_dataRing[4];
+  static size_t s_dataSlot = 0;
+  auto& slot = s_dataRing[s_dataSlot];
+  s_dataSlot = (s_dataSlot + 1) & 3;
+  slot = json;
+  MAIN_THREAD_ASYNC_EM_ASM({ Module.workshopSetData(UTF8ToString($0)); }, slot.c_str());
+}
+
+static void emitWorkshopResultAsync(const std::string& json)
+{
+  static std::string s_resRing[4];
+  static size_t s_resSlot = 0;
+  auto& slot = s_resRing[s_resSlot];
+  s_resSlot = (s_resSlot + 1) & 3;
+  slot = json;
+  MAIN_THREAD_ASYNC_EM_ASM({ Module.workshopResult(UTF8ToString($0)); }, slot.c_str());
+}
+
+static void emitWorkshopBinaryResultAsync(std::string&& json, std::vector<uint8_t>&& bin)
+{
+  static std::string s_binJsonRing[4];
+  static std::vector<uint8_t> s_binDataRing[4];
+  static size_t s_binSlot = 0;
+  const size_t idx = s_binSlot;
+  s_binSlot = (s_binSlot + 1) & 3;
+  s_binJsonRing[idx] = std::move(json);
+  s_binDataRing[idx] = std::move(bin);
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        Module.workshopBinaryResult(UTF8ToString($0), $1, $2);
+      },
+      s_binJsonRing[idx].c_str(),
+      s_binDataRing[idx].empty() ? nullptr : s_binDataRing[idx].data(),
+      static_cast<int>(s_binDataRing[idx].size()));
+}
+
 static void emitWorkshopFrameAsync(bool waitPresent)
 {
   auto* surface = main_display->getSurface();
   she::SurfaceLock lock(surface);
   const int w = surface->width(), h = surface->height();
-  if (w < 1 || h < 2 || size_t(w) * h > 16777216)
-    throw std::runtime_error("Editor viewport is unavailable or exceeds 16 megapixels.");
-  static std::vector<uint32_t> captureRgba;
-  captureRgba.resize(size_t(w) * size_t(h));
+  if (w < 1 || h < 2 || size_t(w) * h > 33554432)
+    throw std::runtime_error("Editor viewport is unavailable or exceeds 32 megapixels.");
+  // Keep 1:1 viewport screenshots up to 1920x1200; on 4K/5K HiDPI displays (e.g. 5004x2642
+  // where ui::guiscale() == 4), divide by ui::guiscale() so every 1px UI border/font glyph lands
+  // on an exact integer boundary (1251x660 logical 1:1 UI) without 53 MB copies during 120 Hz input.
+  const int step = (w > 1920 || h > 1200) ? std::max(2, ui::guiscale()) : 1;
+  const int outW = std::max(1, w / step);
+  const int outH = std::max(1, h / step);
+
+  static std::vector<uint32_t> captureRing[4];
+  static size_t ringSlot = 0;
+  auto& captureRgba = captureRing[ringSlot];
+  ringSlot = (ringSlot + 1) & 3;
+
+  captureRgba.resize(size_t(outW) * size_t(outH));
   const ptrdiff_t strideBytes = surface->getData(0, 1) - surface->getData(0, 0);
   const uint8_t* srcBase = surface->getData(0, 0);
-  for (int y = 0; y < h; ++y)
+  if (step == 1)
   {
-    const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y) * strideBytes);
-    uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(w);
-    for (int x = 0; x < w; ++x)
-      dstRow[x] = srcRow[x] | 0xFF000000u;
+    for (int y = 0; y < outH; ++y)
+    {
+      const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y) * strideBytes);
+      uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(outW);
+      for (int x = 0; x < outW; ++x)
+        dstRow[x] = srcRow[x] | 0xFF000000u;
+    }
+  }
+  else
+  {
+    for (int y = 0; y < outH; ++y)
+    {
+      const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y * step) * strideBytes);
+      uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(outW);
+      for (int x = 0; x < outW; ++x)
+        dstRow[x] = srcRow[x * step] | 0xFF000000u;
+    }
   }
   MAIN_THREAD_ASYNC_EM_ASM(
       {
         Module.workshopFrame($0, $1, $2, $3);
       },
-      captureRgba.data(), w, h, waitPresent ? 1 : 0);
+      captureRgba.data(), outW, outH, waitPresent ? 1 : 0);
 }
 
 static std::string escapeWorkshopJsonString(const std::string& s)
@@ -632,7 +714,7 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     }
 
     {
-      ContextWriter writer(ctx, 500);
+      ContextWriter writer(ctx, 0);
       auto* sprite = writer.sprite();
       if (frame < 0)
         frame = writer.frame();
@@ -694,7 +776,10 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
           editor->setLayer(resolved.back().layer);
       }
     }
-    ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    {
+      ScopedWorkshopAsyncSave asyncSave;
+      ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    }
     if (document->isModified())
       throw std::runtime_error("Could not save the edited document.");
     manager->flushRedraw();
@@ -703,9 +788,46 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    emitWorkshopFailedAsync(e.what());
   }
 }
+
+struct WorkshopUiThreadReadAccess
+{
+  app::Document* doc = nullptr;
+  doc::Site site;
+  bool holdsReadLock = false;
+
+  explicit WorkshopUiThreadReadAccess(UIContext* ctx)
+    : doc(ctx ? ctx->activeDocument() : nullptr)
+    , site(ctx ? ctx->activeSite() : doc::Site())
+  {
+    if (!doc)
+      throw std::runtime_error("Activate the project document in Besprited.");
+    if (doc->lock(app::Document::ReadLock, 0))
+    {
+      holdsReadLock = true;
+      return;
+    }
+    // Never sleep on the UI worker thread waiting for a lock held by an active
+    // interactive brush stroke (DrawingState) on this exact thread.
+    auto* editor = ctx->activeEditor();
+    const bool uiThreadInDrawingStroke =
+        (editor && editor->document() == doc && dynamic_cast<DrawingState*>(editor->getState().get()) != nullptr);
+    if (!uiThreadInDrawingStroke)
+      throw CannotReadDocumentException();
+  }
+
+  ~WorkshopUiThreadReadAccess()
+  {
+    if (holdsReadLock && doc)
+      doc->unlock();
+  }
+
+  const doc::Sprite* sprite() const { return site.sprite(); }
+  const doc::Layer* layer() const { return site.layer(); }
+  doc::frame_t frame() const { return site.frame(); }
+};
 
 static void handleWorkshopLayers(UIContext* ctx)
 {
@@ -717,7 +839,7 @@ static void handleWorkshopLayers(UIContext* ctx)
 
     std::string json;
     {
-      const ContextReader reader(ctx, 500);
+      const WorkshopUiThreadReadAccess reader(ctx);
       const auto* sprite = reader.sprite();
       if (!sprite)
         throw std::runtime_error("No active sprite.");
@@ -749,11 +871,11 @@ static void handleWorkshopLayers(UIContext* ctx)
       json = os.str();
     }
 
-    MAIN_THREAD_EM_ASM({ Module.workshopResult(UTF8ToString($0)); }, json.c_str());
+    emitWorkshopResultAsync(json);
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    emitWorkshopFailedAsync(e.what());
   }
 }
 
@@ -780,7 +902,7 @@ static void handleWorkshopLayerProps(UIContext* ctx)
 
     std::string layerJson;
     {
-      ContextWriter writer(ctx, 500);
+      ContextWriter writer(ctx, 0);
       auto* sprite = writer.sprite();
       auto* layer = resolveWorkshopTargetLayer(sprite, writer.layer(), layerIndex, layerPath);
       if (!layer)
@@ -813,17 +935,18 @@ static void handleWorkshopLayerProps(UIContext* ctx)
 
     if (persist == 1)
     {
+      ScopedWorkshopAsyncSave asyncSave;
       ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
     }
     manager->invalidate();
     manager->flushRedraw();
     manager->dispatchMessages();
-    MAIN_THREAD_EM_ASM({ Module.workshopSetData(UTF8ToString($0)); }, layerJson.c_str());
+    emitWorkshopSetDataAsync(layerJson);
     emitWorkshopFrameAsync(true);
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    emitWorkshopFailedAsync(e.what());
   }
 }
 
@@ -851,18 +974,23 @@ static void handleWorkshopCommand(UIContext* ctx)
     {
       throw std::runtime_error("Unknown editor command.");
     }
-    ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    {
+      ScopedWorkshopAsyncSave asyncSave;
+      ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+    }
     if (document->isModified())
       throw std::runtime_error("Could not save the edited document.");
     if (mutatesView)
+    {
       manager->invalidate();
-    manager->flushRedraw();
-    manager->dispatchMessages();
-    emitWorkshopFrameAsync(true);
+      manager->flushRedraw();
+      manager->dispatchMessages();
+    }
+    emitWorkshopFrameAsync(mutatesView);
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    emitWorkshopFailedAsync(e.what());
   }
 }
 
@@ -1197,7 +1325,7 @@ static void handleWorkshopInspect(UIContext* ctx)
     std::vector<uint8_t> binaryOut;
 
     {
-      const ContextReader reader(ctx, 500);
+      const WorkshopUiThreadReadAccess reader(ctx);
       const auto* sprite = reader.sprite();
       if (!sprite)
         throw std::runtime_error("No active sprite.");
@@ -1973,15 +2101,11 @@ static void handleWorkshopInspect(UIContext* ctx)
       }
     }
 
-    MAIN_THREAD_EM_ASM(
-        {
-          Module.workshopBinaryResult(UTF8ToString($0), $1, $2);
-        },
-        responseJson.c_str(), binaryOut.empty() ? nullptr : binaryOut.data(), int(binaryOut.size()));
+    emitWorkshopBinaryResultAsync(std::move(responseJson), std::move(binaryOut));
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    emitWorkshopFailedAsync(e.what());
   }
 }
 #endif

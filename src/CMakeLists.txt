@@ -167,7 +167,9 @@ if(EMSCRIPTEN)
     "-sMAX_WEBGL_VERSION=2" "-sEXPORTED_RUNTIME_METHODS=cwrap"
     "-sEXPORTED_FUNCTIONS=_main,_onPointerEvent,_onTouchPointer,_onTypedText,_onTypedKey,_pumpBrowserInput,_presentPendingDisplay"
     "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=\$stringToNewUTF8")
-  set_target_properties(besprited PROPERTIES SUFFIX ".html")
+  set_target_properties(besprited PROPERTIES
+    SUFFIX ".html"
+    LINK_DEPENDS "${PROJECT_SOURCE_DIR}/emscripten/editor.html;${PROJECT_SOURCE_DIR}/emscripten/project-file.js;${PROJECT_SOURCE_DIR}/emscripten/input-pump.js")
 endif()
 
 # Add libresprite as an alias target for backward compatibility

@@ -276,10 +276,26 @@ void SDL3Display::present()
 
     if (m_renderer)
     {
+      // Coalesce fragmented scanline bands only when they cluster locally (within
+      // +32K px of bounding-box slack) so separated dirty widgets on 5K displays
+      // (e.g. Brush + StatusBar + PreviewEditor) never union into a 33-53 MB upload.
+      int64_t sumArea = 0;
       for (const auto& rect : m_dirtyRegion)
+        sumArea += int64_t(rect.w) * int64_t(rect.h);
+      const gfx::Rect u = m_dirtyRegion.bounds();
+      const int64_t unionArea = int64_t(u.w) * int64_t(u.h);
+      if (m_dirtyRegion.size() > 4 && unionArea <= sumArea + 32768)
       {
-        const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
+        const SDL_Rect dirty{u.x, u.y, u.w, u.h};
         texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
+      }
+      else
+      {
+        for (const auto& rect : m_dirtyRegion)
+        {
+          const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
+          texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
+        }
       }
       m_dirtyRegion.clear();
     }
@@ -431,11 +447,44 @@ bool SDL3Display::setNativeMouseCursor(NativeCursor cursor)
   case she::kLinkCursor:
     cssCursor = "pointer";
     break;
+  case she::kHelpCursor:
+    cssCursor = "help";
+    break;
   case she::kForbiddenCursor:
     cssCursor = "not-allowed";
     break;
   case she::kMoveCursor:
     cssCursor = "move";
+    break;
+  case she::kSizeNSCursor:
+    cssCursor = "ns-resize";
+    break;
+  case she::kSizeWECursor:
+    cssCursor = "ew-resize";
+    break;
+  case she::kSizeNCursor:
+    cssCursor = "n-resize";
+    break;
+  case she::kSizeSCursor:
+    cssCursor = "s-resize";
+    break;
+  case she::kSizeECursor:
+    cssCursor = "e-resize";
+    break;
+  case she::kSizeWCursor:
+    cssCursor = "w-resize";
+    break;
+  case she::kSizeNWCursor:
+    cssCursor = "nw-resize";
+    break;
+  case she::kSizeSECursor:
+    cssCursor = "se-resize";
+    break;
+  case she::kSizeNECursor:
+    cssCursor = "ne-resize";
+    break;
+  case she::kSizeSWCursor:
+    cssCursor = "sw-resize";
     break;
   default:
     cssCursor = "none";
@@ -444,8 +493,11 @@ bool SDL3Display::setNativeMouseCursor(NativeCursor cursor)
   }
   MAIN_THREAD_ASYNC_EM_ASM(
       {
-        if (Module.canvas)
-          Module.canvas.style.cursor = UTF8ToString($0);
+        const css = UTF8ToString($0);
+        if (Module._setNativeCssCursor)
+          Module._setNativeCssCursor(css);
+        else if (Module.canvas)
+          Module.canvas.style.cursor = css;
       },
       cssCursor);
   return visible;
@@ -469,6 +521,24 @@ bool SDL3Display::setNativeMouseCursor(NativeCursor cursor)
     return true;
   case she::kMoveCursor:
     applyCursor(SDL_SYSTEM_CURSOR_MOVE);
+    return true;
+  case she::kSizeNSCursor:
+  case she::kSizeNCursor:
+  case she::kSizeSCursor:
+    applyCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+    return true;
+  case she::kSizeWECursor:
+  case she::kSizeECursor:
+  case she::kSizeWCursor:
+    applyCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+    return true;
+  case she::kSizeNWCursor:
+  case she::kSizeSECursor:
+    applyCursor(SDL_SYSTEM_CURSOR_NWSE_RESIZE);
+    return true;
+  case she::kSizeNECursor:
+  case she::kSizeSWCursor:
+    applyCursor(SDL_SYSTEM_CURSOR_NESW_RESIZE);
     return true;
   default:
     break;

@@ -935,6 +935,28 @@
       <item command="RemoveFrameTag" text="&amp;Remove Tag" />
     </menu>
 
+    <menu id="selection_popup">
+      <item command="Cut" text="Cu&amp;t" />
+      <item command="Copy" text="&amp;Copy" />
+      <item command="CopyMerged" text="Copy Mer&amp;ged" />
+      <item command="Paste" text="&amp;Paste" />
+      <item command="Clear" text="C&amp;lear" />
+      <separator />
+      <item command="DeselectMask" text="&amp;Deselect" />
+      <item command="MaskAll" text="Select &amp;All" />
+      <item command="InvertMask" text="&amp;Inverse" />
+      <separator />
+      <item command="NewBrush" text="New &amp;Brush" />
+      <item command="Flip" text="Flip &amp;Horizontal">
+        <param name="target" value="mask" />
+        <param name="orientation" value="horizontal" />
+      </item>
+      <item command="Flip" text="Flip &amp;Vertical">
+        <param name="target" value="mask" />
+        <param name="orientation" value="vertical" />
+      </item>
+    </menu>
+
     <menu id="palette_popup">
       <item command="PaletteEditor" text="&amp;Palette Editor">
         <param name="switch" value="true" />

@@ -608,8 +608,20 @@ bool Timeline::onProcessMessage(Message* msg)
       {
 
       case PART_NOTHING:
-      case PART_SEPARATOR:
       case PART_HEADER_LAYER:
+        if (mouseMsg->right() && (mouseMsg->position().x - bounds().x) < m_separator_x)
+        {
+          Menu* popupMenu = AppMenus::instance()->getLayerPopupMenu();
+          if (popupMenu)
+          {
+            popupMenu->showPopup(mouseMsg->position());
+            m_state = STATE_STANDBY;
+            invalidate();
+          }
+        }
+        break;
+
+      case PART_SEPARATOR:
         // Do nothing.
         break;
 
@@ -705,6 +717,7 @@ bool Timeline::onProcessMessage(Message* msg)
         }
         break;
 
+      case PART_LAYER:
       case PART_LAYER_TEXT:
         // Show the layer pop-up menu.
         if (mouseMsg->right())
@@ -756,7 +769,20 @@ bool Timeline::onProcessMessage(Message* msg)
         break;
 
       case PART_LAYER_DISCLOSURE:
-        if (m_clk.part == PART_LAYER_DISCLOSURE && m_hot.layer == m_clk.layer && validLayer(m_hot.layer))
+        if (mouseMsg->right())
+        {
+          if (m_clk.layer == m_hot.layer)
+          {
+            Menu* popupMenu = AppMenus::instance()->getLayerPopupMenu();
+            if (popupMenu)
+            {
+              popupMenu->showPopup(mouseMsg->position());
+              m_state = STATE_STANDBY;
+              invalidate();
+            }
+          }
+        }
+        else if (mouseMsg->left() && m_clk.part == PART_LAYER_DISCLOSURE && m_hot.layer == m_clk.layer && validLayer(m_hot.layer))
         {
           Layer* layer = m_layers[m_clk.layer];
           if (layer && layer->isFolder())
@@ -1188,6 +1214,13 @@ void Timeline::onAfterCommandExecution(CommandExecutionEvent& ev)
 {
   if (!m_document)
     return;
+
+  if (const Command* cmd = ev.command())
+  {
+    const std::string& id = cmd->id();
+    if (id == CommandId::SaveFile || id == CommandId::SaveFileAs || id == CommandId::SaveFileCopyAs)
+      return;
+  }
 
   regenerateLayers();
   showCurrentCel();

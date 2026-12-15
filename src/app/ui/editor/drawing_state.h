@@ -53,6 +53,8 @@ private:
   // cancel selection tool (deselect) when the user click (press and
   // release the mouse button in the same location).
   bool m_mouseMoveReceived;
+  bool m_startedRightInsideSelection;
+  gfx::Point m_pressScreenPos;
 
   // Stores the last drawing position before we start this
   // DrawingState. It's used to restore the last drawing position in

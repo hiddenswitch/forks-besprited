@@ -30,9 +30,11 @@
 
 // TODO remove these headers and make this state observable by the timeline.
 #include "app/app.h"
+#include "app/app_menus.h"
 #include "app/ui/main_window.h"
 #include "app/ui/timeline.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace app
@@ -44,6 +46,8 @@ DrawingState::DrawingState(tools::ToolLoop* toolLoop)
   : m_toolLoop(toolLoop)
   , m_toolLoopManager(new tools::ToolLoopManager(toolLoop))
   , m_mouseMoveReceived(false)
+  , m_startedRightInsideSelection(false)
+  , m_pressScreenPos(-9999, -9999)
 {
 }
 
@@ -54,6 +58,11 @@ DrawingState::~DrawingState()
 
 void DrawingState::initToolLoop(Editor* editor, MouseMessage* msg)
 {
+  m_pressScreenPos = msg->position();
+  m_startedRightInsideSelection =
+      (msg->right() && m_toolLoop && m_toolLoop->getInk() && m_toolLoop->getInk()->isSelection() &&
+       editor->isInsideSelection());
+
   // It's needed to clear and redraw the brush boundaries after the
   // first mouse pressed/point shape if drawn.
   HideBrushPreview hide(editor->brushPreview());
@@ -123,6 +132,22 @@ bool DrawingState::onMouseDown(Editor* editor, MouseMessage* msg)
 bool DrawingState::onMouseUp(Editor* editor, MouseMessage* msg)
 {
   ASSERT(m_toolLoopManager != nullptr);
+
+  const bool stationaryRightSelectionClick =
+      (m_startedRightInsideSelection && msg->right() &&
+       std::abs(msg->position().x - m_pressScreenPos.x) <= 3 &&
+       std::abs(msg->position().y - m_pressScreenPos.y) <= 3);
+
+  if (stationaryRightSelectionClick)
+  {
+    m_toolLoop->cancel();
+    destroyLoop(editor);
+    editor->backToPreviousState();
+    editor->releaseMouse();
+    if (Menu* popup = AppMenus::instance()->getSelectionPopupMenu())
+      popup->showPopup(msg->position());
+    return true;
+  }
 
   // Selection tools are cancelled with a simple click (only "one
   // point" controller selection tools aren't cancelled with one click,

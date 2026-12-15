@@ -559,6 +559,10 @@ bool AseFormat::onSave(FileOp* fop)
   const Sprite* sprite = fop->document()->sprite();
   FileHandle handle(open_file_with_exception(fop->filename(), "wb"));
   FILE* f = handle.get();
+  // Use a 256 KB stdio buffer so multi-layer saves emit a handful of large writes
+  // instead of thousands of 1 KB syscall crossings (especially on Emscripten MEMFS).
+  static thread_local std::vector<char> s_saveStdioBuf(262144);
+  std::setvbuf(f, s_saveStdioBuf.data(), _IOFBF, s_saveStdioBuf.size());
 
   // Write the header
   ASE_Header header;

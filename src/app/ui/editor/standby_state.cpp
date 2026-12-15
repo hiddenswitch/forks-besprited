@@ -246,8 +246,8 @@ bool StandbyState::tryStartCelMovement(Editor* editor, MouseMessage* msg, const 
 bool StandbyState::tryStartSelectionTransform(Editor* editor, MouseMessage* msg, const Site& site, Layer* layer,
                                               app::Document* document)
 {
-  // Transform selected pixels
-  if (editor->isActive() && document->isMaskVisible() && m_decorator->getTransformHandles(editor))
+  // Transform selected pixels (left-button only; right-button subtracts or opens context menu)
+  if (msg->left() && editor->isActive() && document->isMaskVisible() && m_decorator->getTransformHandles(editor))
   {
     TransformHandles* transfHandles = m_decorator->getTransformHandles(editor);
 

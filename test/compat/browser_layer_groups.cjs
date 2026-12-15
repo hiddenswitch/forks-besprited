@@ -290,11 +290,10 @@ iframe.onload = () => {
     assert.ok(cyanCount0 > 50, `Expected visible CYAN square on canvas (got ${cyanCount0})`);
     assert.ok(goldCount0 > 50, `Expected visible GOLD square on canvas (got ${goldCount0})`);
 
-    // 2. Press Tab to open the Timeline UI and verify visual disclosure chevron + eye clicks!
+    // 2. Timeline UI is visible by default on a fresh profile; verify visual disclosure chevron + eye clicks!
     const iframeEl = await page.locator("#ed").elementHandle();
     const frame = await iframeEl.contentFrame();
     await frame.locator("#canvas").click({ position: { x: 640, y: 300 } });
-    await page.keyboard.press("Tab");
     await page.waitForTimeout(200);
 
     // At 1280x800 DPR=1, uiScale=2 -> ColorBar occupies x=0..138, Timeline starts at x=138.

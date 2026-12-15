@@ -93,17 +93,20 @@ class StatusBar::Indicators : public HBox
       updateIndicator(text);
     }
 
-    void updateIndicator(const char* text)
+    bool updateIndicator(const char* text)
     {
       if (this->text() == text)
-        return;
+        return false;
 
+      const Size oldMin = minSize();
       setText(text);
 
-      if (minSize().w > textSize().w * 2)
+      if (oldMin.w > textSize().w * 2)
         setMinSize(textSize());
       else
-        setMinSize(minSize().createUnion(textSize()));
+        setMinSize(oldMin.createUnion(textSize()));
+      invalidate();
+      return minSize() != oldMin;
     }
 
   private:
@@ -133,16 +136,19 @@ class StatusBar::Indicators : public HBox
       updateIndicator(icon, colored);
     }
 
-    void updateIndicator(she::Surface* icon, bool colored)
+    bool updateIndicator(she::Surface* icon, bool colored)
     {
       if (m_icon == icon && m_colored == colored)
-        return;
+        return false;
 
       ASSERT(icon);
 
+      const Size oldMin = minSize();
       m_icon = icon;
       m_colored = colored;
-      setMinSize(minSize().createUnion(Size(m_icon->width(), m_icon->height())));
+      setMinSize(oldMin.createUnion(Size(m_icon->width(), m_icon->height())));
+      invalidate();
+      return minSize() != oldMin;
     }
 
   private:
@@ -174,13 +180,16 @@ class StatusBar::Indicators : public HBox
       updateIndicator(color, true);
     }
 
-    void updateIndicator(const app::Color& color, bool first = false)
+    bool updateIndicator(const app::Color& color, bool first = false)
     {
       if (m_color == color && !first)
-        return;
+        return false;
 
+      const Size oldMin = minSize();
       m_color = color;
-      setMinSize(minSize().createUnion(Size(32 * guiscale(), 1)));
+      setMinSize(oldMin.createUnion(Size(32 * guiscale(), 1)));
+      invalidate();
+      return minSize() != oldMin;
     }
 
   private:
@@ -200,12 +209,17 @@ class StatusBar::Indicators : public HBox
 public:
   Indicators() = default;
 
-  void startIndicators() { m_iterator = m_indicators.begin(); }
+  void startIndicators()
+  {
+    m_iterator = m_indicators.begin();
+    m_layoutDirty = false;
+  }
 
   void endIndicators()
   {
     removeAllNextIndicators();
-    layout();
+    if (m_layoutDirty)
+      layout();
   }
 
   void addTextIndicator(const char* text)
@@ -215,7 +229,8 @@ public:
     {
       if ((*m_iterator)->indicatorType() == Indicator::kText)
       {
-        static_cast<TextIndicator*>(*m_iterator)->updateIndicator(text);
+        if (static_cast<TextIndicator*>(*m_iterator)->updateIndicator(text))
+          m_layoutDirty = true;
         ++m_iterator;
         return;
       }
@@ -227,6 +242,7 @@ public:
     m_indicators.push_back(indicator);
     m_iterator = m_indicators.end();
     addChild(indicator);
+    m_layoutDirty = true;
   }
 
   void addIconIndicator(she::Surface* icon, bool colored)
@@ -235,7 +251,8 @@ public:
     {
       if ((*m_iterator)->indicatorType() == Indicator::kIcon)
       {
-        static_cast<IconIndicator*>(*m_iterator)->updateIndicator(icon, colored);
+        if (static_cast<IconIndicator*>(*m_iterator)->updateIndicator(icon, colored))
+          m_layoutDirty = true;
         ++m_iterator;
         return;
       }
@@ -247,6 +264,7 @@ public:
     m_indicators.push_back(indicator);
     m_iterator = m_indicators.end();
     addChild(indicator);
+    m_layoutDirty = true;
   }
 
   void addColorIndicator(const app::Color& color)
@@ -255,7 +273,8 @@ public:
     {
       if ((*m_iterator)->indicatorType() == Indicator::kColor)
       {
-        static_cast<ColorIndicator*>(*m_iterator)->updateIndicator(color);
+        if (static_cast<ColorIndicator*>(*m_iterator)->updateIndicator(color))
+          m_layoutDirty = true;
         ++m_iterator;
         return;
       }
@@ -267,6 +286,7 @@ public:
     m_indicators.push_back(indicator);
     m_iterator = m_indicators.end();
     addChild(indicator);
+    m_layoutDirty = true;
   }
 
 private:
@@ -274,6 +294,8 @@ private:
   {
     auto it = m_iterator;
     auto end = m_indicators.end();
+    if (it != end)
+      m_layoutDirty = true;
     for (; it != end; ++it)
     {
       auto indicator = *it;
@@ -285,6 +307,7 @@ private:
 
   std::vector<Indicator*> m_indicators;
   std::vector<Indicator*>::iterator m_iterator;
+  bool m_layoutDirty = false;
 };
 
 std::vector<StatusBarTextToken> tokenizeStatusBarText(const std::string& text)

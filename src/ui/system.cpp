@@ -23,6 +23,11 @@
 #include "ui/overlay_manager.h"
 #include "ui/theme.h"
 #include "ui/widget.h"
+#ifdef __EMSCRIPTEN__
+#include <cstring>
+#include <emscripten/emscripten.h>
+#include <vector>
+#endif
 
 namespace ui
 {
@@ -46,6 +51,53 @@ static void update_mouse_overlay(Cursor* cursor)
 {
   mouse_cursor = cursor;
 
+#ifdef __EMSCRIPTEN__
+  static std::vector<uint8_t> s_webCursorRgba;
+  static int s_webCursorGen = 0;
+  static bool s_webCustomCursorActive = false;
+
+  if (mouse_cursor && mouse_scares == 0)
+  {
+    she::Surface* surf = mouse_cursor->getSurface();
+    if (surf && surf->width() > 0 && surf->height() > 0)
+    {
+      const int w = surf->width();
+      const int h = surf->height();
+      s_webCursorRgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+      {
+        she::SurfaceLock lock(surf);
+        for (int y = 0; y < h; ++y)
+        {
+          const uint8_t* srcRow = surf->getData(0, y);
+          std::memcpy(s_webCursorRgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u,
+                      srcRow,
+                      static_cast<size_t>(w) * 4u);
+        }
+      }
+      const gfx::Point& focus = mouse_cursor->getFocus();
+      const int dispScale = mouse_display ? std::max(1, mouse_display->scale()) : 1;
+      const int gen = ++s_webCursorGen;
+      s_webCustomCursorActive = true;
+      MAIN_THREAD_ASYNC_EM_ASM(
+          { Module._setCustomBitmapCursor?.($0, $1, $2, $3, $4, $5, $6); },
+          gen,
+          s_webCursorRgba.data(),
+          w,
+          h,
+          focus.x,
+          focus.y,
+          dispScale);
+    }
+    return;
+  }
+
+  if (s_webCustomCursorActive)
+  {
+    s_webCustomCursorActive = false;
+    MAIN_THREAD_ASYNC_EM_ASM({ Module._clearCustomBitmapCursor?.(); });
+  }
+  return;
+#else
   if (mouse_cursor && mouse_scares == 0)
   {
     if (!mouse_cursor_overlay)
@@ -67,6 +119,7 @@ static void update_mouse_overlay(Cursor* cursor)
     delete mouse_cursor_overlay;
     mouse_cursor_overlay = nullptr;
   }
+#endif
 }
 
 static void update_mouse_cursor()
@@ -143,6 +196,14 @@ static void update_mouse_cursor()
     if (!ok)
       nativeCursor = she::kNoCursor;
   }
+
+#ifdef __EMSCRIPTEN__
+  if (mouse_cursor_type != ui::kNoCursor)
+  {
+    // Disable the canvas crosshair overlay whenever a UI/tool cursor is active.
+    MAIN_THREAD_ASYNC_EM_ASM({ Module._updateCanvasCursorState?.(0, 1, 1, 0, 0, 0, 0, 0); });
+  }
+#endif
 
   // Use a software cursor with the overlay.
   if (nativeCursor == she::kNoCursor && mouse_cursor_type != ui::kOutsideDisplay && CurrentTheme::get())

@@ -34,12 +34,45 @@
 #include "doc/layer.h"
 #include "doc/primitives.h"
 #include "doc/site.h"
+#include "she/display.h"
+#include "ui/manager.h"
 #include "ui/system.h"
+#include "ui/theme.h"
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 namespace app
 {
 
 using namespace doc;
+
+#ifdef __EMSCRIPTEN__
+namespace
+{
+
+void syncWebCanvasCursorState(int mode, const gfx::Rect& clipBounds, bool showDot)
+{
+  const int uiScale = std::max(1, ui::guiscale());
+  int dispScale = 1;
+  if (auto* mgr = ui::Manager::getDefault())
+  {
+    if (auto* disp = mgr->getDisplay())
+      dispScale = std::max(1, disp->scale());
+  }
+  const int dot = showDot ? 1 : 0;
+
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        if (Module._updateCanvasCursorState)
+          Module._updateCanvasCursorState($0, $1, $2, $3, $4, $5, $6, $7);
+      },
+      mode, uiScale, dispScale, clipBounds.x, clipBounds.y, clipBounds.w, clipBounds.h, dot);
+}
+
+} // namespace
+#endif
 
 BrushPreview::BrushPreview(Editor* editor)
   : m_editor(editor)
@@ -90,6 +123,16 @@ void BrushPreview::show(const gfx::Point& screenPos)
     const gfx::Point nextSpritePos = m_editor->screenToEditor(screenPos);
     if (nextSpritePos == m_editorPosition)
     {
+#ifdef __EMSCRIPTEN__
+      if (m_type == CROSS)
+      {
+        m_editor->getDrawableRegion(m_clippingRegion, ui::Widget::kCutTopWindows);
+        syncWebCanvasCursorState(1, m_clippingRegion.bounds(), m_editor->zoom().scale() >= 4.0);
+        m_screenPosition = screenPos;
+        m_oldClippingRegion = m_clippingRegion;
+        return;
+      }
+#endif
       const auto& pref = Preferences::instance();
       app::Color app_cursor_color = pref.editor.cursorColor();
       gfx::Color ui_cursor_color = color_utils::color_for_ui(app_cursor_color);
@@ -109,8 +152,35 @@ void BrushPreview::show(const gfx::Point& screenPos)
     }
   }
 
+  // If moving an existing real preview to a new sprite pixel on the same frame,
+  // clear the old screen crosshair and coalesce oldBounds | newBounds into a SINGLE
+  // notifySpritePixelsModified pass instead of calling hide() + show() (two passes).
+  bool hadRealPreviewToCoalesce = false;
+  gfx::Rect prevPreviewBounds;
+  frame_t prevPreviewFrame = 0;
   if (m_onScreen)
-    hide();
+  {
+    if (m_withRealPreview && m_editor->getUpdateRegion().isEmpty())
+    {
+      m_editor->getDrawableRegion(m_clippingRegion, ui::Widget::kCutTopWindows);
+      m_clippingRegion.createSubtraction(m_clippingRegion, m_editor->getUpdateRegion());
+      if (!m_savedPixels.empty() && m_savedPixelsLimit > 0)
+      {
+        ui::ScreenGraphics g;
+        ui::SetClip clip(&g, gfx::Rect(0, 0, g.width(), g.height()));
+        forEachBrushPixel(&g, m_screenPosition, m_editorPosition, gfx::ColorNone, &BrushPreview::clearPixelDelegate);
+      }
+      hadRealPreviewToCoalesce = true;
+      prevPreviewBounds = m_lastBounds;
+      prevPreviewFrame = m_lastFrame;
+      m_onScreen = false;
+      m_withRealPreview = false;
+    }
+    else
+    {
+      hide();
+    }
+  }
 
   app::Document* document = m_editor->document();
   Sprite* sprite = m_editor->sprite();
@@ -242,18 +312,42 @@ void BrushPreview::show(const gfx::Point& screenPos)
       }
     }
 
-    document->notifySpritePixelsModified(sprite, gfx::Region(m_lastBounds = brushBounds), m_lastFrame = site.frame());
+    m_lastBounds = brushBounds;
+    m_lastFrame = site.frame();
+    gfx::Region notifyRgn(brushBounds);
+    if (hadRealPreviewToCoalesce && prevPreviewFrame == site.frame())
+      notifyRgn.createUnion(notifyRgn, gfx::Region(prevPreviewBounds));
+    document->notifySpritePixelsModified(sprite, notifyRgn, site.frame());
 
     m_withRealPreview = true;
   }
+  else if (hadRealPreviewToCoalesce)
+  {
+    document->setExtraCel(ExtraCelRef(nullptr));
+    document->notifySpritePixelsModified(sprite, gfx::Region(prevPreviewBounds), prevPreviewFrame);
+  }
+
+#ifdef __EMSCRIPTEN__
+  const int webCursorMode =
+      (m_type & SELECTION_CROSS) ? 2 : ((m_type & (CROSS | BRUSH_BOUNDARIES)) ? 1 : 0);
+  syncWebCanvasCursorState(webCursorMode, m_clippingRegion.bounds(), m_editor->zoom().scale() >= 4.0);
+  const bool skipSoftwareCrossOnWeb = (webCursorMode == 1 && (m_type & BRUSH_BOUNDARIES) == 0);
+#else
+  const bool skipSoftwareCrossOnWeb = false;
+#endif
 
   // Save area and draw the cursor
+  if (!skipSoftwareCrossOnWeb)
   {
     ui::ScreenGraphics g;
     ui::SetClip clip(&g, gfx::Rect(0, 0, g.width(), g.height()));
 
     forEachBrushPixel(&g, m_screenPosition, spritePos, ui_cursor_color, &BrushPreview::savePixelDelegate);
     forEachBrushPixel(&g, m_screenPosition, spritePos, ui_cursor_color, &BrushPreview::drawPixelDelegate);
+  }
+  else
+  {
+    m_savedPixelsLimit = 0;
   }
 
   // Cursor in the editor (model)
@@ -284,6 +378,7 @@ void BrushPreview::hide()
   // Remove the invalidated region in the editor.
   m_clippingRegion.createSubtraction(m_clippingRegion, m_editor->getUpdateRegion());
 
+  if (!m_savedPixels.empty() && m_savedPixelsLimit > 0)
   {
     // Restore pixels
     ui::ScreenGraphics g;
@@ -291,6 +386,7 @@ void BrushPreview::hide()
 
     forEachBrushPixel(&g, m_screenPosition, m_editorPosition, gfx::ColorNone, &BrushPreview::clearPixelDelegate);
   }
+  m_savedPixelsLimit = 0;
 
   // Clean pixel/brush preview
   if (m_withRealPreview)
@@ -388,23 +484,47 @@ void BrushPreview::forEachBrushPixel(ui::Graphics* g, const gfx::Point& screenPo
 void BrushPreview::traceCrossPixels(ui::Graphics* g, const gfx::Point& pt, gfx::Color color,
                                     PixelDelegate pixelDelegate)
 {
-  static int cross[7 * 7] = {
-      0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0,
-      0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-  };
-  gfx::Point out;
-  int u, v;
-
-  for (v = 0; v < 7; v++)
+  // Scale crosshair arms proportionally with ui::guiscale() on HiDPI displays while
+  // keeping an odd symmetric spine centered on exact hotspot (pt.x, pt.y) (0.0px offset).
+  const int s = std::max(1, ui::guiscale() / 2);
+  if (s <= 1)
   {
-    for (u = 0; u < 7; u++)
+    static const int cross[7 * 7] = {
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0,
+        0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    };
+    gfx::Point out;
+    for (int v = 0; v < 7; v++)
     {
-      if (cross[v * 7 + u])
+      for (int u = 0; u < 7; u++)
       {
-        out.x = pt.x - 3 + u;
-        out.y = pt.y - 3 + v;
-        (this->*pixelDelegate)(g, out, color);
+        if (cross[v * 7 + u])
+        {
+          out.x = pt.x - 3 + u;
+          out.y = pt.y - 3 + v;
+          (this->*pixelDelegate)(g, out, color);
+        }
       }
+    }
+    return;
+  }
+
+  const int armInner = 2 * s;
+  const int armOuter = 3 * s + 1;
+  const int spineHalf = (s >= 2) ? 1 : 0; // 3px symmetric [-1, 0, +1] around pt
+  gfx::Point out;
+  for (int d = armInner; d <= armOuter; ++d)
+  {
+    for (int t = -spineHalf; t <= spineHalf; ++t)
+    {
+      out = {pt.x + t, pt.y - d};
+      (this->*pixelDelegate)(g, out, color);
+      out = {pt.x + t, pt.y + d};
+      (this->*pixelDelegate)(g, out, color);
+      out = {pt.x - d, pt.y + t};
+      (this->*pixelDelegate)(g, out, color);
+      out = {pt.x + d, pt.y + t};
+      (this->*pixelDelegate)(g, out, color);
     }
   }
 }
@@ -415,26 +535,28 @@ void BrushPreview::traceCrossPixels(ui::Graphics* g, const gfx::Point& pt, gfx::
 void BrushPreview::traceSelectionCrossPixels(ui::Graphics* g, const gfx::Point& pt, gfx::Color color, int thickness,
                                              PixelDelegate pixelDelegate)
 {
-  static int cross[6 * 6] = {
+  static const int cross[6 * 6] = {
       0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0,
   };
+  const int s = std::max(1, ui::guiscale() / 2);
   gfx::Point out, outpt = m_editor->editorToScreen(pt);
-  int u, v;
   int size = m_editor->zoom().apply(thickness / 2);
   int size2 = m_editor->zoom().apply(thickness);
   if (size2 == 0)
     size2 = 1;
 
-  for (v = 0; v < 6; v++)
+  for (int v = 0; v < 6 * s; v++)
   {
-    for (u = 0; u < 6; u++)
+    for (int u = 0; u < 6 * s; u++)
     {
-      if (!cross[v * 6 + u])
+      const int cu = u / s;
+      const int cv = v / s;
+      if (!cross[cv * 6 + cu])
         continue;
 
       out = outpt;
-      out.x += ((u < 3) ? u - size - 3 : u - size - 3 + size2);
-      out.y += ((v < 3) ? v - size - 3 : v - size - 3 + size2);
+      out.x += ((cu < 3) ? u - size - 3 * s : u - size - 3 * s + size2);
+      out.y += ((cv < 3) ? v - size - 3 * s : v - size - 3 * s + size2);
 
       (this->*pixelDelegate)(g, out, color);
     }
