@@ -1570,7 +1570,7 @@ void Editor::setLastDrawingPosition(const gfx::Point& pos)
 
 bool Editor::canDraw()
 {
-  return (m_layer != nullptr && m_layer->isImage() && m_layer->isVisible() && m_layer->isEditable());
+  return (m_layer != nullptr && m_layer->isImage() && m_layer->isVisibleHierarchy() && m_layer->isEditableHierarchy());
 }
 
 bool Editor::isInsideSelection()

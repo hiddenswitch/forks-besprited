@@ -71,7 +71,7 @@ void LinkCelsCommand::onExecute(Context* context)
       if (!layer->isImage())
         continue;
 
-      if (!layer->isEditable())
+      if (!layer->isEditableHierarchy())
       {
         nonEditableLayers = true;
         continue;

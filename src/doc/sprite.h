@@ -21,6 +21,8 @@
 #include "doc/slice.h"
 #include "gfx/rect.h"
 
+#include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace doc
@@ -98,6 +100,15 @@ public:
   LayerIndex layerToIndex(const Layer* layer) const;
 
   void getLayersList(std::vector<Layer*>& layers) const;
+  void allLayers(std::vector<Layer*>& layers) const;
+  void allImageLayers(std::vector<Layer*>& layers) const;
+  void allVisibleImageLayers(std::vector<Layer*>& layers) const;
+  void allBrowsableLayers(std::vector<Layer*>& layers) const;
+  Layer* findLayerByPath(std::string_view pathOrName) const;
+
+  uint32_t aseHeaderFlags() const { return m_aseHeaderFlags; }
+  void setAseHeaderFlags(uint32_t flags) { m_aseHeaderFlags = flags; }
+  bool hasGroupOpacityFlag() const { return (m_aseHeaderFlags & 2u) != 0; }
 
   ////////////////////////////////////////
   // Palettes
@@ -181,6 +192,7 @@ private:
   std::vector<Slice> m_slices;
   std::vector<uint8_t> m_colorProfileBytes;
   FrameTags m_frameTags;
+  uint32_t m_aseHeaderFlags = 1u;
 
   // Disable default constructor and copying
   Sprite();

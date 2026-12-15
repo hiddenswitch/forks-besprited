@@ -164,7 +164,7 @@ public:
 
   ~LayerPropertiesWindow() override { UIContext::instance()->removeObserver(this); }
 
-  void setLayer(LayerImage* layer)
+  void setLayer(Layer* layer)
   {
     if (m_layer)
     {
@@ -173,7 +173,7 @@ public:
     }
 
     m_timer.stop();
-    m_layer = const_cast<LayerImage*>(layer);
+    m_layer = layer;
 
     if (m_layer)
       document()->addObserver(this);
@@ -244,9 +244,11 @@ private:
     std::string newName = nameValue();
     int newOpacity = opacityValue();
     BlendMode newBlendMode = blendModeValue();
+    LayerImage* imgLayer = (m_layer && m_layer->isImage()) ? static_cast<LayerImage*>(m_layer) : nullptr;
+    const bool opacityChanged = imgLayer && (newOpacity != imgLayer->opacity());
+    const bool blendChanged = imgLayer && (newBlendMode != imgLayer->blendMode());
 
-    if (newName != m_layer->name() || newOpacity != m_layer->opacity() || newBlendMode != m_layer->blendMode() ||
-        m_userData != m_layer->userData())
+    if (m_layer && (newName != m_layer->name() || opacityChanged || blendChanged || m_userData != m_layer->userData()))
     {
       try
       {
@@ -256,10 +258,10 @@ private:
         if (newName != m_layer->name())
           transaction.execute(new cmd::SetLayerName(writer.layer(), newName));
 
-        if (newOpacity != m_layer->opacity())
+        if (opacityChanged && writer.layer()->isImage())
           transaction.execute(new cmd::SetLayerOpacity(static_cast<LayerImage*>(writer.layer()), newOpacity));
 
-        if (newBlendMode != m_layer->blendMode())
+        if (blendChanged && writer.layer()->isImage())
           transaction.execute(new cmd::SetLayerBlendMode(static_cast<LayerImage*>(writer.layer()), newBlendMode));
 
         if (m_userData != m_layer->userData())
@@ -286,7 +288,7 @@ private:
   void onActiveSiteChange(const Site& site) override
   {
     if (isVisible())
-      setLayer(dynamic_cast<LayerImage*>(const_cast<Layer*>(site.layer())));
+      setLayer(const_cast<Layer*>(site.layer()));
     else if (m_layer)
       setLayer(nullptr);
   }
@@ -335,10 +337,21 @@ private:
     {
       name()->setText(m_layer->name().c_str());
       name()->setEnabled(true);
-      mode()->setSelectedItemIndex((int)m_layer->blendMode());
-      mode()->setEnabled(!m_layer->isBackground());
-      opacity()->setValue(m_layer->opacity());
-      opacity()->setEnabled(!m_layer->isBackground());
+      if (m_layer->isImage())
+      {
+        auto* imgLayer = static_cast<LayerImage*>(m_layer);
+        mode()->setSelectedItemIndex((int)imgLayer->blendMode());
+        mode()->setEnabled(!m_layer->isBackground());
+        opacity()->setValue(imgLayer->opacity());
+        opacity()->setEnabled(!m_layer->isBackground());
+      }
+      else
+      {
+        mode()->setSelectedItemIndex((int)BlendMode::NORMAL);
+        mode()->setEnabled(false);
+        opacity()->setValue(255);
+        opacity()->setEnabled(false);
+      }
       m_userData = m_layer->userData();
     }
     else
@@ -352,7 +365,7 @@ private:
   }
 
   Timer m_timer;
-  LayerImage* m_layer = nullptr;
+  Layer* m_layer = nullptr;
   bool m_selfUpdate = false;
   UserData m_userData;
 };
@@ -505,12 +518,10 @@ void LayerPropertiesCommand::onExecute(Context* context)
   if (failIfHeadless())
     return;
 
-  LayerImage* imageLayer = static_cast<LayerImage*>(layer);
-
   if (!g_window)
     g_window = new LayerPropertiesWindow;
 
-  g_window->setLayer(imageLayer);
+  g_window->setLayer(layer);
   g_window->openWindow();
 
   // Focus layer name

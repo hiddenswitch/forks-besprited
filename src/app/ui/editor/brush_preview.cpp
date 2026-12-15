@@ -79,6 +79,36 @@ color_t BrushPreview::getBrushColor(Sprite* sprite, Layer* layer)
 // to use this routine with other editor.
 void BrushPreview::show(const gfx::Point& screenPos)
 {
+  // Subpixel hover fast-path: when zoomed in and moving inside the same sprite
+  // pixel with an active preview and clean editor region, keep m_extraCel
+  // intact (avoiding ExtraCel teardown + ToolLoop + multi-layer composite) and
+  // only move the screen-space crosshair pixels.
+  if (m_onScreen && m_withRealPreview && m_editor->getUpdateRegion().isEmpty())
+  {
+    if (screenPos == m_screenPosition)
+      return;
+    const gfx::Point nextSpritePos = m_editor->screenToEditor(screenPos);
+    if (nextSpritePos == m_editorPosition)
+    {
+      const auto& pref = Preferences::instance();
+      app::Color app_cursor_color = pref.editor.cursorColor();
+      gfx::Color ui_cursor_color = color_utils::color_for_ui(app_cursor_color);
+      m_blackAndWhiteNegative = (app_cursor_color.getType() == app::Color::MaskType);
+
+      m_editor->getDrawableRegion(m_clippingRegion, ui::Widget::kCutTopWindows);
+      {
+        ui::ScreenGraphics g;
+        ui::SetClip clip(&g, gfx::Rect(0, 0, g.width(), g.height()));
+        forEachBrushPixel(&g, m_screenPosition, m_editorPosition, gfx::ColorNone, &BrushPreview::clearPixelDelegate);
+        m_screenPosition = screenPos;
+        forEachBrushPixel(&g, m_screenPosition, m_editorPosition, ui_cursor_color, &BrushPreview::savePixelDelegate);
+        forEachBrushPixel(&g, m_screenPosition, m_editorPosition, ui_cursor_color, &BrushPreview::drawPixelDelegate);
+      }
+      m_oldClippingRegion = m_clippingRegion;
+      return;
+    }
+  }
+
   if (m_onScreen)
     hide();
 
@@ -176,14 +206,15 @@ void BrushPreview::show(const gfx::Point& screenPos)
     int t, opacity = 255;
     if (cel)
       opacity = MUL_UN8(opacity, cel->opacity(), t);
-    if (layer)
+    if (layer && layer->isImage())
       opacity = MUL_UN8(opacity, static_cast<LayerImage*>(layer)->opacity(), t);
 
     if (!m_extraCel)
       m_extraCel.reset(new ExtraCel);
     m_extraCel->create(document->sprite(), brushBounds, site.frame(), opacity);
     m_extraCel->setType(render::ExtraType::NONE);
-    m_extraCel->setBlendMode((layer ? static_cast<LayerImage*>(layer)->blendMode() : BlendMode::NORMAL));
+    m_extraCel->setBlendMode(
+        (layer && layer->isImage() ? static_cast<LayerImage*>(layer)->blendMode() : BlendMode::NORMAL));
 
     document->setExtraCel(m_extraCel);
 

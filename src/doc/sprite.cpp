@@ -33,8 +33,32 @@
 namespace doc
 {
 
-static Layer* index2layer(const Layer* layer, const LayerIndex& index, int* index_count);
-static LayerIndex layer2index(const Layer* layer, const Layer* find_layer, int* index_count);
+static void collect_post_order_layers(const LayerFolder* folder, std::vector<Layer*>& out)
+{
+  for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+  {
+    Layer* child = *it;
+    if (child->isFolder())
+      collect_post_order_layers(static_cast<const LayerFolder*>(child), out);
+    out.push_back(child);
+  }
+}
+
+static int count_post_order_layers(const LayerFolder* folder)
+{
+  int total = 0;
+  for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+  {
+    const Layer* child = *it;
+    if (child->isFolder())
+      total += count_post_order_layers(static_cast<const LayerFolder*>(child));
+    ++total;
+  }
+  return total;
+}
+
+static Layer* index2layer(const LayerFolder* folder, const LayerIndex& index, int* index_count);
+static LayerIndex layer2index(const LayerFolder* folder, const Layer* find_layer, int* index_count);
 
 //////////////////////////////////////////////////////////////////////
 // Constructors/Destructor
@@ -217,7 +241,7 @@ LayerImage* Sprite::backgroundLayer() const
 
 LayerIndex Sprite::countLayers() const
 {
-  return LayerIndex(folder()->getLayersCount());
+  return LayerIndex(count_post_order_layers(folder()));
 }
 
 LayerIndex Sprite::firstLayer() const
@@ -227,7 +251,7 @@ LayerIndex Sprite::firstLayer() const
 
 LayerIndex Sprite::lastLayer() const
 {
-  return LayerIndex(folder()->getLayersCount() - 1);
+  return LayerIndex(int(countLayers()) - 1);
 }
 
 Layer* Sprite::layer(int layerIndex) const
@@ -240,26 +264,83 @@ Layer* Sprite::indexToLayer(LayerIndex index) const
   if (index < LayerIndex(0))
     return nullptr;
 
-  int index_count = -1;
+  int index_count = 0;
   return index2layer(folder(), index, &index_count);
 }
 
 LayerIndex Sprite::layerToIndex(const Layer* layer) const
 {
-  int index_count = -1;
+  if (!layer || layer == folder())
+    return LayerIndex::NoLayer;
+  int index_count = 0;
   return layer2index(folder(), layer, &index_count);
 }
 
 void Sprite::getLayersList(std::vector<Layer*>& layers) const
 {
-  // TODO support subfolders
-  auto it = m_folder->getLayerBegin();
-  auto end = m_folder->getLayerEnd();
+  collect_post_order_layers(m_folder, layers);
+}
 
-  for (; it != end; ++it)
+void Sprite::allLayers(std::vector<Layer*>& layers) const
+{
+  collect_post_order_layers(m_folder, layers);
+}
+
+void Sprite::allImageLayers(std::vector<Layer*>& layers) const
+{
+  std::vector<Layer*> all;
+  collect_post_order_layers(m_folder, all);
+  for (Layer* layer : all)
   {
-    layers.push_back(*it);
+    if (layer->isImage())
+      layers.push_back(layer);
   }
+}
+
+void Sprite::allVisibleImageLayers(std::vector<Layer*>& layers) const
+{
+  std::vector<Layer*> all;
+  collect_post_order_layers(m_folder, all);
+  for (Layer* layer : all)
+  {
+    if (layer->isImage() && layer->isVisibleHierarchy())
+      layers.push_back(layer);
+  }
+}
+
+void Sprite::allBrowsableLayers(std::vector<Layer*>& layers) const
+{
+  std::vector<Layer*> all;
+  collect_post_order_layers(m_folder, all);
+  for (Layer* layer : all)
+  {
+    if (layer->isBrowsable())
+      layers.push_back(layer);
+  }
+}
+
+Layer* Sprite::findLayerByPath(std::string_view pathOrName) const
+{
+  if (pathOrName.empty())
+    return nullptr;
+  std::vector<Layer*> all;
+  collect_post_order_layers(m_folder, all);
+  for (Layer* layer : all)
+  {
+    if (layer->fullPath() == pathOrName)
+      return layer;
+  }
+  Layer* uniqueLeaf = nullptr;
+  int leafMatches = 0;
+  for (Layer* layer : all)
+  {
+    if (layer->name() == pathOrName)
+    {
+      uniqueLeaf = layer;
+      ++leafMatches;
+    }
+  }
+  return (leafMatches == 1) ? uniqueLeaf : nullptr;
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -489,7 +570,7 @@ void Sprite::pickCels(int x, int y, frame_t frame, int opacityThreshold, CelList
   for (int i = static_cast<int>(layers.size()) - 1; i >= 0; --i)
   {
     const Layer* layer = layers[i];
-    if (!layer->isImage() || !layer->isVisible())
+    if (!layer->isImage() || !layer->isVisibleHierarchy())
       continue;
 
     auto cel = layer->cel(frame);
@@ -558,56 +639,39 @@ CelsRange Sprite::uniqueCels(frame_t from, frame_t to) const
 
 //////////////////////////////////////////////////////////////////////
 
-static Layer* index2layer(const Layer* layer, const LayerIndex& index, int* index_count)
+static Layer* index2layer(const LayerFolder* folder, const LayerIndex& index, int* index_count)
 {
-  if (index == *index_count)
-    return const_cast<Layer*>(layer);
-  else
+  for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
   {
-    (*index_count)++;
-
-    if (layer->isFolder())
+    Layer* child = *it;
+    if (child->isFolder())
     {
-      Layer* found;
-
-      auto it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
-      auto end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
-
-      for (; it != end; ++it)
-      {
-        if ((found = index2layer(*it, index, index_count)))
-          return found;
-      }
+      if (Layer* found = index2layer(static_cast<const LayerFolder*>(child), index, index_count))
+        return found;
     }
-
-    return nullptr;
+    if (index == *index_count)
+      return child;
+    (*index_count)++;
   }
+  return nullptr;
 }
 
-static LayerIndex layer2index(const Layer* layer, const Layer* find_layer, int* index_count)
+static LayerIndex layer2index(const LayerFolder* folder, const Layer* find_layer, int* index_count)
 {
-  if (layer == find_layer)
-    return LayerIndex(*index_count);
-  else
+  for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
   {
-    (*index_count)++;
-
-    if (layer->isFolder())
+    const Layer* child = *it;
+    if (child->isFolder())
     {
-      int found;
-
-      auto it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
-      auto end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
-
-      for (; it != end; ++it)
-      {
-        if ((found = layer2index(*it, find_layer, index_count)) >= 0)
-          return LayerIndex(found);
-      }
+      LayerIndex found = layer2index(static_cast<const LayerFolder*>(child), find_layer, index_count);
+      if (found >= LayerIndex(0))
+        return found;
     }
-
-    return LayerIndex(-1);
+    if (child == find_layer)
+      return LayerIndex(*index_count);
+    (*index_count)++;
   }
+  return LayerIndex(-1);
 }
 
 } // namespace doc

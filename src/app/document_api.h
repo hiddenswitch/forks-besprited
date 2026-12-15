@@ -75,16 +75,22 @@ public:
 
   // Layers API
   LayerImage* newLayer(Sprite* sprite, const std::string& name);
-  LayerFolder* newLayerFolder(Sprite* sprite);
+  LayerFolder* newLayerFolder(Sprite* sprite, const std::string& name = "Group");
   void addLayer(LayerFolder* folder, Layer* newLayer, Layer* afterThis);
   void removeLayer(Layer* layer);
   void restackLayerAfter(Layer* layer, Layer* afterThis);
+  void restackLayerAfter(Layer* layer, LayerFolder* parent, Layer* afterThis);
   void restackLayerBefore(Layer* layer, Layer* beforeThis);
+  void restackLayerBefore(Layer* layer, LayerFolder* parent, Layer* beforeThis);
   void backgroundFromLayer(Layer* layer);
   void layerFromBackground(Layer* layer);
   void flattenLayers(Sprite* sprite);
-  void duplicateLayerAfter(Layer* sourceLayer, Layer* afterLayer);
-  void duplicateLayerBefore(Layer* sourceLayer, Layer* beforeLayer);
+  Layer* duplicateLayerAfter(Layer* sourceLayer, Layer* afterLayer);
+  Layer* duplicateLayerAfter(Layer* sourceLayer, LayerFolder* parent, Layer* afterLayer);
+  Layer* duplicateLayerBefore(Layer* sourceLayer, Layer* beforeLayer);
+  Layer* duplicateLayerBefore(Layer* sourceLayer, LayerFolder* parent, Layer* beforeLayer);
+  LayerFolder* groupLayers(Sprite* sprite, const std::vector<Layer*>& layers, const std::string& name = "Group");
+  void ungroup(LayerFolder* group);
 
   // Images API
   void replaceImage(Sprite* sprite, const ImageRef& oldImage, const ImageRef& newImage);

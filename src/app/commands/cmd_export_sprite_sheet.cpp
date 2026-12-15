@@ -312,10 +312,38 @@ public:
 
     std::vector<Layer*> layers;
     sprite->getLayersList(layers);
+    std::vector<bool> wantVisible(layers.size(), false);
+    for (int i = 0; i < int(layers.size()); ++i)
+    {
+      if (range.inRange(LayerIndex(i)))
+        wantVisible[i] = true;
+    }
+    // Ensure any ancestor group of a selected layer stays visible, and any
+    // descendant of a selected group stays visible according to its own flag.
+    for (int i = 0; i < int(layers.size()); ++i)
+    {
+      if (!wantVisible[i])
+        continue;
+      for (LayerFolder* p = layers[i]->parent(); p && p != sprite->folder(); p = p->parent())
+      {
+        LayerIndex pidx = sprite->layerToIndex(p);
+        if (pidx >= LayerIndex(0) && int(pidx) < int(wantVisible.size()))
+          wantVisible[int(pidx)] = true;
+      }
+      if (layers[i]->isFolder())
+      {
+        const auto* folder = static_cast<const LayerFolder*>(layers[i]);
+        for (int j = 0; j < int(layers.size()); ++j)
+        {
+          if (layers[j]->hasAncestor(folder) && layers[j]->isVisible())
+            wantVisible[j] = true;
+        }
+      }
+    }
     for (int i = 0; i < int(layers.size()); ++i)
     {
       Layer* layer = layers[i];
-      bool selected = range.inRange(LayerIndex(i));
+      bool selected = wantVisible[i];
 
       if (selected != layer->isVisible())
       {

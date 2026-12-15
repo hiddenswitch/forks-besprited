@@ -10,6 +10,11 @@
 #include "app/cmd.h"
 #include "app/cmd/with_layer.h"
 
+namespace doc
+{
+class LayerFolder;
+}
+
 namespace app::cmd
 {
 using namespace doc;
@@ -18,6 +23,7 @@ class MoveLayer : public Cmd
 {
 public:
   MoveLayer(const Layer* layer, const Layer* afterThis);
+  MoveLayer(const Layer* layer, const LayerFolder* newParent, const Layer* afterThis);
 
 protected:
   void onExecute() override;
@@ -26,8 +32,12 @@ protected:
   [[nodiscard]] size_t onMemSize() const override { return sizeof(*this); }
 
 private:
+  void move(LayerFolder* targetParent, Layer* afterThis);
+
   WithLayer m_layer;
+  WithLayer m_oldParent;
   WithLayer m_oldAfterThis;
+  WithLayer m_newParent;
   WithLayer m_newAfterThis;
 };
 

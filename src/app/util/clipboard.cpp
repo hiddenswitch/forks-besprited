@@ -389,6 +389,8 @@ void paste()
       for (LayerIndex i = srcRange.layerEnd(), j = dstSpr->layerToIndex(editor->layer());
            i >= srcRange.layerBegin() && i >= LayerIndex(0) && j >= LayerIndex(0); --i, --j)
       {
+        if (!srcLayers[i]->isImage() || !dstLayers[j]->isImage())
+          continue;
         // Maps a linked Cel in the original sprite with its
         // corresponding copy in the new sprite. In this way
         // we can.
@@ -477,6 +479,8 @@ void paste()
         for (LayerIndex i = LayerIndex(srcLayers.size() - 1), j = LayerIndex(dstLayers.size() - 1);
              i >= LayerIndex(0) && j >= LayerIndex(0); --i, --j)
         {
+          if (!srcLayers[i]->isImage() || !dstLayers[j]->isImage())
+            continue;
           auto cel = static_cast<LayerImage*>(srcLayers[i])->cel(srcFrame);
           if (cel && cel->image())
           {
@@ -506,6 +510,8 @@ void paste()
       frame_t maxFrame(0);
       for (LayerIndex i = srcRange.layerBegin(); i <= srcRange.layerEnd() && i < LayerIndex(srcLayers.size()); ++i)
       {
+        if (!srcLayers[i]->isImage())
+          continue;
         auto lastCel = static_cast<LayerImage*>(srcLayers[i])->getLastCel();
         if (lastCel && maxFrame < lastCel->frame())
           maxFrame = lastCel->frame();
@@ -513,8 +519,20 @@ void paste()
       while (dstSpr->totalFrames() < maxFrame + 1)
         api.addEmptyFrame(dstSpr, dstSpr->totalFrames());
 
-      for (LayerIndex i = srcRange.layerBegin(); i <= srcRange.layerEnd(); ++i)
+      for (LayerIndex i = srcRange.layerBegin(); i <= srcRange.layerEnd() && i < LayerIndex(srcLayers.size()); ++i)
       {
+        bool ancestorInRange = false;
+        for (LayerIndex j = srcRange.layerBegin(); j <= srcRange.layerEnd() && j < LayerIndex(srcLayers.size()); ++j)
+        {
+          if (j != i && srcLayers[i]->hasAncestor(srcLayers[j]))
+          {
+            ancestorInRange = true;
+            break;
+          }
+        }
+        if (ancestorInRange)
+          continue;
+
         Layer* afterThis;
         if (srcLayers[i]->isBackground() && !dstDoc->sprite()->backgroundLayer())
         {
@@ -523,7 +541,8 @@ void paste()
         else
           afterThis = dstSpr->folder()->getLastLayer();
 
-        LayerImage* newLayer = new LayerImage(dstSpr);
+        Layer* newLayer = srcLayers[i]->isFolder() ? static_cast<Layer*>(new LayerFolder(dstSpr))
+                                                   : static_cast<Layer*>(new LayerImage(dstSpr));
         api.addLayer(dstSpr->folder(), newLayer, afterThis);
 
         srcDoc->copyLayerContent(srcLayers[i], dstDoc, newLayer);

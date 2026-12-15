@@ -37,16 +37,49 @@ public:
 
     clazz.addGetter("name") = [](LayerRef& ref) -> JSON::Value { return std::string{ref.get().name()}; };
     clazz.addSetter("name") = [](LayerRef& ref, JSON::Value& v) { ref.get().setName(static_cast<std::string>(v)); };
+    clazz.addGetter("fullPath") = [](LayerRef& ref) -> JSON::Value { return ref.get().fullPath(); };
 
     clazz.addGetter("isImage") = [](LayerRef& ref) -> JSON::Value { return ref.get().isImage(); };
+    clazz.addGetter("isGroup") = [](LayerRef& ref) -> JSON::Value { return ref.get().isFolder(); };
     clazz.addGetter("isBackground") = [](LayerRef& ref) -> JSON::Value { return ref.get().isBackground(); };
     clazz.addGetter("isTransparent") = [](LayerRef& ref) -> JSON::Value { return ref.get().isTransparent(); };
 
     clazz.addGetter("isVisible") = [](LayerRef& ref) -> JSON::Value { return ref.get().isVisible(); };
     clazz.addSetter("isVisible") = [](LayerRef& ref, JSON::Value& v) { ref.get().setVisible(static_cast<bool>(v)); };
+    clazz.addGetter("isVisibleHierarchy") = [](LayerRef& ref) -> JSON::Value { return ref.get().isVisibleHierarchy(); };
 
     clazz.addGetter("isEditable") = [](LayerRef& ref) -> JSON::Value { return ref.get().isEditable(); };
     clazz.addSetter("isEditable") = [](LayerRef& ref, JSON::Value& v) { ref.get().setEditable(static_cast<bool>(v)); };
+    clazz.addGetter("isEditableHierarchy") = [](LayerRef& ref) -> JSON::Value
+    { return ref.get().isEditableHierarchy(); };
+
+    clazz.addGetter("isCollapsed") = [](LayerRef& ref) -> JSON::Value { return ref.get().isCollapsed(); };
+    clazz.addSetter("isCollapsed") = [](LayerRef& ref, JSON::Value& v)
+    { ref.get().setCollapsed(static_cast<bool>(v)); };
+    clazz.addGetter("isExpanded") = [](LayerRef& ref) -> JSON::Value { return ref.get().isExpanded(); };
+    clazz.addSetter("isExpanded") = [](LayerRef& ref, JSON::Value& v) { ref.get().setExpanded(static_cast<bool>(v)); };
+
+    clazz.addGetter("parent") = [](LayerRef& ref) -> JSON::Value
+    {
+      auto& layer = ref.get();
+      auto* parent = layer.parent();
+      if (!parent || parent == layer.sprite()->folder())
+        return {};
+      return JSON::makeNative(script_api::wrap(static_cast<doc::Layer*>(parent)));
+    };
+
+    clazz.addGetter("layers") = [](LayerRef& ref) -> JSON::Value
+    {
+      JSON::Array arr;
+      auto& layer = ref.get();
+      if (layer.isFolder())
+      {
+        auto* folder = static_cast<doc::LayerFolder*>(&layer);
+        for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+          arr.push_back(JSON::makeNative(script_api::wrap(*it)));
+      }
+      return JSON::Value{std::make_shared<JSON::Array>(std::move(arr))};
+    };
 
     clazz.addGetter("isMovable") = [](LayerRef& ref) -> JSON::Value { return ref.get().isMovable(); };
     clazz.addGetter("isContinuous") = [](LayerRef& ref) -> JSON::Value { return ref.get().isContinuous(); };

@@ -41,22 +41,20 @@ MovingCelState::MovingCelState(Editor* editor, MouseMessage* msg)
   ContextWriter writer(m_reader);
   Document* document = editor->document();
   auto range = App::instance()->timeline()->range();
-  LayerImage* layer = static_cast<LayerImage*>(editor->layer());
-  ASSERT(layer->isImage());
+  Layer* activeLayer = editor->layer();
+  LayerImage* layer = (activeLayer && activeLayer->isImage()) ? static_cast<LayerImage*>(activeLayer) : nullptr;
+  std::shared_ptr<Cel> currentCel = layer ? layer->cel(editor->frame()) : nullptr;
 
-  auto currentCel = layer->cel(editor->frame());
-  ASSERT(currentCel); // The cel cannot be null
-
-  if (!range.enabled())
+  if (!range.enabled() && currentCel)
     range = DocumentRange(currentCel.get());
 
   // Record start positions of all cels in selected range
   for (auto cel : get_unique_cels(writer.sprite(), range))
   {
-    Layer* layer = cel->layer();
-    ASSERT(layer);
+    Layer* celLayer = cel->layer();
+    ASSERT(celLayer);
 
-    if (layer && layer->isMovable() && !layer->isBackground())
+    if (celLayer && celLayer->isMovableHierarchy() && celLayer->isEditableHierarchy() && !celLayer->isBackground())
     {
       m_celList.push_back(cel);
       m_celStarts.push_back(cel->position());

@@ -48,15 +48,18 @@ void hash_layer_tree(const Layer* layer, frame_t frame, uint64_t& h, bool& allCe
 {
   h = fnv1a_mix(h, uint64_t(layer->id()));
   h = fnv1a_mix(h, uint64_t(layer->version()));
-  h = fnv1a_mix(h, uint64_t(layer->flags()));
+  h = fnv1a_mix(h, uint64_t(int(layer->flags()) & ~int(LayerFlags::Collapsed)));
   if (!layer->isVisible())
     return;
 
   if (layer->isFolder())
   {
+    const auto* folder = static_cast<const LayerFolder*>(layer);
     h = fnv1a_mix(h, 0xF01DE2ULL);
-    auto it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
-    auto end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
+    h = fnv1a_mix(h, uint64_t(folder->opacity()));
+    h = fnv1a_mix(h, uint64_t(folder->blendMode()));
+    auto it = folder->getLayerBegin();
+    auto end = folder->getLayerEnd();
     for (; it != end; ++it)
       hash_layer_tree(*it, frame, h, allCelsAtOrigin, visibleImageLayers);
     h = fnv1a_mix(h, 0xE0F01DULL);
@@ -103,6 +106,7 @@ uint64_t compute_flat_scene_key(const Sprite* sprite, frame_t frame, uint64_t ep
   h = fnv1a_mix(h, uint64_t(uint32_t(sprite->height())));
   h = fnv1a_mix(h, uint64_t(sprite->pixelFormat()));
   h = fnv1a_mix(h, uint64_t(sprite->transparentColor()));
+  h = fnv1a_mix(h, uint64_t(sprite->aseHeaderFlags()));
   h = fnv1a_mix(h, uint64_t(uint32_t(frame)));
   if (const Palette* pal = sprite->palette(frame))
   {
@@ -1183,8 +1187,46 @@ void Render::renderLayer(const Layer* layer, Image* image, const gfx::Clip& area
 
   case ObjectType::LayerFolder:
   {
-    LayerConstIterator it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
-    LayerConstIterator end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
+    const auto* folder = static_cast<const LayerFolder*>(layer);
+    const bool useGroupComposite =
+        (layer != m_sprite->folder() && render_transparent && m_sprite->hasGroupOpacityFlag() &&
+         blendMode == BlendMode::UNSPECIFIED && (folder->opacity() < 255 || folder->blendMode() != BlendMode::NORMAL));
+
+    if (useGroupComposite)
+    {
+      gfx::Rect dstBounds = area.dstBounds().createIntersection(image->bounds());
+      if (!dstBounds.isEmpty())
+      {
+        std::unique_ptr<Image> groupImage(Image::create(image->pixelFormat(), dstBounds.w, dstBounds.h));
+        groupImage->setMaskColor(image->maskColor());
+        groupImage->clear(image->maskColor());
+
+        gfx::Clip subArea(0, 0, area.src.x + (dstBounds.x - area.dst.x), area.src.y + (dstBounds.y - area.dst.y),
+                          dstBounds.w, dstBounds.h);
+        const int savedGlobalOpacity = m_globalOpacity;
+        m_globalOpacity = 255;
+        for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+        {
+          renderLayer(*it, groupImage.get(), subArea, frame, zoom, compositeImage, false, true, BlendMode::UNSPECIFIED);
+        }
+        m_globalOpacity = savedGlobalOpacity;
+
+        CompositeImageFunc groupComp =
+            get_image_composition(image->pixelFormat(), groupImage->pixelFormat(), Zoom(1, 1));
+        if (groupComp)
+        {
+          int t;
+          int opacity = MUL_UN8(folder->opacity(), m_globalOpacity, t);
+          groupComp(image, groupImage.get(), m_sprite->palette(frame),
+                    gfx::Clip(dstBounds.x, dstBounds.y, 0, 0, dstBounds.w, dstBounds.h), opacity, folder->blendMode(),
+                    Zoom(1, 1));
+        }
+      }
+      break;
+    }
+
+    LayerConstIterator it = folder->getLayerBegin();
+    LayerConstIterator end = folder->getLayerEnd();
 
     for (; it != end; ++it)
     {

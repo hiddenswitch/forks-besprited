@@ -1556,28 +1556,17 @@ public:
 
   void refresh(bool presentFrame = true)
   {
+    static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
     if (!sleeping.load(std::memory_order_acquire))
     {
-      static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
+      if (presentFrame)
+      {
+        for (auto& entry : sdl::windowIdToDisplay)
+          entry.second->present();
+      }
       return;
     }
 #ifdef __EMSCRIPTEN__
-    bool hasGfxWork = false;
-    {
-      std::lock_guard<std::mutex> lock(gfxMutex);
-      hasGfxWork = !gfxQueue.empty();
-    }
-    if (!presentFrame && !hasGfxWork)
-    {
-      for (const auto& entry : sdl::windowIdToDisplay)
-      {
-        if (entry.second->hasPendingPresent())
-        {
-          static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
-          return;
-        }
-      }
-    }
     int width = oldWidth;
     int height = oldHeight;
     if (presentFrame)
@@ -1610,8 +1599,7 @@ public:
     if (presentFrame)
       for (auto& entry : sdl::windowIdToDisplay)
         entry.second->present();
-    static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
-    // The worker owns the drawing buffers until the next handoff.
+    // Wake the worker immediately to consume newly polled events.
     sleeping.store(false, std::memory_order_release);
     sleeping.notify_one();
   }
@@ -1827,6 +1815,23 @@ extern "C" EMSCRIPTEN_KEEPALIVE void pumpBrowserInput()
 {
   if (g_instance && !sdl::windowIdToDisplay.empty())
     static_cast<SDL3System*>(g_instance)->refresh(false);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int presentPendingDisplay()
+{
+  int presented = 0;
+  if (g_instance && !sdl::windowIdToDisplay.empty())
+  {
+    for (auto& entry : sdl::windowIdToDisplay)
+    {
+      if (entry.second->hasPendingPresent())
+      {
+        entry.second->present();
+        presented = 1;
+      }
+    }
+  }
+  return presented;
 }
 #endif
 

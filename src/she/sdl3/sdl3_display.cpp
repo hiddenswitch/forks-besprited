@@ -218,15 +218,19 @@ void SDL3Display::recreateSurface()
   she::sdl::screen = newSurface;
 
 #ifdef __EMSCRIPTEN__
-  newSurface = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
-  SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newSurface->nativeHandle()), SDL_BLENDMODE_NONE);
-  if (m_doublebuffer)
   {
-    m_doublebuffer->blitTo(newSurface, 0, 0, 0, 0, width(), height());
-    m_doublebuffer->dispose();
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    newSurface = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
+    SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newSurface->nativeHandle()), SDL_BLENDMODE_NONE);
+    if (m_doublebuffer)
+    {
+      m_doublebuffer->blitTo(newSurface, 0, 0, 0, 0, width(), height());
+      m_doublebuffer->dispose();
+    }
+    m_doublebuffer = newSurface;
+    m_dirty = true;
+    m_dirtyRegion = gfx::Rect(0, 0, newSurface->width(), newSurface->height());
   }
-  m_doublebuffer = newSurface;
-  m_dirtyRegion = gfx::Rect(0, 0, newSurface->width(), newSurface->height());
 #endif
 }
 
@@ -237,61 +241,103 @@ Surface* SDL3Display::getSurface()
 
 void SDL3Display::present()
 {
-  if (!she::instance()->isGfxThread() || !m_surface)
+  if (!m_surface)
     return;
 #ifdef __EMSCRIPTEN__
-  if (m_repaintRequested)
+  if (!she::instance()->isGfxThread())
   {
-    m_dirty = true;
-    m_dirtyRegion = gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
-    m_repaintRequested = false;
+    bool hasDirty = false;
+    {
+      std::lock_guard<std::mutex> lock(m_presentMutex);
+      hasDirty = m_dirty || m_repaintRequested;
+    }
+    if (hasDirty && !m_immediatePresentScheduled.exchange(true, std::memory_order_acq_rel))
+    {
+      MAIN_THREAD_ASYNC_EM_ASM({ Module._scheduleImmediatePresent?.(); });
+    }
+    return;
   }
-#endif
+
+  m_immediatePresentScheduled.store(false, std::memory_order_release);
+  SDL_Texture* texture = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    if (!m_doublebuffer)
+      return;
+    if (m_repaintRequested)
+    {
+      m_dirty = true;
+      m_dirtyRegion = gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
+      m_repaintRequested = false;
+    }
+    if (!m_dirty)
+      return;
+    m_dirty = false;
+
+    if (m_renderer)
+    {
+      for (const auto& rect : m_dirtyRegion)
+      {
+        const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
+        texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
+      }
+      m_dirtyRegion.clear();
+    }
+  }
+  if (m_renderer)
+  {
+    if (!texture)
+      return;
+    SDL_RenderTexture(m_renderer, texture, nullptr, nullptr);
+    SDL_RenderPresent(m_renderer);
+  }
+  else
+  {
+    SDL_UpdateWindowSurface(m_window);
+  }
+#else
+  if (!she::instance()->isGfxThread())
+    return;
   if (!m_dirty)
     return;
   m_dirty = false;
 
   if (m_renderer)
   {
-#ifdef __EMSCRIPTEN__
-    SDL_Texture* texture = nullptr;
-    for (const auto& rect : m_dirtyRegion)
-    {
-      const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
-      texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
-    }
-    m_dirtyRegion.clear();
-    if (!texture)
-      return;
-#else
     const SDL_Rect empty{.x = 0, .y = 0, .w = 0, .h = 0};
     auto texture = static_cast<SDL3Surface*>(m_surface)->getTexture(&empty);
-#endif
     SDL_RenderTexture(m_renderer, texture, nullptr, nullptr);
     SDL_RenderPresent(m_renderer);
   }
   else
     SDL_UpdateWindowSurface(m_window);
+#endif
 }
 
 void SDL3Display::flip(const gfx::Rect& bounds)
 {
-  m_dirty = true;
   if (!she::instance()->isGfxThread())
   {
     const SDL_Rect rect{.x = bounds.x, .y = bounds.y, .w = bounds.w, .h = bounds.h};
     SDL_Rect dst{.x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h};
 #ifdef __EMSCRIPTEN__
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    if (!m_doublebuffer)
+      return;
+    m_dirty = true;
     m_dirtyRegion |=
         gfx::Region(bounds.createIntersection(gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height())));
     SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
                     static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst);
 #else
+    m_dirty = true;
     SDL_BlitSurfaceScaled(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
                           static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst, SDL_SCALEMODE_NEAREST);
 #endif
     return;
   }
+
+  m_dirty = true;
 
   SDL_Rect rect{.x = bounds.x, .y = bounds.y, .w = bounds.w, .h = bounds.h};
   if (m_renderer)

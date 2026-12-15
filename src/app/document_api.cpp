@@ -402,9 +402,11 @@ LayerImage* DocumentApi::newLayer(Sprite* sprite, const std::string& name)
   return layer;
 }
 
-LayerFolder* DocumentApi::newLayerFolder(Sprite* sprite)
+LayerFolder* DocumentApi::newLayerFolder(Sprite* sprite, const std::string& name)
 {
   LayerFolder* layer = new LayerFolder(sprite);
+  if (!name.empty())
+    layer->setName(name);
 
   addLayer(sprite->folder(), layer, sprite->folder()->getLastLayer());
 
@@ -425,15 +427,36 @@ void DocumentApi::removeLayer(Layer* layer)
 
 void DocumentApi::restackLayerAfter(Layer* layer, Layer* afterThis)
 {
-  m_transaction.execute(new cmd::MoveLayer(layer, afterThis));
+  LayerFolder* targetParent = afterThis ? afterThis->parent() : layer->parent();
+  restackLayerAfter(layer, targetParent, afterThis);
+}
+
+void DocumentApi::restackLayerAfter(Layer* layer, LayerFolder* parent, Layer* afterThis)
+{
+  if (!layer || !parent)
+    return;
+  if (layer->isBackground() && parent != layer->sprite()->folder())
+    return;
+  if (layer == parent || parent->hasAncestor(layer))
+    return;
+  m_transaction.execute(new cmd::MoveLayer(layer, parent, afterThis));
 }
 
 void DocumentApi::restackLayerBefore(Layer* layer, Layer* beforeThis)
 {
-  LayerIndex beforeThisIdx = layer->sprite()->layerToIndex(beforeThis);
-  LayerIndex afterThisIdx = beforeThisIdx.previous();
+  if (!beforeThis)
+    return;
+  restackLayerBefore(layer, beforeThis->parent(), beforeThis);
+}
 
-  restackLayerAfter(layer, layer->sprite()->indexToLayer(afterThisIdx));
+void DocumentApi::restackLayerBefore(Layer* layer, LayerFolder* parent, Layer* beforeThis)
+{
+  if (!layer || !parent)
+    return;
+  if (beforeThis && beforeThis->isBackground())
+    return;
+  Layer* afterThis = (beforeThis && beforeThis->parent() == parent) ? beforeThis->getPrevious() : nullptr;
+  restackLayerAfter(layer, parent, afterThis);
 }
 
 void DocumentApi::backgroundFromLayer(Layer* layer)
@@ -451,26 +474,100 @@ void DocumentApi::flattenLayers(Sprite* sprite)
   m_transaction.execute(new cmd::FlattenLayers(sprite));
 }
 
-void DocumentApi::duplicateLayerAfter(Layer* sourceLayer, Layer* afterLayer)
+Layer* DocumentApi::duplicateLayerAfter(Layer* sourceLayer, Layer* afterLayer)
 {
-  std::unique_ptr<LayerImage> newLayerPtr = std::make_unique<LayerImage>(sourceLayer->sprite());
+  LayerFolder* targetParent = afterLayer ? afterLayer->parent() : sourceLayer->parent();
+  return duplicateLayerAfter(sourceLayer, targetParent, afterLayer);
+}
+
+Layer* DocumentApi::duplicateLayerAfter(Layer* sourceLayer, LayerFolder* parent, Layer* afterLayer)
+{
+  if (!sourceLayer || !parent)
+    return nullptr;
+
+  std::unique_ptr<Layer> newLayerPtr;
+  if (sourceLayer->isFolder())
+    newLayerPtr = std::make_unique<LayerFolder>(sourceLayer->sprite());
+  else
+    newLayerPtr = std::make_unique<LayerImage>(sourceLayer->sprite());
 
   m_document->copyLayerContent(sourceLayer, m_document, newLayerPtr.get());
 
   newLayerPtr->setName(newLayerPtr->name() + " Copy");
 
-  addLayer(sourceLayer->parent(), newLayerPtr.get(), afterLayer);
+  Layer* raw = newLayerPtr.get();
+  addLayer(parent, raw, afterLayer);
 
   // Release the pointer as it is owned by the sprite now.
   (void)newLayerPtr.release();
+  return raw;
 }
 
-void DocumentApi::duplicateLayerBefore(Layer* sourceLayer, Layer* beforeLayer)
+Layer* DocumentApi::duplicateLayerBefore(Layer* sourceLayer, Layer* beforeLayer)
 {
-  LayerIndex beforeThisIdx = sourceLayer->sprite()->layerToIndex(beforeLayer);
-  LayerIndex afterThisIdx = beforeThisIdx.previous();
+  if (!beforeLayer)
+    return nullptr;
+  return duplicateLayerBefore(sourceLayer, beforeLayer->parent(), beforeLayer);
+}
 
-  duplicateLayerAfter(sourceLayer, sourceLayer->sprite()->indexToLayer(afterThisIdx));
+Layer* DocumentApi::duplicateLayerBefore(Layer* sourceLayer, LayerFolder* parent, Layer* beforeLayer)
+{
+  if (!sourceLayer || !parent)
+    return nullptr;
+  Layer* afterLayer = (beforeLayer && beforeLayer->parent() == parent) ? beforeLayer->getPrevious() : nullptr;
+  return duplicateLayerAfter(sourceLayer, parent, afterLayer);
+}
+
+LayerFolder* DocumentApi::groupLayers(Sprite* sprite, const std::vector<Layer*>& layers, const std::string& name)
+{
+  std::vector<Layer*> topSelected;
+  for (Layer* candidate : layers)
+  {
+    if (!candidate || candidate == sprite->folder() || candidate->isBackground())
+      continue;
+    bool ancestorAlsoSelected = false;
+    for (Layer* other : layers)
+    {
+      if (other && other != candidate && candidate->hasAncestor(other))
+      {
+        ancestorAlsoSelected = true;
+        break;
+      }
+    }
+    if (!ancestorAlsoSelected)
+      topSelected.push_back(candidate);
+  }
+  if (topSelected.empty())
+    return nullptr;
+
+  Layer* topAnchor = topSelected.back();
+  LayerFolder* targetParent = topAnchor->parent() ? topAnchor->parent() : sprite->folder();
+  auto* group = new LayerFolder(sprite);
+  group->setName(name.empty() ? "Group" : name);
+  addLayer(targetParent, group, topAnchor);
+
+  Layer* prevInGroup = nullptr;
+  for (Layer* item : topSelected)
+  {
+    restackLayerAfter(item, group, prevInGroup);
+    prevInGroup = item;
+  }
+  return group;
+}
+
+void DocumentApi::ungroup(LayerFolder* group)
+{
+  if (!group || group == group->sprite()->folder() || !group->parent())
+    return;
+  LayerFolder* parent = group->parent();
+  Layer* afterThis = group;
+  const std::vector<Layer*> children(group->getLayerBegin(), group->getLayerEnd());
+  for (Layer* child : children)
+  {
+    restackLayerAfter(child, parent, afterThis);
+    afterThis = child;
+  }
+  removeLayer(group);
 }
 
 std::shared_ptr<Cel> DocumentApi::addCel(LayerImage* layer, frame_t frameNumber, const ImageRef& image)

@@ -26,7 +26,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (next < pos + 6 || next > end) throw new Error('Invalid Aseprite chunk size');
         const type = view.getUint16(pos + 4, true);
         if (!known.has(type)) return true;
-        if (type === 0x2004 && (next < pos + 10 || view.getUint16(pos + 8, true) !== 0)) return true;
+        if (type === 0x2004) {
+          if (next < pos + 10) return true;
+          const layerType = view.getUint16(pos + 8, true);
+          if (layerType !== 0 && layerType !== 1) return true;
+        }
         pos = next;
       }
       frame = end;
@@ -35,41 +39,151 @@ if (typeof window !== 'undefined' && window.parent !== window) {
   }
 
   let operation;
+  let pendingData;
   let captureCanvas;
   let captureCtx;
+  let pngWorker;
+  let pngWorkerSeq = 0;
+  const pngWorkerCallbacks = new Map();
+
+  function getPngWorker() {
+    if (pngWorker !== undefined) return pngWorker;
+    if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      pngWorker = null;
+      return null;
+    }
+    try {
+      const code = [
+        'let canvas, ctx;',
+        'self.onmessage = async ({ data }) => {',
+        '  const { seq, width, height, buffer } = data;',
+        '  try {',
+        '    if (!canvas || canvas.width !== width || canvas.height !== height) {',
+        '      canvas = new OffscreenCanvas(width, height);',
+        '      ctx = canvas.getContext("2d");',
+        '    }',
+        '    ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);',
+        '    const blob = await canvas.convertToBlob({ type: "image/png" });',
+        '    const pngBytes = await blob.arrayBuffer();',
+        '    self.postMessage({ seq, pngBytes }, [pngBytes]);',
+        '  } catch (err) {',
+        '    self.postMessage({ seq, error: err && err.message ? err.message : String(err) });',
+        '  }',
+        '};',
+      ].join('\n');
+      const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      pngWorker = new Worker(blobUrl);
+      pngWorker.onmessage = ({ data }) => {
+        const cb = pngWorkerCallbacks.get(data.seq);
+        if (!cb) return;
+        pngWorkerCallbacks.delete(data.seq);
+        if (data.error) cb.reject(new Error(data.error));
+        else cb.resolve(data.pngBytes);
+      };
+      pngWorker.onerror = () => {
+        pngWorker = null;
+      };
+    } catch {
+      pngWorker = null;
+    }
+    return pngWorker;
+  }
+
   const dispatch = path => Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}}));
   Module.workshopFailed = message => {
     if (!operation) return;
+    pendingData = undefined;
     connection.postMessage({type:'operation-failed', id:operation, message});
     operation = undefined;
+  };
+  Module.workshopSetData = jsonStr => {
+    try { pendingData = jsonStr ? JSON.parse(jsonStr) : undefined; }
+    catch { pendingData = undefined; }
+  };
+  Module.workshopResult = jsonStr => {
+    if (!operation) return;
+    const id = operation;
+    operation = undefined;
+    pendingData = undefined;
+    try {
+      const data = JSON.parse(jsonStr);
+      connection.postMessage({type:'operation-result', id, data});
+    } catch (error) {
+      connection.postMessage({type:'operation-failed', id, message: error.message});
+    }
+  };
+  Module.workshopBinaryResult = (jsonStr, ptr, byteLength) => {
+    if (!operation) return;
+    const id = operation;
+    operation = undefined;
+    pendingData = undefined;
+    try {
+      const data = JSON.parse(jsonStr);
+      const raw = new Uint8Array(byteLength);
+      if (byteLength > 0) raw.set(HEAPU8.subarray(ptr, ptr + byteLength));
+      const bytes = raw.buffer;
+      connection.postMessage({type:'operation-binary', id, data, bytes}, [bytes]);
+    } catch (error) {
+      connection.postMessage({type:'operation-failed', id, message: error.message});
+    }
   };
   Module.workshopFrame = (ptr, w, h, waitPresent) => {
     if (!operation) return;
     const id = operation;
+    const data = pendingData;
+    pendingData = undefined;
     const byteLength = w * h * 4;
     const pixels = new Uint8ClampedArray(byteLength);
     pixels.set(HEAPU8.subarray(ptr, ptr + byteLength));
     const encodeAndSend = async () => {
       try {
-        if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
-          captureCanvas = typeof OffscreenCanvas !== 'undefined'
-            ? new OffscreenCanvas(w, h)
-            : Object.assign(document.createElement('canvas'), { width: w, height: h });
-          captureCtx = captureCanvas.getContext('2d');
+        let bytes;
+        const worker = getPngWorker();
+        if (worker) {
+          const seq = ++pngWorkerSeq;
+          bytes = await new Promise((resolve, reject) => {
+            pngWorkerCallbacks.set(seq, { resolve, reject });
+            worker.postMessage({ seq, width: w, height: h, buffer: pixels.buffer }, [pixels.buffer]);
+          });
+        } else {
+          if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
+            captureCanvas = typeof OffscreenCanvas !== 'undefined'
+              ? new OffscreenCanvas(w, h)
+              : Object.assign(document.createElement('canvas'), { width: w, height: h });
+            captureCtx = captureCanvas.getContext('2d');
+          }
+          captureCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
+          const blob = captureCanvas.convertToBlob
+            ? await captureCanvas.convertToBlob({ type: 'image/png' })
+            : await new Promise(resolve => captureCanvas.toBlob(resolve, 'image/png'));
+          if (!blob) throw new Error('Editor screenshot failed');
+          bytes = await blob.arrayBuffer();
         }
-        captureCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
-        const blob = captureCanvas.convertToBlob
-          ? await captureCanvas.convertToBlob({ type: 'image/png' })
-          : await new Promise(resolve => captureCanvas.toBlob(resolve, 'image/png'));
-        if (!blob) throw new Error('Editor screenshot failed');
-        const bytes = await blob.arrayBuffer();
-        connection.postMessage({type:'operation-frame', id, bytes}, [bytes]);
+        const msg = data !== undefined
+          ? {type:'operation-frame', id, bytes, data}
+          : {type:'operation-frame', id, bytes};
+        connection.postMessage(msg, [bytes]);
         operation = undefined;
       } catch (error) { Module.workshopFailed(error.message); }
     };
     if (waitPresent) requestAnimationFrame(() => { encodeAndSend(); });
     else encodeAndSend();
   };
+
+  function encodePaintBatch(batch, integer) {
+    const layer = batch.layer ?? -1;
+    if (!integer(layer, -1, 65535)) throw new Error('Invalid frame or layer');
+    const layerPath = batch.layerPath === undefined ? '' : String(batch.layerPath);
+    if (layerPath.length > 1024 || /[\r\n]/.test(layerPath)) throw new Error('Invalid layerPath');
+    const points = batch.pixels;
+    if (!Array.isArray(points) || !points.length || points.length > 16384) throw new Error('Invalid pixel batch');
+    const lines = points.map(({x,y,rgba}) => {
+      if (!integer(x,0,65535) || !integer(y,0,65535) || !Array.isArray(rgba) || rgba.length !== 4 ||
+          !rgba.every(n => integer(n,0,255))) throw new Error('Invalid RGBA pixel');
+      return [x,y,(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0].join(' ');
+    });
+    return { header: layer + ' ' + lines.length, layerPath, lines };
+  }
 
   function handleHostMessage({ data }) {
     if (!data || typeof data !== 'object') return;
@@ -84,19 +198,43 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       operation = data.id;
       try {
         if (data.action === 'capture') dispatch('/tmp/workshop-capture');
-        else if (data.action === 'paint') {
-          const points = data.pixels;
-          if (!Array.isArray(points) || !points.length || points.length > 4096) throw new Error('Invalid pixel batch');
+        else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
+        else if (data.action === 'inspect-document') {
+          const queryJson = JSON.stringify(data.query ?? {});
+          if (queryJson.length > 2 * 1024 * 1024) throw new Error('Inspect query payload too large');
+          FS.writeFile('/tmp/workshop-inspect', queryJson);
+          dispatch('/tmp/workshop-inspect');
+        } else if (data.action === 'paint') {
           const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
-          const frame = data.frame ?? -1, layer = data.layer ?? -1;
-          if (!integer(frame,-1,65535) || !integer(layer,-1,65535)) throw new Error('Invalid frame or layer');
-          const lines = points.map(({x,y,rgba}) => {
-            if (!integer(x,0,65535) || !integer(y,0,65535) || !Array.isArray(rgba) || rgba.length !== 4 ||
-                !rgba.every(n => integer(n,0,255))) throw new Error('Invalid RGBA pixel');
-            return [x,y,(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0].join(' ');
-          });
-          FS.writeFile('/tmp/workshop-paint', [frame+' '+layer+' '+lines.length,...lines].join('\n'));
+          const frame = data.frame ?? -1;
+          if (!integer(frame, -1, 65535)) throw new Error('Invalid frame or layer');
+          const rawBatches = Array.isArray(data.batches) && data.batches.length > 0
+            ? data.batches
+            : [{ layer: data.layer, layerPath: data.layerPath, pixels: data.pixels }];
+          if (rawBatches.length > 64) throw new Error('Too many paint batches');
+          const outLines = ['V2 ' + frame + ' ' + rawBatches.length];
+          let totalPixels = 0;
+          for (const b of rawBatches) {
+            const enc = encodePaintBatch(b, integer);
+            totalPixels += enc.lines.length;
+            if (totalPixels > 32768) throw new Error('Total pixels in transaction exceeds 32768');
+            outLines.push(enc.header, enc.layerPath, ...enc.lines);
+          }
+          FS.writeFile('/tmp/workshop-paint', outLines.join('\n'));
           dispatch('/tmp/workshop-paint');
+        } else if (data.action === 'set-layer-visibility') {
+          const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
+          const layer = data.layer ?? -1;
+          if (!integer(layer,-1,65535)) throw new Error('Invalid layer');
+          const layerPath = data.layerPath === undefined ? '' : String(data.layerPath);
+          if (layerPath.length > 1024 || /[\r\n]/.test(layerPath)) throw new Error('Invalid layerPath');
+          const tri = v => (v === undefined ? -1 : v === true ? 1 : v === false ? 0 : null);
+          const vis = tri(data.visible), edit = tri(data.editable), coll = tri(data.collapsed);
+          const sel = data.select === true ? 1 : 0;
+          const persist = data.save === true ? 1 : 0;
+          if (vis === null || edit === null || coll === null) throw new Error('Invalid layer flag');
+          FS.writeFile('/tmp/workshop-layer-props', [layer+' '+vis+' '+edit+' '+coll+' '+sel+' '+persist, layerPath].join('\n'));
+          dispatch('/tmp/workshop-layer-props');
         } else if (data.action === 'undo' || data.action === 'redo' || data.action === 'save') {
           const steps = data.action === 'save' ? 1 : (data.steps ?? 1);
           if (!Number.isInteger(steps) || steps < 1 || steps > 32) throw new Error('Invalid undo or redo step count');

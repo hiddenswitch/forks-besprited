@@ -71,6 +71,123 @@ Layer* Layer::getNext() const
   return nullptr;
 }
 
+std::string Layer::fullPath() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  if (this == root)
+    return {};
+  std::string path = m_name;
+  for (const LayerFolder* p = m_parent; p && p != root; p = p->parent())
+    path = p->name() + "/" + path;
+  return path;
+}
+
+Layer* Layer::getPreviousInWholeHierarchy() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  if (!m_parent || this == root)
+    return nullptr;
+
+  if (isFolder())
+  {
+    if (Layer* lastChild = static_cast<const LayerFolder*>(this)->getLastLayer())
+      return lastChild;
+  }
+
+  for (const Layer* cur = this; cur && cur != root; cur = cur->parent())
+  {
+    if (Layer* prev = cur->getPrevious())
+      return prev;
+  }
+  return nullptr;
+}
+
+Layer* Layer::getNextInWholeHierarchy() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  if (!m_parent || this == root)
+    return nullptr;
+
+  if (Layer* next = getNext())
+  {
+    while (next->isFolder())
+    {
+      Layer* firstChild = static_cast<LayerFolder*>(next)->getFirstLayer();
+      if (!firstChild)
+        break;
+      next = firstChild;
+    }
+    return next;
+  }
+
+  return (m_parent != root) ? m_parent : nullptr;
+}
+
+int Layer::ancestorDepth() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  int depth = 0;
+  for (const LayerFolder* p = m_parent; p && p != root; p = p->parent())
+    ++depth;
+  return depth;
+}
+
+bool Layer::hasAncestor(const Layer* ancestor) const
+{
+  if (!ancestor)
+    return false;
+  for (const LayerFolder* p = m_parent; p; p = p->parent())
+  {
+    if (p == ancestor)
+      return true;
+  }
+  return false;
+}
+
+bool Layer::isVisibleHierarchy() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  for (const Layer* cur = this; cur && cur != root; cur = cur->parent())
+  {
+    if (!cur->isVisible())
+      return false;
+  }
+  return true;
+}
+
+bool Layer::isEditableHierarchy() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  for (const Layer* cur = this; cur && cur != root; cur = cur->parent())
+  {
+    if (!cur->isEditable())
+      return false;
+  }
+  return true;
+}
+
+bool Layer::isMovableHierarchy() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  for (const Layer* cur = this; cur && cur != root; cur = cur->parent())
+  {
+    if (!cur->isMovable())
+      return false;
+  }
+  return true;
+}
+
+bool Layer::isBrowsable() const
+{
+  const LayerFolder* root = m_sprite ? m_sprite->folder() : nullptr;
+  for (const LayerFolder* p = m_parent; p && p != root; p = p->parent())
+  {
+    if (p->isCollapsed())
+      return false;
+  }
+  return true;
+}
+
 std::shared_ptr<Cel> Layer::cel(frame_t frame) const
 {
   return nullptr;
@@ -267,7 +384,7 @@ void LayerImage::displaceFrames(frame_t fromThis, frame_t delta)
 LayerFolder::LayerFolder(Sprite* sprite)
   : Layer(ObjectType::LayerFolder, sprite)
 {
-  setName("Layer Set");
+  setName("Group");
 }
 
 LayerFolder::~LayerFolder()
@@ -354,6 +471,19 @@ void LayerFolder::displaceFrames(frame_t fromThis, frame_t delta)
 {
   for (Layer* layer : m_layers)
     layer->displaceFrames(fromThis, delta);
+}
+
+Layer* LayerFolder::getFirstDescendant() const
+{
+  const Layer* cur = this;
+  while (cur->isFolder())
+  {
+    Layer* first = static_cast<const LayerFolder*>(cur)->getFirstLayer();
+    if (!first)
+      break;
+    cur = first;
+  }
+  return const_cast<Layer*>(cur);
 }
 
 } // namespace doc

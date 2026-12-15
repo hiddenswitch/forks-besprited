@@ -9,6 +9,8 @@
 #include "she/display.h"
 #ifdef __EMSCRIPTEN__
 #include "gfx/region.h"
+#include <atomic>
+#include <mutex>
 #endif
 
 struct SDL_Window;
@@ -64,8 +66,16 @@ public:
 
   void present() override;
 #ifdef __EMSCRIPTEN__
-  void requestRepaint() { m_repaintRequested = true; }
-  [[nodiscard]] bool hasPendingPresent() const { return m_dirty || m_repaintRequested; }
+  void requestRepaint()
+  {
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    m_repaintRequested = true;
+  }
+  [[nodiscard]] bool hasPendingPresent() const
+  {
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    return m_dirty || m_repaintRequested;
+  }
 #endif
   SDL_Renderer* renderer() { return m_renderer; }
   SDL_Window* window() { return m_window; }
@@ -87,6 +97,8 @@ private:
   bool m_isFullscreen = false;
   bool m_dirty = true;
 #ifdef __EMSCRIPTEN__
+  mutable std::mutex m_presentMutex;
+  std::atomic<bool> m_immediatePresentScheduled{false};
   gfx::Region m_dirtyRegion;
   bool m_repaintRequested = false;
 #endif

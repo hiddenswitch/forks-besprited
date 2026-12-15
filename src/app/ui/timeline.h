@@ -95,7 +95,7 @@ public:
   State getState() const { return m_state; }
   bool isMovingCel() const;
 
-  Range range() const { return m_range; }
+  Range range() const { return toSpriteRange(m_range); }
 
   void prepareToMoveRange();
   void moveRange(Range& range);
@@ -223,6 +223,7 @@ private:
   void drawHeader(ui::Graphics* g);
   void drawHeaderFrame(ui::Graphics* g, frame_t frame);
   void drawLayer(ui::Graphics* g, LayerIndex layerIdx);
+  void drawFolderCel(ui::Graphics* g, LayerIndex layerIdx, frame_t frame, bool hasChildCel);
   void drawCel(ui::Graphics* g, LayerIndex layerIdx, frame_t frame, Cel* cel, DrawCelData* data);
   void drawCelLinkDecorators(ui::Graphics* g, const gfx::Rect& bounds, Cel* cel, frame_t frame, bool is_active,
                              bool is_hover, DrawCelData* data);
@@ -250,6 +251,9 @@ private:
   gfx::Size getScrollableSize() const;
   gfx::Point getMaxScrollablePos() const;
   LayerIndex getLayerIndex(const Layer* layer) const;
+  LayerIndex findNearestRowIndex(const Layer* layer) const;
+  Range toSpriteRange(const Range& rowRange) const;
+  Range toRowRange(const Range& spriteRange) const;
   bool isLayerActive(LayerIndex layerIdx) const;
   bool isFrameActive(frame_t frame) const;
   void updateStatusBar(ui::Message* msg);

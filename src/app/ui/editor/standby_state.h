@@ -102,6 +102,8 @@ private:
   base::ScopedConnection m_pivotVisConn;
   base::ScopedConnection m_pivotPosConn;
   bool m_transformSelectionHandlesAreVisible;
+  gfx::Point m_lastStatusSpritePos{-999999, -999999};
+  int m_lastStatusModifiers{-1};
 };
 
 } // namespace app

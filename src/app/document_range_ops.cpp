@@ -163,6 +163,12 @@ static DocumentRange drop_range_op(Document* doc, Op op, const DocumentRange& fr
               srcLayerIdx >= int(layers.size()))
             break;
 
+          if (!layers[srcLayerIdx]->isImage() || !layers[dstLayerIdx]->isImage())
+          {
+            srcFrame += srcFrameStep;
+            dstFrame += dstFrameStep;
+            continue;
+          }
           LayerImage* srcLayer = static_cast<LayerImage*>(layers[srcLayerIdx]);
           LayerImage* dstLayer = static_cast<LayerImage*>(layers[dstLayerIdx]);
 
@@ -317,57 +323,89 @@ static DocumentRange drop_range_op(Document* doc, Op op, const DocumentRange& fr
       if (layers.empty())
         break;
 
+      if (to.layerBegin() < LayerIndex(0) || to.layerEnd() >= LayerIndex(layers.size()))
+        break;
+
+      // Filter out layers whose ancestor folder is also in [from.layerBegin()..from.layerEnd()]
+      // so moving or copying a group moves/copies the subtree as one unit.
+      std::vector<Layer*> selectedRoots;
+      for (LayerIndex i = from.layerBegin(); i <= from.layerEnd(); ++i)
+      {
+        if (i < LayerIndex(0) || i >= LayerIndex(layers.size()))
+          continue;
+        Layer* candidate = layers[i];
+        bool ancestorInFrom = false;
+        for (LayerIndex j = from.layerBegin(); j <= from.layerEnd(); ++j)
+        {
+          if (j != i && j >= LayerIndex(0) && j < LayerIndex(layers.size()) && candidate->hasAncestor(layers[j]))
+          {
+            ancestorInFrom = true;
+            break;
+          }
+        }
+        if (!ancestorInFrom)
+          selectedRoots.push_back(candidate);
+      }
+
+      if (selectedRoots.empty())
+        break;
+
+      Layer* targetBegin = layers[to.layerBegin()];
+      Layer* targetEnd = layers[to.layerEnd()];
+
       switch (op)
       {
 
       case Move:
         if (place == kDocumentRangeBefore)
         {
-          for (LayerIndex i = from.layerBegin(); i <= from.layerEnd(); ++i)
+          if (targetBegin->isFolder() && targetBegin->isExpanded())
           {
-            api.restackLayerBefore(layers[i], layers[to.layerBegin()]);
+            auto* folder = static_cast<LayerFolder*>(targetBegin);
+            Layer* afterInFolder = folder->getLastLayer();
+            for (Layer* item : selectedRoots)
+            {
+              api.restackLayerAfter(item, folder, afterInFolder);
+              afterInFolder = item;
+            }
+          }
+          else
+          {
+            for (Layer* item : selectedRoots)
+              api.restackLayerBefore(item, targetBegin);
           }
         }
         else if (place == kDocumentRangeAfter)
         {
-          for (LayerIndex i = from.layerEnd(); i >= from.layerBegin(); --i)
-          {
-            api.restackLayerAfter(layers[i], layers[to.layerEnd()]);
-          }
+          for (auto it = selectedRoots.rbegin(); it != selectedRoots.rend(); ++it)
+            api.restackLayerAfter(*it, targetEnd);
         }
         break;
 
       case Copy:
         if (place == kDocumentRangeBefore)
         {
-          for (LayerIndex i = from.layerBegin(); i <= from.layerEnd(); ++i)
-          {
-            api.duplicateLayerBefore(layers[i], layers[to.layerBegin()]);
-          }
+          for (Layer* item : selectedRoots)
+            api.duplicateLayerBefore(item, targetBegin);
         }
         else if (place == kDocumentRangeAfter)
         {
-          for (LayerIndex i = from.layerEnd(); i >= from.layerBegin(); --i)
-          {
-            api.duplicateLayerAfter(layers[i], layers[to.layerEnd()]);
-          }
+          for (auto it = selectedRoots.rbegin(); it != selectedRoots.rend(); ++it)
+            api.duplicateLayerAfter(*it, targetEnd);
         }
         break;
       }
 
-      if (place == kDocumentRangeBefore)
+      Layer* newFirst = selectedRoots.front();
+      if (newFirst->isFolder())
+        newFirst = static_cast<LayerFolder*>(newFirst)->getFirstDescendant();
+      LayerIndex resBegin = sprite->layerToIndex(newFirst);
+      LayerIndex resEnd = sprite->layerToIndex(selectedRoots.back());
+      if (resBegin >= LayerIndex(0) && resEnd >= resBegin)
       {
-        resultRange.startRange(LayerIndex(to.layerBegin()), frame_t(-1), from.type());
-        resultRange.endRange(LayerIndex(to.layerBegin() + from.layers() - 1), frame_t(-1));
+        resultRange.startRange(resBegin, frame_t(-1), from.type());
+        resultRange.endRange(resEnd, frame_t(-1));
       }
-      else if (place == kDocumentRangeAfter)
-      {
-        resultRange.startRange(LayerIndex(to.layerEnd() + 1), frame_t(-1), from.type());
-        resultRange.endRange(LayerIndex(to.layerEnd() + 1 + from.layers() - 1), frame_t(-1));
-      }
-
-      if (op == Move && from.layerBegin() < to.layerBegin())
-        resultRange.displace(-from.layers(), 0);
     }
     break;
     }
@@ -444,6 +482,8 @@ void reverse_frames(Document* doc, const DocumentRange& range)
         if (frame == frameRev)
           continue;
 
+        if (!layers[layerIdx]->isImage())
+          continue;
         LayerImage* layer = static_cast<LayerImage*>(layers[layerIdx]);
         api.swapCel(layer, frame, frameRev);
       }

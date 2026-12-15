@@ -230,9 +230,13 @@ void App::initialize(const AppOptions& options)
   if (options.hasExporterParams())
     m_exporter = std::make_unique<DocumentExporter>();
 
-  // Data recovery is enabled only in GUI mode
+  // Data recovery is enabled only in native desktop GUI mode (in Emscripten,
+  // persistence belongs to the host MessagePort save channel, and background
+  // MEMFS crash backups would only stall the live document lock in RAM).
+#if !defined(__EMSCRIPTEN__)
   if (isGui() && preferences().general.dataRecovery())
     m_modules->createDataRecovery();
+#endif
 
   if (isPortable())
     LOG("Running in portable mode\n");

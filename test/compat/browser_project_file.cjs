@@ -46,8 +46,30 @@ function editor() {
   return { Module, attach, origin, parent, port, events, files };
 }
 
-for (const [chunkType, command] of [[0x2007, "save"], [0x2023, "save-copy"]]) {
-  test("Host handshake and " + command, async () => {
+function frameWithLayerType(layerType) {
+  const data = new ArrayBuffer(172);
+  const view = new DataView(data);
+  view.setUint32(0, data.byteLength, true);
+  view.setUint16(4, 0xa5e0, true);
+  view.setUint16(6, 1, true);
+  view.setUint32(128, 44, true);
+  view.setUint16(132, 0xf1fa, true);
+  view.setUint16(134, 1, true);
+  view.setUint32(144, 28, true);
+  view.setUint16(148, 0x2004, true);
+  view.setUint16(150, 3, true); // visible | editable
+  view.setUint16(152, layerType, true);
+  view.setUint16(166, 0, true); // empty layer name
+  return data;
+}
+
+for (const [label, makeBytes, command] of [
+  ["color-profile", () => frameWith(0x2007), "save"],
+  ["layer-group", () => frameWithLayerType(1), "save"],
+  ["tilemap-layer", () => frameWithLayerType(2), "save-copy"],
+  ["unknown-chunk", () => frameWith(0x2023), "save-copy"],
+]) {
+  test("Host handshake and " + command + " (" + label + ")", async () => {
     const e = editor();
     e.attach(e.parent, "https://other.test");
     assert.equal(e.port.onmessage, undefined);
@@ -56,7 +78,7 @@ for (const [chunkType, command] of [[0x2007, "save"], [0x2023, "save-copy"]]) {
     e.Module.projectFileReady();
     e.attach(e.parent, e.origin);
     assert.equal(e.events.pop().type, "ready");
-    const data = frameWith(chunkType);
+    const data = makeBytes();
     e.port.onmessage({data: {type:"open",bytes:data}});
     assert.equal(e.events.pop().type, "readFile");
     if (command === "save-copy") assert.equal(e.events.pop().type, "conversion-required");
@@ -100,13 +122,63 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
       action: "paint",
       frame: 0,
       layer: 0,
+      layerPath: "Interior outlines/In - Board",
       pixels: [{ x: 1, y: 2, rgba: [10, 20, 30, 255] }],
     },
   });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  assert.equal(e.files.get("/tmp/workshop-paint").split("\n")[0], "V2 0 1");
+  assert.equal(
+    e.files.get("/tmp/workshop-paint").split("\n")[2],
+    "Interior outlines/In - Board"
+  );
   e.Module.workshopFrame(0, 2, 2, 1);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(e.events.pop().id, "op-paint");
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-inspect",
+      action: "inspect-document",
+      query: { kind: "composite", x: 0, y: 0, width: 2, height: 2 },
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-inspect");
+  e.Module.workshopBinaryResult('{"width":2,"height":2}', 0, 16);
+  const inspectEvt = e.events.pop();
+  assert.equal(inspectEvt.type, "operation-binary");
+  assert.equal(inspectEvt.id, "op-inspect");
+  assert.equal(inspectEvt.bytes.byteLength, 16);
+  assert.equal(inspectEvt.data.width, 2);
+
+  e.port.onmessage({ data: { type: "editor-operation", id: "op-layers", action: "list-layers" } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-layers");
+  e.Module.workshopResult('{"layerCount":2,"layers":[]}');
+  assert.deepEqual(JSON.parse(JSON.stringify(e.events.pop())), {
+    type: "operation-result",
+    id: "op-layers",
+    data: { layerCount: 2, layers: [] },
+  });
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-vis",
+      action: "set-layer-visibility",
+      layerPath: "Exterior outlines",
+      visible: false,
+      collapsed: true,
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-layer-props");
+  assert.equal(e.files.get("/tmp/workshop-layer-props"), "-1 0 -1 1 0 0\nExterior outlines");
+  e.Module.workshopSetData('{"layer":{"name":"Exterior outlines","collapsed":true}}');
+  e.Module.workshopFrame(0, 2, 2, 1);
+  await new Promise(r => setTimeout(r, 10));
+  const visEvt = e.events.pop();
+  assert.equal(visEvt.id, "op-vis");
+  assert.equal(visEvt.data.layer.collapsed, true);
 
   for (const [id, payload, expectedCmd] of [
     ["op-undo", { action: "undo", steps: 2 }, "undo 2"],

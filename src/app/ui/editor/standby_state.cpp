@@ -358,7 +358,14 @@ bool StandbyState::onMouseMove(Editor* editor, MouseMessage* msg)
   }
 
   editor->showBrushPreview(msg->position());
-  editor->updateStatusBar();
+  const gfx::Point spritePos = editor->screenToEditor(msg->position());
+  const int mods = static_cast<int>(msg->modifiers());
+  if (spritePos != m_lastStatusSpritePos || mods != m_lastStatusModifiers || msg->buttons() != ui::kButtonNone)
+  {
+    m_lastStatusSpritePos = spritePos;
+    m_lastStatusModifiers = mods;
+    editor->updateStatusBar();
+  }
   return true;
 }
 

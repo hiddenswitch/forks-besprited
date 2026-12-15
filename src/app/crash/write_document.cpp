@@ -81,7 +81,7 @@ public:
       saveObject("cel", cel.get(), &Writer::writeCel);
 
     std::vector<Layer*> layers;
-    spr->getLayersList(layers);
+    spr->allLayers(layers);
     for (Layer* lay : layers)
       saveObject("lay", lay, &Writer::writeLayerStructure);
 
@@ -108,11 +108,10 @@ private:
     for (frame_t fr = 0; fr < spr->totalFrames(); ++fr)
       write32(s, spr->frameDuration(fr));
 
-    // IDs of all main layers
-    std::vector<Layer*> layers;
-    spr->getLayersList(layers);
-    write32(s, layers.size());
-    for (const Layer* lay : layers)
+    // IDs of top-level layers (folders recursively list their own children)
+    const auto& rootLayers = spr->folder()->getLayersList();
+    write32(s, rootLayers.size());
+    for (const Layer* lay : rootLayers)
       write32(s, lay->id());
 
     // IDs of all palettes
@@ -142,6 +141,15 @@ private:
       for (it = begin; it != end; ++it)
       {
         write32(s, (*it)->id());
+      }
+    }
+    else if (lay->type() == ObjectType::LayerFolder)
+    {
+      const auto& children = static_cast<const LayerFolder*>(lay)->getLayersList();
+      write32(s, children.size());
+      for (const Layer* child : children)
+      {
+        write32(s, child->id());
       }
     }
   }

@@ -80,16 +80,54 @@ void RemoveLayerCommand::onExecute(Context* context)
     auto range = App::instance()->timeline()->range();
     if (range.enabled())
     {
-      if (wouldRemoveAllLayers(range.layers(), sprite->countLayers()))
+      std::vector<Layer*> toRemove;
+      for (LayerIndex idx = range.layerEnd(); idx >= range.layerBegin(); --idx)
+      {
+        if (Layer* candidate = sprite->indexToLayer(idx))
+          toRemove.push_back(candidate);
+      }
+      // Skip descendants whose ancestor folder is already in toRemove.
+      std::vector<Layer*> rootsToRemove;
+      for (Layer* candidate : toRemove)
+      {
+        bool ancestorIncluded = false;
+        for (Layer* other : toRemove)
+        {
+          if (other != candidate && candidate->hasAncestor(other))
+          {
+            ancestorIncluded = true;
+            break;
+          }
+        }
+        if (!ancestorIncluded)
+          rootsToRemove.push_back(candidate);
+      }
+
+      std::vector<Layer*> allLayers;
+      sprite->allLayers(allLayers);
+      int removedCount = 0;
+      for (Layer* l : allLayers)
+      {
+        for (Layer* r : rootsToRemove)
+        {
+          if (l == r || l->hasAncestor(r))
+          {
+            ++removedCount;
+            break;
+          }
+        }
+      }
+
+      if (wouldRemoveAllLayers(removedCount, int(allLayers.size())))
       {
         ui::Alert::show("Error<<You cannot delete all layers.||&OK");
         return;
       }
 
       std::vector<bool> visibility;
-      for (LayerIndex layer = range.layerEnd(); layer >= range.layerBegin(); --layer)
+      for (Layer* r : rootsToRemove)
       {
-        visibility.push_back(sprite->indexToLayer(layer)->isVisible());
+        visibility.push_back(r->isVisibleHierarchy());
       }
       if (anyLayerHidden(visibility) && ui::Alert::show("Warning"
                                                         "<<One or more of the selected layers are hidden."
@@ -99,15 +137,23 @@ void RemoveLayerCommand::onExecute(Context* context)
 
       Transaction transaction(writer.context(), "Remove Layer");
       DocumentApi api = document->getApi(transaction);
-      for (LayerIndex layer = range.layerEnd(); layer >= range.layerBegin(); --layer)
+      for (Layer* r : rootsToRemove)
       {
-        api.removeLayer(sprite->indexToLayer(layer));
+        api.removeLayer(r);
       }
       transaction.commit();
     }
     else
     {
-      if (wouldRemoveTheLastLayer(sprite->countLayers()))
+      std::vector<Layer*> allLayers;
+      sprite->allLayers(allLayers);
+      int removedCount = 0;
+      for (Layer* l : allLayers)
+      {
+        if (l == layer || l->hasAncestor(layer))
+          ++removedCount;
+      }
+      if (wouldRemoveAllLayers(removedCount, int(allLayers.size())))
       {
         ui::Alert::show("Error<<You cannot delete the last layer.||&OK");
         return;
