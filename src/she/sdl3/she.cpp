@@ -42,6 +42,7 @@
 #include <chrono>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -275,8 +276,8 @@ EM_JS(void, setup_touch_and_typing, (), {
   const canvas = Module.canvas;
   canvas.style.touchAction = 'none'; // the page must not scroll or zoom under the fingers
 
-  const mouse = Module.cwrap('onPointerEvent', '', [ 'number', 'number' ]);
-  const touch = Module.cwrap('onTouchPointer', '', [ 'number', 'number', 'number', 'number', 'number', 'number' ]);
+  const mouse = Module.cwrap('onPointerEvent', null, [ 'number', 'number' ]);
+  const touch = Module.cwrap('onTouchPointer', null, [ 'number', 'number', 'number', 'number', 'number', 'number' ]);
   const types = {pointerdown : 0, pointermove : 1, pointerup : 2, pointercancel : 3};
   const listener = event =>
   {
@@ -333,8 +334,8 @@ EM_JS(void, setup_touch_and_typing, (), {
       'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;font-size:16px;pointer-events:none';
   document.body.appendChild(typing);
 
-  const text = Module.cwrap('onTypedText', '', ['string']);
-  const key = Module.cwrap('onTypedKey', '', [ 'number', 'number', 'number', 'number', 'number' ]);
+  const text = Module.cwrap('onTypedText', null, ['string']);
+  const key = Module.cwrap('onTypedKey', null, [ 'number', 'number', 'number', 'number', 'number' ]);
   const reset = () =>
   {
     typing.value = ' ';
@@ -863,13 +864,37 @@ extern "C"
 namespace she
 {
 
+#ifdef __EMSCRIPTEN__
+void syncInitialCanvasBackingSize(SDL_Window* window, int& outW, int& outH)
+{
+  int w = 0, h = 0;
+  sync_canvas_backing_size(&w, &h);
+  if (w > 0 && h > 0)
+  {
+    oldWidth = w;
+    oldHeight = h;
+    SDL_SetWindowSize(window, w, h);
+    outW = w;
+    outH = h;
+  }
+}
+#endif
+
 namespace
 {
 // SDL reports window points; the surface is in physical pixels / UI scale.
 gfx::Point toSurfacePoint(float x, float y)
 {
+#ifdef __EMSCRIPTEN__
+  int winW = 0, winH = 0;
+  SDL_GetWindowSize(unique_display->window(), &winW, &winH);
+  const float kx = (winW > 0 ? float(unique_display->width()) / float(winW) : 1.0f) / unique_display->scale();
+  const float ky = (winH > 0 ? float(unique_display->height()) / float(winH) : 1.0f) / unique_display->scale();
+  return {static_cast<int>(std::floor(x * kx)), static_cast<int>(std::floor(y * ky))};
+#else
   const float k = unique_display->pixelDensity() / unique_display->scale();
   return {static_cast<int>(std::floor(x * k)), static_cast<int>(std::floor(y * k))};
+#endif
 }
 } // namespace
 
@@ -1105,7 +1130,36 @@ public:
 
       case SDL_EVENT_MOUSE_WHEEL:
 #ifdef __EMSCRIPTEN__
-        if (sdlEvent.wheel.integer_x == 0 && sdlEvent.wheel.integer_y == 0)
+      {
+        static float webRemX = 0.0f, webRemY = 0.0f;
+        const float dpr = static_cast<float>(backingPerCss());
+        const float rawX = -sdlEvent.wheel.x * dpr;
+        const float rawY = -sdlEvent.wheel.y * dpr;
+        if ((rawX > 0.0f && webRemX < 0.0f) || (rawX < 0.0f && webRemX > 0.0f))
+          webRemX = 0.0f;
+        if ((rawY > 0.0f && webRemY < 0.0f) || (rawY < 0.0f && webRemY > 0.0f))
+          webRemY = 0.0f;
+        webRemX += rawX;
+        webRemY += rawY;
+        auto drainSteps = [](float& rem) -> int
+        {
+          constexpr float eps = 1e-3f;
+          int steps = 0;
+          while (rem >= 1.0f - eps)
+          {
+            ++steps;
+            rem = std::max(0.0f, rem - 1.0f);
+          }
+          while (rem <= -1.0f + eps)
+          {
+            --steps;
+            rem = std::min(0.0f, rem + 1.0f);
+          }
+          return steps;
+        };
+        const int stepX = drainSteps(webRemX);
+        const int stepY = drainSteps(webRemY);
+        if (stepX == 0 && stepY == 0)
           continue;
         event.setType(Event::MouseWheel);
         event.setModifiers(getSheModifiers());
@@ -1114,10 +1168,11 @@ public:
           SDL_GetMouseState(&x, &y);
           event.setPosition(toSurfacePoint(x, y));
         }
-        event.setWheelDelta({-sdlEvent.wheel.integer_x, -sdlEvent.wheel.integer_y});
+        event.setWheelDelta({stepX, stepY});
         event.setPreciseWheel(false);
         event.setPointerType(PointerType::Mouse);
         return;
+      }
 #else
         event.setType(Event::MouseWheel);
         event.setModifiers(getSheModifiers());
@@ -1221,13 +1276,24 @@ public:
       {
         Event event;
         const bool isPressed = sdlEvent.type == SDL_EVENT_KEY_DOWN;
-        auto modifierIt = modifiers.find(sdlEvent.key.key);
+        SDL_Keycode normalizedKey = sdlEvent.key.key;
+        if (normalizedKey >= 'A' && normalizedKey <= 'Z')
+          normalizedKey = normalizedKey - 'A' + 'a';
+
+        auto modifierIt = modifiers.find(normalizedKey);
         if (modifierIt != modifiers.end())
         {
           modifierIt->second.isPressed = isPressed;
         }
 
-        auto it = keyCodeMapping.find(sdlEvent.key.key);
+        auto it = keyCodeMapping.find(normalizedKey);
+        if (it == keyCodeMapping.end() && sdlEvent.key.scancode != SDL_SCANCODE_UNKNOWN)
+        {
+          SDL_Keycode unmodKey = SDL_GetKeyFromScancode(sdlEvent.key.scancode, SDL_KMOD_NONE, false);
+          if (unmodKey >= 'A' && unmodKey <= 'Z')
+            unmodKey = unmodKey - 'A' + 'a';
+          it = keyCodeMapping.find(unmodKey);
+        }
 
         if (it == keyCodeMapping.end())
         {
@@ -1294,7 +1360,11 @@ public:
 
       case SDL_EVENT_TEXT_INPUT:
       {
-        keybuffer.clear();
+        if (!keybuffer.empty() && keybuffer.back().type() == Event::KeyDown && keybuffer.back().unicodeChar() == 0 &&
+            keybuffer.back().scancode() == lastScancode)
+        {
+          keybuffer.pop_back();
+        }
         std::string textString = sdlEvent.text.text;
         const base::utf8_const_iterator begin{textString.begin()};
         const base::utf8_const_iterator end{textString.end()};
@@ -1378,6 +1448,7 @@ public:
   std::thread mainThread;
   std::thread::id mainThreadId;
   std::thread::id gfxThreadId;
+  std::mutex gfxMutex;
   std::vector<std::function<void()>> gfxQueue;
   std::atomic<bool> sleeping{false};
 
@@ -1392,7 +1463,10 @@ public:
       func();
       return;
     }
-    gfxQueue.emplace_back(std::move(func));
+    {
+      std::lock_guard<std::mutex> lock(gfxMutex);
+      gfxQueue.emplace_back(std::move(func));
+    }
     if (sleep)
       this->sleep();
   }
@@ -1488,7 +1562,12 @@ public:
       return;
     }
 #ifdef __EMSCRIPTEN__
-    if (!presentFrame && gfxQueue.empty())
+    bool hasGfxWork = false;
+    {
+      std::lock_guard<std::mutex> lock(gfxMutex);
+      hasGfxWork = !gfxQueue.empty();
+    }
+    if (!presentFrame && !hasGfxWork)
     {
       for (const auto& entry : sdl::windowIdToDisplay)
       {
@@ -1521,9 +1600,13 @@ public:
       }
     }
 #endif
-    for (auto& fn : gfxQueue)
+    std::vector<std::function<void()>> pendingGfx;
+    {
+      std::lock_guard<std::mutex> lock(gfxMutex);
+      pendingGfx.swap(gfxQueue);
+    }
+    for (auto& fn : pendingGfx)
       fn();
-    gfxQueue.clear();
     if (presentFrame)
       for (auto& entry : sdl::windowIdToDisplay)
         entry.second->present();
@@ -1716,7 +1799,7 @@ void set_input_rect(const gfx::Rect& rect)
           Module.setTextRect($0, $1, $2, $3, $4);
       },
       rect.x, rect.y, rect.w, rect.h, unique_display->scale());
-#endif
+#else
   auto window = unique_display->window();
   if (rect.isEmpty())
   {
@@ -1731,6 +1814,7 @@ void set_input_rect(const gfx::Rect& rect)
                          .h = static_cast<int>(rect.h * k)};
   SDL_SetTextInputArea(window, &sdlRect, 0);
   SDL_StartTextInput(window);
+#endif
 }
 
 void clear_keyboard_buffer()

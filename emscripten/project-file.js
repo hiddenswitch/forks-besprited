@@ -35,31 +35,40 @@ if (typeof window !== 'undefined' && window.parent !== window) {
   }
 
   let operation;
+  let captureCanvas;
+  let captureCtx;
   const dispatch = path => Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}}));
   Module.workshopFailed = message => {
     if (!operation) return;
     connection.postMessage({type:'operation-failed', id:operation, message});
     operation = undefined;
   };
-  Module.workshopPainted = () => requestAnimationFrame(() => requestAnimationFrame(() => dispatch('/tmp/workshop-capture')));
-  Module.workshopFrame = (ptr, w, h, stride) => {
+  Module.workshopFrame = (ptr, w, h, waitPresent) => {
     if (!operation) return;
     const id = operation;
-    const pixels = new Uint8ClampedArray(w*h*4);
-    for (let y = 0; y < h; y++) pixels.set(HEAPU8.subarray(ptr+y*stride, ptr+y*stride+w*4), y*w*4);
-    // The SDL RGB display's fourth byte is unused on some platforms.
-    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
-    const output = document.createElement('canvas');
-    output.width = w; output.height = h;
-    output.getContext('2d').putImageData(new ImageData(pixels,w,h),0,0);
-    output.toBlob(async blob => {
+    const byteLength = w * h * 4;
+    const pixels = new Uint8ClampedArray(byteLength);
+    pixels.set(HEAPU8.subarray(ptr, ptr + byteLength));
+    const encodeAndSend = async () => {
       try {
+        if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
+          captureCanvas = typeof OffscreenCanvas !== 'undefined'
+            ? new OffscreenCanvas(w, h)
+            : Object.assign(document.createElement('canvas'), { width: w, height: h });
+          captureCtx = captureCanvas.getContext('2d');
+        }
+        captureCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
+        const blob = captureCanvas.convertToBlob
+          ? await captureCanvas.convertToBlob({ type: 'image/png' })
+          : await new Promise(resolve => captureCanvas.toBlob(resolve, 'image/png'));
         if (!blob) throw new Error('Editor screenshot failed');
         const bytes = await blob.arrayBuffer();
         connection.postMessage({type:'operation-frame', id, bytes}, [bytes]);
         operation = undefined;
       } catch (error) { Module.workshopFailed(error.message); }
-    }, 'image/png');
+    };
+    if (waitPresent) requestAnimationFrame(() => { encodeAndSend(); });
+    else encodeAndSend();
   };
 
   function handleHostMessage({ data }) {

@@ -168,6 +168,7 @@ Editor::Editor(Document* document, EditorFlags flags)
 {
   // Add the first state into the history.
   m_statesHistory.push(m_state);
+  m_renderEngine.setFlatCacheEnabled(true);
 
   this->setFocusStop(true);
 
@@ -533,6 +534,8 @@ void Editor::drawOneSpriteUnclippedRect(ui::Graphics* g, const gfx::Rect& sprite
         tmp->dispose();
 
       tmp = she::instance()->createRgbaSurface(rc.w, rc.h);
+      if (tmp)
+        tmp->setOpaqueBlit(true);
     }
 
     if (tmp->nativeHandle())
@@ -888,21 +891,40 @@ void Editor::drawGrid(Graphics* g, const gfx::Rect& spriteBounds, const Rect& gr
   gfx::Color grid_color = color_utils::color_for_ui(color);
   grid_color = gfx::rgba(gfx::getr(grid_color), gfx::getg(grid_color), gfx::getb(grid_color), alpha);
 
-  // Draw horizontal lines
+  // Draw horizontal & vertical grid lines clipped strictly to the active clip rect
   int x1 = grid.x;
   int y1 = grid.y;
   int x2 = grid.x + spriteBounds.w;
   int y2 = grid.y + spriteBounds.h;
 
-  for (int c = y1; c < y2; c += grid.h)
-    g->drawHLine(grid_color, x1, c, spriteBounds.w);
+  const gfx::Rect clip = g->getClipBounds();
+  if (clip.isEmpty())
+    return;
 
-  // Draw vertical lines
-  for (int c = x1; c <= x2; c += grid.w)
-    g->drawVLine(grid_color, c, y1, spriteBounds.h);
+  const int spanX1 = std::max(x1, clip.x);
+  const int spanX2 = std::min(x2, clip.x + clip.w);
+  const int spanY1 = std::max(y1, clip.y);
+  const int spanY2 = std::min(y2, clip.y + clip.h);
+  if (spanX1 >= spanX2 || spanY1 >= spanY2)
+    return;
 
-  g->drawVLine(grid_color, x2 - 1, y1, spriteBounds.h);
-  g->drawHLine(grid_color, x1, y2 - 1, spriteBounds.w);
+  int firstY = y1;
+  if (firstY < spanY1)
+    firstY += ((spanY1 - firstY + grid.h - 1) / grid.h) * grid.h;
+  for (int c = firstY; c < spanY2; c += grid.h)
+    g->drawHLine(grid_color, spanX1, c, spanX2 - spanX1);
+
+  int firstX = x1;
+  if (firstX < spanX1)
+    firstX += ((spanX1 - firstX + grid.w - 1) / grid.w) * grid.w;
+  const int maxGridX = std::min(x2, clip.x + clip.w - 1);
+  for (int c = firstX; c <= maxGridX; c += grid.w)
+    g->drawVLine(grid_color, c, spanY1, spanY2 - spanY1);
+
+  if (x2 - 1 >= spanX1 && x2 - 1 < spanX2)
+    g->drawVLine(grid_color, x2 - 1, spanY1, spanY2 - spanY1);
+  if (y2 - 1 >= spanY1 && y2 - 1 < spanY2)
+    g->drawHLine(grid_color, spanX1, y2 - 1, spanX2 - spanX1);
 }
 
 void Editor::flashCurrentLayer()
@@ -1075,7 +1097,6 @@ void Editor::centerInSpritePoint(const gfx::Point& spritePos)
 
   updateEditor();
   setEditorScroll(scroll);
-  invalidate();
 }
 
 void Editor::updateStatusBar()

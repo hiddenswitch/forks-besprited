@@ -6,7 +6,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
-const {chromium} = require('playwright');
+let chromium;
+try { ({chromium} = require('playwright')); } catch { ({chromium} = require('playwright-core')); }
 const {PNG} = require('pngjs');
 
 const bin = path.resolve(process.argv[2]);

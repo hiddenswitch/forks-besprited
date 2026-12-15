@@ -372,7 +372,8 @@ void Manager::generateMessagesFromSheEvents()
     case she::Event::MouseMove:
     {
       pendingMove = sheEvent;
-      if (m_mouseButtons != kButtonNone)
+      Widget* target = (capture_widget ? capture_widget : mouse_widget);
+      if (m_mouseButtons != kButtonNone && target && target->requireEveryMouseMove())
         flushPendingMove();
       lastMouseMoveEvent = sheEvent;
       break;

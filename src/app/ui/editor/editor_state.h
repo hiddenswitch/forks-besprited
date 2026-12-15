@@ -116,6 +116,11 @@ public:
   // drawing cursor.
   virtual bool requireBrushPreview() { return false; }
 
+  // Returns true if this state requires every intermediate mouse/pointer
+  // sample during a drag (e.g. freehand brush curves), rather than coalescing
+  // consecutive motion events within a frame.
+  [[nodiscard]] virtual bool requireEveryMouseMove() const { return false; }
+
   // Returns true if this state accept the given quicktool.
   virtual bool acceptQuickTool(tools::Tool* tool) { return true; }
 

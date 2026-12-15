@@ -506,6 +506,57 @@ async function seedProfileSettings(page, baseUrl, entries) {
         await centerZoomContext.close();
       }
     }
+
+    // 4. FRACTIONAL & HIDPI DPR (1.5x and 2.0x): single-notch unmodified wheel zoom
+    //    triggers cleanly and stays centered on the CSS pointer in the main editor.
+    for (const dpr of [1.5, 2]) {
+      const hiDpiContext = await browser.newContext({
+        viewport: { width: 920, height: 560 },
+        deviceScaleFactor: dpr,
+      });
+      try {
+        const dprPage = await hiDpiContext.newPage();
+        await dprPage.goto(baseUrl);
+        const baseImg = await waitForOpenCapture(dprPage);
+        assert.equal(baseImg.width, Math.floor(920 * dpr), `DPR ${dpr} backing width`);
+        assert.equal(baseImg.height, Math.floor(560 * dpr), `DPR ${dpr} backing height`);
+        // Exclude the bottom-right Preview mini-window when measuring the main canvas landmark
+        const mainRegion = {
+          x0: 0,
+          y0: 0,
+          x1: Math.floor(baseImg.width * 0.62),
+          y1: Math.floor(baseImg.height * 0.72),
+        };
+        const baseCyan = measureColorBounds(baseImg, CYAN, mainRegion);
+        assert.ok(baseCyan, `DPR ${dpr} capture found main-editor cyan landmark`);
+        const cssPerSurfaceX = 920 / baseImg.width;
+        const cssPerSurfaceY = 560 / baseImg.height;
+        await dprPage.mouse.move(
+          baseCyan.centerX * cssPerSurfaceX,
+          baseCyan.centerY * cssPerSurfaceY
+        );
+        await dprPage.waitForTimeout(60);
+        await dprPage.mouse.wheel(0, -100);
+        await dprPage.waitForTimeout(140);
+        const zoomedImg = await capturePng(dprPage);
+        const zoomedCyan = measureColorBounds(zoomedImg, CYAN, mainRegion);
+        assert.ok(
+          zoomedCyan && zoomedCyan.width > baseCyan.width,
+          `DPR ${dpr} single-notch unmodified wheel up zoomed in (width ${baseCyan.width} -> ${zoomedCyan?.width})`
+        );
+        const tol = Math.ceil(zoomedCyan.width / 8) + 3;
+        assert.ok(
+          baseCyan.centerX >= zoomedCyan.minX - tol &&
+            baseCyan.centerX <= zoomedCyan.maxX + tol &&
+            baseCyan.centerY >= zoomedCyan.minY - tol &&
+            baseCyan.centerY <= zoomedCyan.maxY + tol,
+          `DPR ${dpr} pointer-centered zoom drifted: pointer=(${baseCyan.centerX},${baseCyan.centerY}) zoomed=[${zoomedCyan.minX}..${zoomedCyan.maxX},${zoomedCyan.minY}..${zoomedCyan.maxY}]`
+        );
+        console.log(`DPR ${dpr}x single-notch pointer-centered wheel zoom passed`);
+      } finally {
+        await hiDpiContext.close();
+      }
+    }
   } finally {
     if (browser) await browser.close();
     server.closeAllConnections?.();

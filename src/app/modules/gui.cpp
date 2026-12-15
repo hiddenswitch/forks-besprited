@@ -230,15 +230,19 @@ int init_module_gui()
     {
       if (gui_mode)
       {
-#ifdef EMSCRIPTEN
+#if defined(__EMSCRIPTEN__)
+        const double dpr = emscripten_get_device_pixel_ratio();
+        uiScale = std::clamp(int(2.0 * (dpr > 0.0 ? dpr : 1.0) + 0.4), 2, 6);
+#elif defined(EMSCRIPTEN)
         uiScale = 2;
+        Preferences::instance().experimental.uiScale(uiScale);
 #else
         // The initial window is only a small fallback size, so prefer the
         // real desktop height and only fall back to the window height when
         // it's unavailable.
         uiScale = guessUiScale(she::instance()->desktopSize().h, ui::display_h());
-#endif
         Preferences::instance().experimental.uiScale(uiScale);
+#endif
       }
       else
       {
@@ -401,6 +405,31 @@ void defer_invalid_rect(const gfx::Rect& rc)
 }
 
 #ifdef __EMSCRIPTEN__
+static void emitWorkshopFrameAsync(bool waitPresent)
+{
+  auto* surface = main_display->getSurface();
+  she::SurfaceLock lock(surface);
+  const int w = surface->width(), h = surface->height();
+  if (w < 1 || h < 2 || size_t(w) * h > 16777216)
+    throw std::runtime_error("Editor viewport is unavailable or exceeds 16 megapixels.");
+  static std::vector<uint32_t> captureRgba;
+  captureRgba.resize(size_t(w) * size_t(h));
+  const ptrdiff_t strideBytes = surface->getData(0, 1) - surface->getData(0, 0);
+  const uint8_t* srcBase = surface->getData(0, 0);
+  for (int y = 0; y < h; ++y)
+  {
+    const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y) * strideBytes);
+    uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(w);
+    for (int x = 0; x < w; ++x)
+      dstRow[x] = srcRow[x] | 0xFF000000u;
+  }
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        Module.workshopFrame($0, $1, $2, $3);
+      },
+      captureRgba.data(), w, h, waitPresent ? 1 : 0);
+}
+
 // Enter through the normal UI event queue so paints share the editor's undo history.
 static void handleWorkshopEdit(UIContext* ctx, bool capture)
 {
@@ -411,14 +440,7 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
       throw std::runtime_error("Activate the project document in Besprited.");
     if (capture)
     {
-      auto* surface = main_display->getSurface();
-      she::SurfaceLock lock(surface);
-      const int w = surface->width(), h = surface->height();
-      if (w < 1 || h < 2 || size_t(w) * h > 16777216)
-        throw std::runtime_error("Editor viewport is unavailable or exceeds 16 megapixels.");
-      MAIN_THREAD_EM_ASM({
-        Module.workshopFrame($0, $1, $2, $3);
-      }, surface->getData(0, 0), w, h, surface->getData(0, 1) - surface->getData(0, 0));
+      emitWorkshopFrameAsync(false);
       return;
     }
     std::ifstream input("/tmp/workshop-paint");
@@ -461,13 +483,12 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     }
     ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
     if (document->isModified()) throw std::runtime_error("Could not save the edited document.");
-    manager->invalidate();
     manager->flushRedraw();
-    MAIN_THREAD_EM_ASM({ Module.workshopPainted(); });
+    emitWorkshopFrameAsync(true);
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    MAIN_THREAD_ASYNC_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
   }
 }
 
@@ -499,11 +520,11 @@ static void handleWorkshopCommand(UIContext* ctx)
       throw std::runtime_error("Could not save the edited document.");
     manager->invalidate();
     manager->flushRedraw();
-    MAIN_THREAD_EM_ASM({ Module.workshopPainted(); });
+    emitWorkshopFrameAsync(true);
   }
   catch (const std::exception& e)
   {
-    MAIN_THREAD_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
+    MAIN_THREAD_ASYNC_EM_ASM({ Module.workshopFailed(UTF8ToString($0)); }, e.what());
   }
 }
 #endif

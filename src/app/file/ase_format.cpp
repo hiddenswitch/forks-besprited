@@ -30,7 +30,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -1371,8 +1373,49 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
   }
 }
 
+struct CompressedCelCacheEntry
+{
+  doc::ObjectId id = 0;
+  doc::ObjectVersion version = 0;
+  int width = 0;
+  int height = 0;
+  int format = 0;
+  std::shared_ptr<const std::vector<uint8_t>> payload;
+};
+
+static std::mutex g_compressedCelCacheMutex;
+static std::deque<CompressedCelCacheEntry> g_compressedCelCache;
+static size_t g_compressedCelCacheBytes = 0;
+
 template <typename ImageTraits> static void write_compressed_image(FILE* f, const Image* image)
 {
+  const bool canCache = (image->id() != doc::NullId);
+  if (canCache)
+  {
+    std::shared_ptr<const std::vector<uint8_t>> hit;
+    {
+      std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
+      for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
+      {
+        if (it->id == image->id() && it->version == image->version() && it->width == image->width() &&
+            it->height == image->height() && it->format == int(image->pixelFormat()))
+        {
+          hit = it->payload;
+          auto entry = *it;
+          g_compressedCelCache.erase(it);
+          g_compressedCelCache.push_back(std::move(entry));
+          break;
+        }
+      }
+    }
+    if (hit && !hit->empty())
+    {
+      if ((fwrite(hit->data(), 1, hit->size(), f) != hit->size()) || ferror(f))
+        throw base::Exception("Error writing compressed image pixels.\n");
+      return;
+    }
+  }
+
   PixelIO<ImageTraits> pixel_io;
   z_stream zstream;
   int y, err;
@@ -1380,12 +1423,20 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
   zstream.zalloc = (alloc_func)0;
   zstream.zfree = (free_func)0;
   zstream.opaque = (voidpf)0;
-  err = deflateInit(&zstream, Z_DEFAULT_COMPRESSION);
+#ifdef __EMSCRIPTEN__
+  const int deflateLevel = Z_BEST_SPEED;
+#else
+  const int deflateLevel = Z_DEFAULT_COMPRESSION;
+#endif
+  err = deflateInit(&zstream, deflateLevel);
   if (err != Z_OK)
     throw base::Exception("ZLib error %d in deflateInit().", err);
 
   std::vector<uint8_t> scanline(ImageTraits::getRowStrideBytes(image->width()));
-  std::vector<uint8_t> compressed(4096);
+  std::vector<uint8_t> compressed(16384);
+  std::shared_ptr<std::vector<uint8_t>> encoded;
+  if (canCache)
+    encoded = std::make_shared<std::vector<uint8_t>>();
 
   for (y = 0; y < image->height(); y++)
   {
@@ -1412,6 +1463,8 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
       {
         if ((fwrite(&compressed[0], 1, output_bytes, f) != (size_t)output_bytes) || ferror(f))
           throw base::Exception("Error writing compressed image pixels.\n");
+        if (encoded)
+          encoded->insert(encoded->end(), compressed.begin(), compressed.begin() + output_bytes);
       }
     } while (zstream.avail_out == 0);
   }
@@ -1419,6 +1472,32 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
   err = deflateEnd(&zstream);
   if (err != Z_OK)
     throw base::Exception("ZLib error %d in deflateEnd().", err);
+
+  if (encoded && !encoded->empty() && encoded->size() <= (8u * 1024u * 1024u))
+  {
+    constexpr size_t kMaxCacheEntries = 64;
+    constexpr size_t kMaxCacheBytes = 16u * 1024u * 1024u;
+    std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
+    for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
+    {
+      if (it->id == image->id())
+      {
+        g_compressedCelCacheBytes -= it->payload->size();
+        g_compressedCelCache.erase(it);
+        break;
+      }
+    }
+    while (!g_compressedCelCache.empty() &&
+           (g_compressedCelCache.size() >= kMaxCacheEntries ||
+            g_compressedCelCacheBytes + encoded->size() > kMaxCacheBytes))
+    {
+      g_compressedCelCacheBytes -= g_compressedCelCache.front().payload->size();
+      g_compressedCelCache.pop_front();
+    }
+    g_compressedCelCacheBytes += encoded->size();
+    g_compressedCelCache.push_back(CompressedCelCacheEntry{image->id(), image->version(), image->width(),
+                                                           image->height(), int(image->pixelFormat()), encoded});
+  }
 }
 
 //////////////////////////////////////////////////////////////////////

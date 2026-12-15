@@ -34,6 +34,7 @@ public:
   // Drawing state doesn't require the brush-preview because we are
   // already drawing (viewing the real trace).
   virtual bool requireBrushPreview() override { return false; }
+  [[nodiscard]] bool requireEveryMouseMove() const override { return true; }
 
   void initToolLoop(Editor* editor, ui::MouseMessage* msg);
   void notifyToolLoopModifiersChange(Editor* editor);

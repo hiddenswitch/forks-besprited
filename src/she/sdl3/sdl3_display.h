@@ -83,6 +83,7 @@ private:
   NativeCursor m_nativeCursor;
   int m_restoredWidth;
   int m_restoredHeight;
+  std::string m_title;
   bool m_isFullscreen = false;
   bool m_dirty = true;
 #ifdef __EMSCRIPTEN__

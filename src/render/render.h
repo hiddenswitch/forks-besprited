@@ -8,11 +8,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 #include "doc/anidir.h"
 #include "doc/blend_mode.h"
 #include "doc/color.h"
 #include "doc/frame.h"
+#include "doc/image_buffer.h"
 #include "doc/pixel_format.h"
 #include "gfx/point.h"
 #include "gfx/size.h"
@@ -120,6 +122,9 @@ public:
   void setOnionskin(const OnionskinOptions& options);
   void disableOnionskin();
 
+  void setFlatCacheEnabled(bool enabled) { m_flatCacheEnabled = enabled; }
+  void invalidateFlatCache() { ++m_flatCacheEpoch; }
+
   void renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame);
 
   void renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, const gfx::Clip& area);
@@ -175,6 +180,13 @@ private:
   gfx::Point m_previewPos;
   BlendMode m_previewBlendMode;
   OnionskinOptions m_onionskin;
+
+  bool m_flatCacheEnabled = false;
+  std::uint64_t m_flatCacheEpoch = 1;
+  std::uint64_t m_flatCacheKey = 0;
+  doc::ImageBufferPtr m_flatCacheBuffer;
+  std::unique_ptr<doc::Image> m_flatCacheImage;
+  doc::ImageBufferPtr m_checkeredBgBuffer;
 };
 
 void composite_image(Image* dst, const Image* src, const Palette* pal, const int x, const int y, const int opacity,

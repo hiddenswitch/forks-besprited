@@ -229,6 +229,7 @@ public:
 
   // IColorSource
   app::Color getColorByPosition(const gfx::Point& pos) override;
+  [[nodiscard]] bool requireEveryMouseMove() const override { return m_state && m_state->requireEveryMouseMove(); }
 
 protected:
   bool onProcessMessage(ui::Message* msg) override;

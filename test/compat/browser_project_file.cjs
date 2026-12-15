@@ -85,7 +85,7 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
 
   e.port.onmessage({ data: { type: "editor-operation", id: "op-cap", action: "capture" } });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
-  e.Module.workshopFrame(0, 2, 2, 8);
+  e.Module.workshopFrame(0, 2, 2, 0);
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(
     { type: e.events.at(-1).type, id: e.events.at(-1).id },
@@ -104,9 +104,7 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     },
   });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
-  e.Module.workshopPainted();
-  assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
-  e.Module.workshopFrame(0, 2, 2, 8);
+  e.Module.workshopFrame(0, 2, 2, 1);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(e.events.pop().id, "op-paint");
 
@@ -120,9 +118,7 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     assert.equal(dispatched.type, "readFile");
     assert.equal(dispatched.detail.path, "/tmp/workshop-command");
     assert.equal(e.files.get("/tmp/workshop-command"), expectedCmd);
-    e.Module.workshopPainted();
-    assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
-    e.Module.workshopFrame(0, 2, 2, 8);
+    e.Module.workshopFrame(0, 2, 2, 1);
     await new Promise(r => setTimeout(r, 10));
     assert.equal(e.events.pop().id, id);
   }

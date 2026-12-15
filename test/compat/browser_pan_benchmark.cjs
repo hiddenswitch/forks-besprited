@@ -30,6 +30,7 @@ const outDir = path.resolve(
   process.argv[3] || path.resolve(__dirname, "../../../bench-artifacts/before")
 );
 const label = process.argv[4] || path.basename(outDir);
+const perfOnly = process.argv.includes("--perf-only");
 const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
 const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
 
@@ -353,6 +354,20 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       };
 
       // Position mouse in editor center & start middle-button drag pan
+      canvas.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: startX,
+          clientY: startY,
+          button: -1,
+          buttons: 0,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          bubbles: true,
+          cancelable: true,
+          view: window,
+        })
+      );
       dispatchMouse("mousemove", startX, startY, 0, 0);
       await waitRaf();
       await waitRaf();
@@ -486,51 +501,54 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
     await page.waitForTimeout(250);
 
     // Warmup 10-frame pan
-    await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 4, stepY: 2 });
-    await page.waitForTimeout(200);
+    await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 3, stepY: 2 });
+    await page.waitForTimeout(260);
 
     // 1. Pan at 1x (100%)
     const pan1xRaw = await runPanSequence(frame, {
+      frames: 60,
+      coalescedPerFrame: 6,
+      stepX: 4,
+      stepY: 3,
+    });
+
+    // Enable Pixel Grid (Alt+Shift+G) and zoom to 400% (key '3')
+    await page.waitForTimeout(260);
+    await canvas.focus();
+    await page.keyboard.press("Alt+Shift+G");
+    await page.keyboard.press("3");
+    await page.keyboard.press("Shift+C");
+    await page.waitForTimeout(260);
+
+    // 2. Pan at 4x (400%) with Pixel Grid enabled
+    const pan4xRaw = await runPanSequence(frame, {
       frames: 60,
       coalescedPerFrame: 6,
       stepX: 6,
       stepY: 4,
     });
 
-    // Enable Pixel Grid (Alt+Shift+G) and zoom to 400% (key '3')
+    // Zoom to 800% (key '4') with Pixel Grid enabled
+    await page.waitForTimeout(260);
     await canvas.focus();
-    await page.keyboard.press("Alt+Shift+G");
-    await page.keyboard.press("3");
+    await page.keyboard.press("4");
     await page.keyboard.press("Shift+C");
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(260);
 
-    // 2. Pan at 4x (400%) with Pixel Grid enabled
-    const pan4xRaw = await runPanSequence(frame, {
+    // 3. Pan at 8x (800%) with Pixel Grid enabled
+    const pan8xRaw = await runPanSequence(frame, {
       frames: 60,
       coalescedPerFrame: 6,
       stepX: 8,
       stepY: 5,
     });
 
-    // Zoom to 800% (key '4') with Pixel Grid enabled
-    await canvas.focus();
-    await page.keyboard.press("4");
-    await page.keyboard.press("Shift+C");
-    await page.waitForTimeout(250);
-
-    // 3. Pan at 8x (800%) with Pixel Grid enabled
-    const pan8xRaw = await runPanSequence(frame, {
-      frames: 60,
-      coalescedPerFrame: 6,
-      stepX: 10,
-      stepY: 6,
-    });
-
     // 4. Pan at 4x concurrently with live MCP paint + capture operations
+    await page.waitForTimeout(260);
     await canvas.focus();
     await page.keyboard.press("3");
     await page.keyboard.press("Shift+C");
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(260);
 
     const mcpTrafficPromise = page.evaluate(async () => {
       const mcpLatencies = [];
@@ -584,12 +602,19 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
 }
 
 async function runCrispnessAudit(browser, baseUrl) {
-  const dprs = [1, 1.25, 1.5, 2];
+  const configs = [
+    { key: "dpr_1", dpr: 1, width: 1280, height: 800 },
+    { key: "dpr_1.25", dpr: 1.25, width: 1280, height: 800 },
+    { key: "dpr_1.25_odd_1281x801", dpr: 1.25, width: 1281, height: 801 },
+    { key: "dpr_1.5", dpr: 1.5, width: 1280, height: 800 },
+    { key: "dpr_1.5_odd_1281x801", dpr: 1.5, width: 1281, height: 801 },
+    { key: "dpr_2", dpr: 2, width: 1280, height: 800 },
+  ];
   const results = {};
 
-  for (const dpr of dprs) {
+  for (const { key, dpr, width, height } of configs) {
     const context = await browser.newContext({
-      viewport: { width: 1280, height: 800 },
+      viewport: { width, height },
       deviceScaleFactor: dpr,
     });
     const page = await context.newPage();
@@ -634,18 +659,17 @@ async function runCrispnessAudit(browser, baseUrl) {
         };
       });
 
-      const dprTag = String(dpr).replace(".", "_");
+      const dprTag = key.replace(/\./g, "_");
       const shotBuf = await canvas.screenshot({ timeout: 10000 });
-      const shotPath = path.join(outDir, `ui_8x_grid_dpr_${dprTag}.png`);
+      const shotPath = path.join(outDir, `ui_8x_grid_${dprTag}.png`);
       fs.writeFileSync(shotPath, shotBuf);
 
       const png = PNG.sync.read(shotBuf);
-      // Save 4x nearest-neighbor inspection crops:
+      // Save nearest-neighbor inspection crops:
       //   1. Top-left menu bar + tabs + bitmap font glyphs
-      //   2. Right-side tool icons
-      //   3. Center 800% sprite pixels + 1px pixel grid + checkered transparency
+      //   2. Center 800% sprite pixels + 1px pixel grid + checkered transparency
       const menuCrop = cropUpscaledNearest(png, 0, 0, Math.round(280 * dpr), Math.round(90 * dpr), 3);
-      const menuCropPath = path.join(outDir, `crop_menu_font_dpr_${dprTag}.png`);
+      const menuCropPath = path.join(outDir, `crop_menu_font_${dprTag}.png`);
       fs.writeFileSync(menuCropPath, PNG.sync.write(menuCrop));
 
       const gridCrop = cropUpscaledNearest(
@@ -656,10 +680,10 @@ async function runCrispnessAudit(browser, baseUrl) {
         Math.round(110 * dpr),
         3
       );
-      const gridCropPath = path.join(outDir, `crop_pixel_grid_dpr_${dprTag}.png`);
+      const gridCropPath = path.join(outDir, `crop_pixel_grid_${dprTag}.png`);
       fs.writeFileSync(gridCropPath, PNG.sync.write(gridCrop));
 
-      results[`dpr_${dpr}`] = {
+      results[key] = {
         ...metrics,
         screenshotWidth: png.width,
         screenshotHeight: png.height,
@@ -702,8 +726,11 @@ async function main() {
     console.log(`[bench:${label}] Running panning performance & input-latency benchmarks...`);
     const performance = await runPerformanceBenchmarks(browser, serverInfo.baseUrl);
 
-    console.log(`[bench:${label}] Running DPR (1, 1.25, 1.5, 2) crispness & screenshot audit...`);
-    const crispness = await runCrispnessAudit(browser, serverInfo.baseUrl);
+    let crispness = {};
+    if (!perfOnly) {
+      console.log(`[bench:${label}] Running DPR (1, 1.25, 1.5, 2) crispness & screenshot audit...`);
+      crispness = await runCrispnessAudit(browser, serverInfo.baseUrl);
+    }
 
     const report = {
       label,

@@ -21,6 +21,9 @@
 #include "she/sdl3/sdl3_surface.h"
 
 #include <SDL3/SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
 
 #include <cstdint>
 #include <sstream>
@@ -48,6 +51,10 @@ extern bool isMaximized;
 extern bool isMinimized;
 std::unordered_map<int, SDL3Display*> windowIdToDisplay;
 } // namespace sdl
+
+#ifdef __EMSCRIPTEN__
+void syncInitialCanvasBackingSize(SDL_Window* window, int& outW, int& outH);
+#endif
 
 SDL3Display::SDL3Display(int width, int height, int scale)
   : m_window(nullptr)
@@ -80,6 +87,9 @@ SDL3Display::SDL3Display(int width, int height, int scale)
 
         sdl::windowIdToDisplay[static_cast<int>(SDL_GetWindowID(m_window))] = this;
         SDL_GetWindowSizeInPixels(m_window, &width, &height);
+#ifdef __EMSCRIPTEN__
+        syncInitialCanvasBackingSize(m_window, width, height);
+#endif
         m_width = width;
         m_height = height;
 
@@ -120,8 +130,13 @@ void SDL3Display::toggleFullscreen()
 
 bool SDL3Display::setIcon(Surface* surface)
 {
+#ifdef __EMSCRIPTEN__
+  (void)surface;
+  return true;
+#else
   SDL_SetWindowIcon(m_window, static_cast<SDL_Surface*>(static_cast<SDL3Surface*>(surface)->nativeHandle()));
   return true;
+#endif
 }
 
 int SDL3Display::width() const
@@ -308,7 +323,14 @@ bool SDL3Display::isMinimized() const
 
 void SDL3Display::setTitleBar(const std::string& title)
 {
+  if (m_title == title)
+    return;
+  m_title = title;
+#ifdef __EMSCRIPTEN__
+  MAIN_THREAD_ASYNC_EM_ASM({ document.title = UTF8ToString($0); }, title.c_str());
+#else
   SDL_SetWindowTitle(m_window, title.c_str());
+#endif
 }
 
 NativeCursor SDL3Display::nativeMouseCursor()
@@ -342,6 +364,46 @@ void applyCursor(SDL_SystemCursor id)
 
 bool SDL3Display::setNativeMouseCursor(NativeCursor cursor)
 {
+  if (m_nativeCursor == cursor)
+    return cursor != she::kNoCursor;
+  m_nativeCursor = cursor;
+
+#ifdef __EMSCRIPTEN__
+  const char* cssCursor = "none";
+  bool visible = true;
+  switch (cursor)
+  {
+  case she::kArrowCursor:
+    cssCursor = "default";
+    break;
+  case she::kIBeamCursor:
+    cssCursor = "text";
+    break;
+  case she::kWaitCursor:
+    cssCursor = "wait";
+    break;
+  case she::kLinkCursor:
+    cssCursor = "pointer";
+    break;
+  case she::kForbiddenCursor:
+    cssCursor = "not-allowed";
+    break;
+  case she::kMoveCursor:
+    cssCursor = "move";
+    break;
+  default:
+    cssCursor = "none";
+    visible = false;
+    break;
+  }
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        if (Module.canvas)
+          Module.canvas.style.cursor = UTF8ToString($0);
+      },
+      cssCursor);
+  return visible;
+#else
   switch (cursor)
   {
   case she::kArrowCursor:
@@ -367,22 +429,31 @@ bool SDL3Display::setNativeMouseCursor(NativeCursor cursor)
   }
   SDL_HideCursor();
   return false;
+#endif
 }
 
 void SDL3Display::setMousePosition(const gfx::Point& position)
 {
+#ifdef __EMSCRIPTEN__
+  (void)position;
+#else
   const float density = pixelDensity();
   SDL_WarpMouseInWindow(m_window, m_scale * position.x / density, m_scale * position.y / density);
+#endif
 }
 
 void SDL3Display::captureMouse()
 {
+#ifndef __EMSCRIPTEN__
   SDL_CaptureMouse(true);
+#endif
 }
 
 void SDL3Display::releaseMouse()
 {
+#ifndef __EMSCRIPTEN__
   SDL_CaptureMouse(false);
+#endif
 }
 
 std::string SDL3Display::getLayout()

@@ -32,6 +32,89 @@ namespace render
 namespace
 {
 
+inline uint64_t fnv1a_mix(uint64_t h, uint64_t v)
+{
+  h ^= v;
+  h *= 1099511628211ULL;
+  return h;
+}
+
+inline int floor_div_pos(int a, int b)
+{
+  return a >= 0 ? (a / b) : -((-a + b - 1) / b);
+}
+
+void hash_layer_tree(const Layer* layer, frame_t frame, uint64_t& h, bool& allCelsAtOrigin, int& visibleImageLayers)
+{
+  h = fnv1a_mix(h, uint64_t(layer->id()));
+  h = fnv1a_mix(h, uint64_t(layer->version()));
+  h = fnv1a_mix(h, uint64_t(layer->flags()));
+  if (!layer->isVisible())
+    return;
+
+  if (layer->isFolder())
+  {
+    h = fnv1a_mix(h, 0xF01DE2ULL);
+    auto it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
+    auto end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
+    for (; it != end; ++it)
+      hash_layer_tree(*it, frame, h, allCelsAtOrigin, visibleImageLayers);
+    h = fnv1a_mix(h, 0xE0F01DULL);
+  }
+  else if (layer->isImage())
+  {
+    ++visibleImageLayers;
+    const auto* imgLayer = static_cast<const LayerImage*>(layer);
+    h = fnv1a_mix(h, uint64_t(imgLayer->opacity()));
+    h = fnv1a_mix(h, uint64_t(imgLayer->blendMode()));
+    h = fnv1a_mix(h, uint64_t(imgLayer->isBackground() ? 1 : 0));
+    auto cel = layer->cel(frame);
+    if (cel && cel->image())
+    {
+      const Image* img = cel->image();
+      if (cel->x() != 0 || cel->y() != 0)
+        allCelsAtOrigin = false;
+      h = fnv1a_mix(h, uint64_t(cel->id()));
+      h = fnv1a_mix(h, uint64_t(cel->version()));
+      h = fnv1a_mix(h, uint64_t(uint32_t(cel->x())));
+      h = fnv1a_mix(h, uint64_t(uint32_t(cel->y())));
+      h = fnv1a_mix(h, uint64_t(cel->opacity()));
+      h = fnv1a_mix(h, uint64_t(img->id()));
+      h = fnv1a_mix(h, uint64_t(img->version()));
+      h = fnv1a_mix(h, uint64_t(img->maskColor()));
+      h = fnv1a_mix(h, uint64_t(uint32_t(img->width())));
+      h = fnv1a_mix(h, uint64_t(uint32_t(img->height())));
+    }
+    else
+    {
+      h = fnv1a_mix(h, 0);
+    }
+  }
+}
+
+uint64_t compute_flat_scene_key(const Sprite* sprite, frame_t frame, uint64_t epoch, bool& allCelsAtOrigin,
+                                int& visibleImageLayers)
+{
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1a_mix(h, epoch);
+  h = fnv1a_mix(h, uint64_t(sprite->id()));
+  h = fnv1a_mix(h, uint64_t(sprite->version()));
+  h = fnv1a_mix(h, uint64_t(uint32_t(sprite->width())));
+  h = fnv1a_mix(h, uint64_t(uint32_t(sprite->height())));
+  h = fnv1a_mix(h, uint64_t(sprite->pixelFormat()));
+  h = fnv1a_mix(h, uint64_t(sprite->transparentColor()));
+  h = fnv1a_mix(h, uint64_t(uint32_t(frame)));
+  if (const Palette* pal = sprite->palette(frame))
+  {
+    h = fnv1a_mix(h, uint64_t(pal->id()));
+    h = fnv1a_mix(h, uint64_t(pal->version()));
+  }
+  allCelsAtOrigin = true;
+  visibleImageLayers = 0;
+  hash_layer_tree(sprite->folder(), frame, h, allCelsAtOrigin, visibleImageLayers);
+  return h ? h : 1ULL;
+}
+
 //////////////////////////////////////////////////////////////////////
 // Scaled composite
 
@@ -568,8 +651,9 @@ void Render::renderLayer(Image* dstImage, const Layer* layer, frame_t frame, con
   renderLayer(layer, dstImage, area, frame, Zoom(1, 1), compositeImage, true, true, blendMode);
 }
 
-void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, const gfx::Clip& area, Zoom zoom)
+void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, const gfx::Clip& _area, Zoom zoom)
 {
+  gfx::Clip area = _area;
   m_sprite = sprite;
 
   CompositeImageFunc compositeImage = get_image_composition(dstImage->pixelFormat(), m_sprite->pixelFormat(), zoom);
@@ -598,7 +682,181 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
   // baked in now, every genuinely-transparent pixel would look opaque to
   // the layers' blend functions, which use backdrop alpha to decide when
   // to fall back to Normal blending (blend_funcs.cpp).
+  const auto computeCheckerTileSize = [&](Zoom z) -> gfx::Size
+  {
+    int tw = m_bgCheckedSize.w;
+    int th = m_bgCheckedSize.h;
+    if (m_bgZoom)
+    {
+      tw = z.apply(tw);
+      th = z.apply(th);
+    }
+    const int minTile = std::max(1, z.apply(1));
+    if (tw < minTile)
+      tw = minTile;
+    if (th < minTile)
+      th = minTile;
+    return {tw, th};
+  };
+
+  // Fast path for persistent interactive viewports (Editor & PreviewEditor):
+  // cache the 1x composited IMAGE_RGB sprite frame (pre-checkerboard, preserving
+  // true alpha) keyed by doc::Object versions + layer/cel attributes, and fuse
+  // zoom + checkerboard blending into a single write-only pass over dstImage.
+  // When a transient extraCel (e.g. a 1x1 BrushPreview) is active, serve all
+  // non-overlapping regions from the 1x cache without evicting it, and fall
+  // through only for the tiny extraCel overlap rectangle.
+  if (m_flatCacheEnabled && dstImage->pixelFormat() == IMAGE_RGB &&
+      (m_bgType == BgType::CHECKED || m_bgType == BgType::TRANSPARENT) &&
+      m_previewImage == nullptr && m_onionskin.type() == OnionskinType::NONE && m_sprite->width() > 0 &&
+      m_sprite->height() > 0 && int64_t(m_sprite->width()) * m_sprite->height() <= 4194304)
+  {
+    gfx::Rect extraOverlap;
+    if (m_extraType != ExtraType::NONE && m_extraCel != nullptr && m_extraImage != nullptr &&
+        m_extraCel->frame() == frame && frame == m_currentFrame)
+    {
+      gfx::Rect extraArea(m_extraCel->x(), m_extraCel->y(), m_extraImage->width(), m_extraImage->height());
+      extraArea = zoom.apply(extraArea);
+      if (zoom.scale() < 1.0)
+      {
+        extraArea.w--;
+        extraArea.h--;
+      }
+      if (extraArea.w < 1)
+        extraArea.w = 1;
+      if (extraArea.h < 1)
+        extraArea.h = 1;
+      extraOverlap = area.srcBounds().createIntersection(extraArea);
+    }
+
+    if (extraOverlap != area.srcBounds())
+    {
+      bool allCelsAtOrigin = true;
+      int visibleImageLayers = 0;
+      const uint64_t sceneKey =
+          compute_flat_scene_key(m_sprite, frame, m_flatCacheEpoch, allCelsAtOrigin, visibleImageLayers);
+      if (visibleImageLayers >= 2)
+      {
+        const int sprW = m_sprite->width();
+        const int sprH = m_sprite->height();
+        if (!m_flatCacheImage || m_flatCacheImage->width() != sprW || m_flatCacheImage->height() != sprH ||
+            m_flatCacheKey != sceneKey)
+        {
+          CompositeImageFunc comp1x = get_image_composition(IMAGE_RGB, m_sprite->pixelFormat(), Zoom(1, 1));
+          if (comp1x)
+          {
+            if (!m_flatCacheBuffer)
+              m_flatCacheBuffer.reset(new doc::ImageBuffer());
+            m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
+            const gfx::Clip fullClip(m_sprite->bounds());
+            const color_t initBg = (bgLayer && bgLayer->isVisible() &&
+                                    (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
+                                       ? bg_color
+                                       : 0;
+            fill_rect(m_flatCacheImage.get(), m_flatCacheImage->bounds(), initBg);
+            const ExtraType savedExtraType = m_extraType;
+            const Cel* savedExtraCel = m_extraCel;
+            m_extraType = ExtraType::NONE;
+            m_extraCel = nullptr;
+            m_globalOpacity = 255;
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, true, false,
+                        BlendMode::UNSPECIFIED);
+            m_globalOpacity = 255;
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, false, true,
+                        BlendMode::UNSPECIFIED);
+            m_extraType = savedExtraType;
+            m_extraCel = savedExtraCel;
+            m_flatCacheKey = sceneKey;
+          }
+        }
+
+        if (m_flatCacheImage && m_flatCacheKey == sceneKey)
+        {
+          const bool useChecker =
+              (m_bgType == BgType::CHECKED) && !(bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) == 255);
+          color_t c1 = bg_color;
+          color_t c2 = bg_color;
+          gfx::Size tile{1, 1};
+          if (m_bgType == BgType::CHECKED)
+          {
+            if (!useChecker)
+            {
+              c1 = c2 = bg_color;
+            }
+            else if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
+            {
+              c1 = rgba_blender_normal(m_bgColor1, bg_color, 255);
+              c2 = rgba_blender_normal(m_bgColor2, bg_color, 255);
+              tile = computeCheckerTileSize(zoom);
+            }
+            else
+            {
+              c1 = m_bgColor1;
+              c2 = m_bgColor2;
+              tile = computeCheckerTileSize(zoom);
+            }
+          }
+
+          auto blitCachedSubClip = [&](const gfx::Clip& subArea)
+          {
+            const gfx::Rect dstRect = subArea.dstBounds().createIntersection(dstImage->bounds());
+            if (dstRect.isEmpty())
+              return;
+
+            const int offX = subArea.src.x + (dstRect.x - subArea.dst.x);
+            const int offY = subArea.src.y + (dstRect.y - subArea.dst.y);
+            for (int dy = 0; dy < dstRect.h; ++dy)
+            {
+              const int sy = offY + dy;
+              const int srcY = zoom.remove(sy);
+              const uint32_t* srcRow =
+                  (srcY >= 0 && srcY < sprH)
+                      ? reinterpret_cast<const uint32_t*>(m_flatCacheImage->getPixelAddress(0, srcY))
+                      : nullptr;
+              uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+              const int vTile = useChecker ? floor_div_pos(sy, tile.h) : 0;
+
+              for (int dx = 0; dx < dstRect.w; ++dx)
+              {
+                const int sx = offX + dx;
+                const int srcX = zoom.remove(sx);
+                const uint32_t fg = (srcRow && srcX >= 0 && srcX < sprW) ? srcRow[srcX] : 0;
+                const uint32_t a = rgba_geta(fg);
+                if (a == 255)
+                {
+                  dstRow[dx] = fg;
+                }
+                else
+                {
+                  const color_t bg =
+                      (useChecker && (((floor_div_pos(sx, tile.w) + vTile) & 1) != 0)) ? c2 : c1;
+                  dstRow[dx] = (a == 0) ? bg : rgba_blender_normal(bg, fg, 255);
+                }
+              }
+            }
+          };
+
+          if (extraOverlap.isEmpty())
+          {
+            blitCachedSubClip(area);
+            return;
+          }
+
+          gfx::Region cachedRgn(area.srcBounds());
+          cachedRgn.createSubtraction(cachedRgn, gfx::Region(extraOverlap));
+          for (const gfx::Rect& rc : cachedRgn)
+          {
+            blitCachedSubClip(gfx::Clip(area.dst.x + rc.x - area.src.x, area.dst.y + rc.y - area.src.y, rc));
+          }
+          area = gfx::Clip(area.dst.x + extraOverlap.x - area.src.x, area.dst.y + extraOverlap.y - area.src.y,
+                           extraOverlap);
+        }
+      }
+    }
+  }
+
   std::unique_ptr<Image> checkeredBg;
+  bool inlineRgbChecker = false;
 
   // Draw checked background
   switch (m_bgType)
@@ -609,9 +867,17 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
     {
       fill_rect(dstImage, area.dstBounds(), bg_color);
     }
+    else if (dstImage->pixelFormat() == IMAGE_RGB)
+    {
+      inlineRgbChecker = true;
+      fill_rect(dstImage, area.dstBounds(), 0);
+    }
     else
     {
-      checkeredBg.reset(Image::create(dstImage->pixelFormat(), dstImage->width(), dstImage->height()));
+      if (!m_checkeredBgBuffer)
+        m_checkeredBgBuffer.reset(new doc::ImageBuffer());
+      checkeredBg.reset(Image::create(dstImage->pixelFormat(), dstImage->width(), dstImage->height(),
+                                      m_checkeredBgBuffer));
       checkeredBg->clear(0);
       renderBackground(checkeredBg.get(), area, zoom);
       if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
@@ -654,7 +920,40 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
   // Now that the sprite has been fully composited with its real,
   // per-pixel alpha, drop the checkered pattern in behind it (display
   // purposes only) so transparent pixels still show the checkerboard.
-  if (checkeredBg)
+  if (inlineRgbChecker)
+  {
+    const gfx::Rect dstRect = area.dstBounds().createIntersection(dstImage->bounds());
+    if (!dstRect.isEmpty())
+    {
+      color_t c1 = m_bgColor1;
+      color_t c2 = m_bgColor2;
+      if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
+      {
+        c1 = rgba_blender_normal(m_bgColor1, bg_color, 255);
+        c2 = rgba_blender_normal(m_bgColor2, bg_color, 255);
+      }
+      const gfx::Size tile = computeCheckerTileSize(zoom);
+      const int offX = area.src.x + (dstRect.x - area.dst.x);
+      const int offY = area.src.y + (dstRect.y - area.dst.y);
+      for (int dy = 0; dy < dstRect.h; ++dy)
+      {
+        const int sy = offY + dy;
+        const int vTile = floor_div_pos(sy, tile.h);
+        uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+        for (int dx = 0; dx < dstRect.w; ++dx)
+        {
+          const uint32_t fg = dstRow[dx];
+          const uint32_t a = rgba_geta(fg);
+          if (a == 255)
+            continue;
+          const int sx = offX + dx;
+          const color_t bg = (((floor_div_pos(sx, tile.w) + vTile) & 1) != 0) ? c2 : c1;
+          dstRow[dx] = (a == 0) ? bg : rgba_blender_normal(bg, fg, 255);
+        }
+      }
+    }
+  }
+  else if (checkeredBg)
   {
     CompositeImageFunc composeBg =
         get_image_composition(checkeredBg->pixelFormat(), dstImage->pixelFormat(), Zoom(1, 1));

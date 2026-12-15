@@ -186,6 +186,12 @@ void SDL3Surface::applyScale(int scale)
   m_destroy = DestroyHandle;
 }
 
+void SDL3Surface::setOpaqueBlit(bool opaque)
+{
+  if (m_bmp)
+    SDL_SetSurfaceBlendMode(m_bmp, opaque ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+}
+
 void* SDL3Surface::nativeHandle()
 {
   return reinterpret_cast<void*>(m_bmp);

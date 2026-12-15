@@ -119,7 +119,11 @@ static bool save_document_in_background(const Context* context, const Document* 
   // is pumped by the headless pump, and a Job worker would leave the
   // main thread blocked in waitJob() with nothing to pump the reply
   // (deadlock). Built-in formats keep the Job path.
-  if (!App::instance()->isGui() && dynamic_cast<ScriptFileFormat*>(fop->format()))
+  if ((!App::instance()->isGui() && dynamic_cast<ScriptFileFormat*>(fop->format()))
+#ifdef __EMSCRIPTEN__
+      || document->filename() == "/tmp/project.aseprite"
+#endif
+  )
   {
     try
     {

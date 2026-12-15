@@ -75,6 +75,7 @@ public:
   virtual void drawString(Font* font, gfx::Color fg, gfx::Color bg, int x, int y, const std::string& str) = 0;
 
   virtual void applyScale(int scaleFactor) = 0;
+  virtual void setOpaqueBlit(bool) {}
   virtual void* nativeHandle() = 0;
 };
 
