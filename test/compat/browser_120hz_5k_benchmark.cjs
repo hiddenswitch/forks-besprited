@@ -76,6 +76,7 @@ function summarizeLatency(samples, totalDispatched) {
     uniqueVisiblePresents: uniquePresentIds,
     p50Ms: percentile(sorted, 50),
     p95Ms: percentile(sorted, 95),
+    p99Ms: percentile(sorted, 99),
     maxMs: sorted.length ? Number(sorted[sorted.length - 1].toFixed(2)) : 0,
     meanMs: Number(mean.toFixed(2)),
     over8_33msCount: overBudget,
@@ -95,6 +96,12 @@ async function main() {
   const scratchSaveTarget = path.join(scratchSaveDir, "bench-sink.aseprite");
   const initialBytes = fs.readFileSync(fixtureSource);
 
+  // Use the managed host implementation when available. Retain the
+  // direct transport for comparisons with older MCP checkouts.
+  const uploader = path.resolve(extraModules, "../dist/checkpoint.js");
+  const upload = !shared && fs.existsSync(uploader)
+    ? require(uploader).createCheckpointUploader.toString()
+    : null;
   let diskSavesCompleted = 0;
 
   const hostHtml = `<!doctype html>
@@ -104,6 +111,7 @@ async function main() {
 <script>
 const iframe = document.getElementById("ed");
 window.__saves = 0;
+const upload = ${upload ? "(" + upload + ")()" : "null"};
 if (!${shared}) iframe.onload = () => {
   const { port1, port2 } = new MessageChannel();
   window.__op = (body) => new Promise((resolve, reject) => {
@@ -130,8 +138,11 @@ if (!${shared}) iframe.onload = () => {
     } else if (data.type === "save" || data.type === "save-copy") {
       try {
         // Match the Playwright host's binary transport and retain the disk-write barrier.
-        const response = await fetch("/__save_sink", { method: "POST", body: new Blob([data.bytes]) });
-        if (!response.ok) throw Error("Disk write failed");
+        if (upload) await upload("benchmark", { id: data.id, kind: data.type, bytes: data.bytes });
+        else {
+          const response = await fetch("/__checkpoint", { method: "POST", body: new Blob([data.bytes]) });
+          if (!response.ok) throw Error("Disk write failed");
+        }
         window.__saves++;
         port1.postMessage({ type: "saved", id: data.id });
       } catch {
@@ -164,7 +175,12 @@ if (!${shared}) iframe.onload = () => {
       res.end(initialBytes);
       return;
     }
-    if (req.url === "/__save_sink" && req.method === "POST") {
+    if (req.url === "/__checkpoint" && req.method === "POST") {
+      if (upload && (req.headers["x-besprited-mount"] !== "benchmark" ||
+          !["save", "save-copy"].includes(req.headers["x-besprited-kind"]))) {
+        res.writeHead(403).end();
+        return;
+      }
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
@@ -176,7 +192,7 @@ if (!${shared}) iframe.onload = () => {
         fs.writeFileSync(scratchSaveTarget, buf);
         diskSavesCompleted++;
         res.statusCode = 200;
-        res.end("ok");
+        res.end(JSON.stringify({ revision: diskSavesCompleted }));
       });
       return;
     }
@@ -251,19 +267,29 @@ if (!${shared}) iframe.onload = () => {
         });
       };
 
-      window.addEventListener(
-        "pointermove",
-        (e) => {
-          if (!trace.active || e.pointerType !== "mouse") return;
-          const canvas = document.getElementById("canvas");
-          const r = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: 1, height: 1 };
-          const sx = (canvas?.width || r.width) / (r.width || 1);
-          const sy = (canvas?.height || r.height) / (r.height || 1);
-          const x = e.clientX - r.left;
-          const y = e.clientY - r.top;
+      // Start at the first browser delivery, before the input pump. A
+      // compositor-paced pointermove may arrive after the raw sample drew.
+      trace.inputEvents = ["pointermove"];
+      if ("onpointerrawupdate" in window) trace.inputEvents.push("pointerrawupdate");
+      trace.seen = new Set();
+      const recordInput = (e) => {
+        if (!trace.active || e.pointerType !== "mouse") return;
+        const samples = e.getCoalescedEvents?.();
+        const now = performance.now();
+        const canvas = document.getElementById("canvas");
+        const r = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: 1, height: 1 };
+        const sx = (canvas?.width || r.width) / (r.width || 1);
+        const sy = (canvas?.height || r.height) / (r.height || 1);
+        for (const sample of (samples?.length ? samples : [e])) {
+          const x = sample.clientX - r.left;
+          const y = sample.clientY - r.top;
+          const key = [sample.timeStamp, sample.pointerId, x, y].join(":");
+          if (trace.seen.has(key)) continue;
+          trace.seen.add(key);
           trace.inputs.push({
             seq: trace.inputs.length + 1,
-            t: performance.now(),
+            t: now,
+            stamp: sample.timeStamp,
             buttons: e.buttons,
             x,
             y,
@@ -272,9 +298,10 @@ if (!${shared}) iframe.onload = () => {
             webglIdxBefore: trace.webglPresents.length,
             overlayIdxBefore: trace.overlayCommits.length,
           });
-        },
-        { capture: true, passive: true }
-      );
+        }
+      };
+      for (const type of trace.inputEvents)
+        window.addEventListener(type, recordInput, { capture: true, passive: true });
 
       for (const Proto of [window.WebGLRenderingContext?.prototype, window.WebGL2RenderingContext?.prototype]) {
         if (!Proto) continue;
@@ -439,6 +466,7 @@ if (!${shared}) iframe.onload = () => {
         t.webglPresents.length = 0;
         t.overlayCommits.length = 0;
         t.inputs.length = 0;
+        t.seen.clear();
         t.active = true;
       }, mode);
 
@@ -480,7 +508,7 @@ if (!${shared}) iframe.onload = () => {
       // so EVERY step crosses onto a new sprite pixel!
       const t0 = performance.now();
       // Waiting for a CDP acknowledgment per sample throttles dispatch to
-      // the compositor. Account for any moves coalesced before pointermove.
+      // the compositor. Account for any moves coalesced before browser delivery.
       const pending = [];
       let dispatchError;
       let lastX = startX;
@@ -548,6 +576,7 @@ if (!${shared}) iframe.onload = () => {
         t.active = false;
         return {
           glRenderer: t.glRenderer,
+          inputEvents: t.inputEvents,
           inputs: t.inputs,
           webglPresents: t.webglPresents,
           overlayCommits: t.overlayCommits,
@@ -581,8 +610,12 @@ if (!${shared}) iframe.onload = () => {
       // Match each input sample to the FIRST visible output covering (surfX, surfY)
       const webglMatched = [];
       const visibleCursorMatched = [];
+      const fromEvent = [];
+      const delivery = [];
 
       for (const inp of raw.inputs) {
+        const delay = Math.max(0, inp.t - inp.stamp);
+        delivery.push(delay);
         // 1. WebGL texture upload + drawArrays covering (surfX, surfY) within tolerance
         let glHit = null;
         for (let pi = inp.webglIdxBefore; pi < raw.webglPresents.length; pi++) {
@@ -603,6 +636,7 @@ if (!${shared}) iframe.onload = () => {
         if (glHit) webglMatched.push(glHit);
 
         // 2. For cursor mode: check main-thread overlay cursor commit if present, else WebGL cursor present
+        let hit = glHit;
         if (mode === "cursor") {
           let ovHit = null;
           for (let oi = inp.overlayIdxBefore; oi < raw.overlayCommits.length; oi++) {
@@ -612,14 +646,24 @@ if (!${shared}) iframe.onload = () => {
               break;
             }
           }
-          if (ovHit) visibleCursorMatched.push(ovHit);
-          else if (glHit) visibleCursorMatched.push(glHit);
+          hit = ovHit || glHit;
+          if (hit) visibleCursorMatched.push(hit);
         }
+        if (hit) fromEvent.push({ latencyMs: delay + hit.latencyMs, presentId: hit.presentId });
       }
 
+      delivery.sort((a, b) => a - b);
       return {
         glRenderer: raw.glRenderer,
+        browserDelivery: {
+          p50Ms: percentile(delivery, 50),
+          p95Ms: percentile(delivery, 95),
+          p99Ms: percentile(delivery, 99),
+          maxMs: percentile(delivery, 100),
+        },
+        eventToDraw: summarizeLatency(fromEvent, Math.max(steps, raw.inputs.length)),
         dispatchMs,
+        inputEvents: raw.inputEvents,
         pointerEvents: raw.inputs.length,
         mcpOpsDuringPhase: { regionCrops: mcpRegionCrops, viewportCaptures: mcpCaptures, saves: mcpSaves },
         ...(mode === "cursor"
@@ -656,6 +700,7 @@ if (!${shared}) iframe.onload = () => {
       refresh: await require("./shared_benchmark.cjs").checkRefresh(page, refresh),
       glRenderer: cursorIdle.glRenderer || inkIdle.glRenderer,
       transport: shared ? "network" : "in-process",
+      checkpointTransport: shared ? "authority" : upload ? "managed" : "direct",
       diskSavesCompleted: shared ? undefined : diskSavesCompleted,
       cursorIdle,
       cursorUnderMcpLoad,

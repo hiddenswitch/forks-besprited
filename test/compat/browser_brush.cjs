@@ -64,6 +64,37 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
+// Exercise actual browser input. Synthetic PointerEvents bypass raw
+// delivery and cannot acquire pointer capture. Check SDL's sample order as
+// well as pixels since drawing the same solid line twice looks identical.
+async function paintRawCurve(page, canvas, points) {
+  await canvas.evaluate(c => {
+    window.dragSamples = [];
+    const send = c.sdlEventHandlerPointerGeneric;
+    c.sdlEventHandlerPointerGeneric = event => {
+      if (event.buttons === 1) dragSamples.push([event.clientX, event.clientY]);
+      send(event);
+    };
+    c.addEventListener('pointermove', event => {
+      if (event.buttons === 1) dragSamples.push([event.clientX, event.clientY]);
+    });
+  });
+  const cdp = await page.context().newCDPSession(page);
+  await page.mouse.move(points[0].x, points[0].y);
+  await page.mouse.down();
+  const pending = [];
+  for (const {x, y} of points.slice(1)) {
+    pending.push(cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x, y, button: 'left', buttons: 1, pointerType: 'mouse'
+    }));
+    await page.waitForTimeout(3);
+  }
+  await Promise.all(pending);
+  await page.mouse.up();
+  assert.deepEqual(await canvas.evaluate(() => window.dragSamples),
+    points.slice(1).map(({x,y}) => [x,y]), 'one ordered delivery per captured mouse sample');
+}
+
 async function checkBrush(browser, kind) {
   const page = await browser.newPage({viewport:{width:800,height:650}});
   try {
@@ -84,7 +115,8 @@ async function checkBrush(browser, kind) {
     const points = Array.from({length:90}, (_,i) => ({
       x:origin.x+14+i, y:origin.y+64+Math.round(Math.sin(i/4)*18)
     }));
-    await canvas.evaluate(async (canvas, {points,kind}) => {
+    if (kind === 'raw') await paintRawCurve(page, canvas, points);
+    else await canvas.evaluate(async (canvas, {points,kind}) => {
       const mouse = (type,p,buttons) => canvas.dispatchEvent(new MouseEvent(type,{
         clientX:p.x,clientY:p.y,buttons,button:0,bubbles:true,view:window
       }));
@@ -178,7 +210,7 @@ async function checkEditorOperations(browser) {
     browser = await chromium.launch({executablePath:process.env.CHROMIUM,
       args:['--enable-unsafe-swiftshader']});
     await checkEditorOperations(browser);
-    for (const kind of ['mouse','pen','touch']) await checkBrush(browser,kind);
+    for (const kind of ['mouse','raw','pen','touch']) await checkBrush(browser,kind);
   } finally {
     if (browser) await browser.close();
     server.close();
