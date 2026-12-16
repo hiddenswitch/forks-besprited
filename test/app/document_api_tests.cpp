@@ -10,9 +10,11 @@
 #include "app/context.h"
 #include "app/document.h"
 #include "app/document_api.h"
+#include "app/document_undo.h"
 #include "app/transaction.h"
 #include "doc/cel.h"
 #include "doc/image.h"
+#include "doc/layer.h"
 #include "doc/primitives.h"
 #include "doc/test_context.h"
 
@@ -61,6 +63,64 @@ TEST(DocumentApi, MoveCel)
   EXPECT_EQ(2, cel2->x());
   EXPECT_EQ(-2, cel2->y());
   EXPECT_EQ(128, cel2->opacity());
+
+  doc->close();
+}
+
+TEST(DocumentApi, GroupUngroupAndCrossParentMoveLayer)
+{
+  TestContextT<app::Context> ctx;
+  DocumentPtr doc(static_cast<app::Document*>(ctx.documents().add(8, 8)));
+  Sprite* sprite = doc->sprite();
+  LayerFolder* root = sprite->folder();
+  Layer* base = root->getFirstLayer();
+  base->setName("Base");
+
+  LayerImage* l1 = nullptr;
+  LayerImage* l2 = nullptr;
+  LayerFolder* group = nullptr;
+  {
+    Transaction tx(&ctx, "Add layers and group");
+    DocumentApi api = doc->getApi(tx);
+    l1 = api.newLayer(sprite, "A");
+    l2 = api.newLayer(sprite, "B");
+    group = api.groupLayers(sprite, {l1, l2}, root, base, "Outlines");
+    tx.commit();
+  }
+
+  ASSERT_NE(nullptr, group);
+  EXPECT_EQ(root, group->parent());
+  EXPECT_EQ(group, l1->parent());
+  EXPECT_EQ(group, l2->parent());
+  EXPECT_EQ("Outlines/A", l1->fullPath());
+  EXPECT_EQ("Outlines/B", l2->fullPath());
+  EXPECT_EQ(LayerIndex(4), sprite->countLayers());
+
+  // Undo grouping restores A and B to root
+  ASSERT_TRUE(doc->undoHistory()->canUndo());
+  doc->undoHistory()->undo();
+  EXPECT_EQ(root, l1->parent());
+  EXPECT_EQ(root, l2->parent());
+  EXPECT_EQ(LayerIndex(3), sprite->countLayers());
+
+  // Redo grouping restores Outlines folder
+  ASSERT_TRUE(doc->undoHistory()->canRedo());
+  doc->undoHistory()->redo();
+  EXPECT_EQ("Outlines/A", l1->fullPath());
+  EXPECT_EQ("Outlines/B", l2->fullPath());
+  group = static_cast<LayerFolder*>(sprite->findLayerByPath("Outlines"));
+  ASSERT_NE(nullptr, group);
+
+  // Ungroup lifts A and B back to root and removes the folder
+  {
+    Transaction tx(&ctx, "Ungroup");
+    doc->getApi(tx).ungroup(group);
+    tx.commit();
+  }
+  EXPECT_EQ(nullptr, sprite->findLayerByPath("Outlines"));
+  EXPECT_EQ(root, l1->parent());
+  EXPECT_EQ(root, l2->parent());
+  EXPECT_EQ(LayerIndex(3), sprite->countLayers());
 
   doc->close();
 }

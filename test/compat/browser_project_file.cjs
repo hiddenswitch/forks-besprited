@@ -1,0 +1,197 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { test } = require("node:test");
+const { resolve } = require("node:path");
+
+function frameWith(chunkType) {
+  const data = new ArrayBuffer(150);
+  const view = new DataView(data);
+  view.setUint32(0, data.byteLength, true);
+  view.setUint16(4, 0xa5e0, true);
+  view.setUint16(6, 1, true);
+  view.setUint32(128, 22, true);
+  view.setUint16(132, 0xf1fa, true);
+  view.setUint16(134, 1, true);
+  view.setUint32(144, 6, true);
+  view.setUint16(148, chunkType, true);
+  return data;
+}
+
+function editor() {
+  const events = [];
+  const files = new Map();
+  const parent = {};
+  const origin = "https://example.test";
+  let connect;
+  const window = { parent, addEventListener: (_, fn) => { connect = fn; } };
+  const port = { postMessage: m => events.push(m) };
+  const Module = { canvas: { dispatchEvent: e => events.push(e) } };
+  const context = { parent, window, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
+    requestAnimationFrame: fn => fn(),
+    ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ putImageData() {} }),
+        toBlob: cb => cb({ arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer }),
+      }),
+    },
+    HEAPU8: new Uint8Array(64),
+    CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
+    FS: { writeFile: (path,data) => files.set(path, data), readFile: path => files.get(path) } };
+  vm.runInNewContext(fs.readFileSync(resolve(__dirname, "../../emscripten/project-file.js"), "utf8"), context);
+  const attach = (source, senderOrigin) => connect({origin: senderOrigin,source,data:{type:"besprited:connect"},ports:[port]});
+  return { Module, attach, origin, parent, port, events, files };
+}
+
+function frameWithLayerType(layerType) {
+  const data = new ArrayBuffer(172);
+  const view = new DataView(data);
+  view.setUint32(0, data.byteLength, true);
+  view.setUint16(4, 0xa5e0, true);
+  view.setUint16(6, 1, true);
+  view.setUint32(128, 44, true);
+  view.setUint16(132, 0xf1fa, true);
+  view.setUint16(134, 1, true);
+  view.setUint32(144, 28, true);
+  view.setUint16(148, 0x2004, true);
+  view.setUint16(150, 3, true); // visible | editable
+  view.setUint16(152, layerType, true);
+  view.setUint16(166, 0, true); // empty layer name
+  return data;
+}
+
+for (const [label, makeBytes, command] of [
+  ["color-profile", () => frameWith(0x2007), "save"],
+  ["layer-group", () => frameWithLayerType(1), "save"],
+  ["tilemap-layer", () => frameWithLayerType(2), "save-copy"],
+  ["unknown-chunk", () => frameWith(0x2023), "save-copy"],
+]) {
+  test("Host handshake and " + command + " (" + label + ")", async () => {
+    const e = editor();
+    e.attach(e.parent, "https://other.test");
+    assert.equal(e.port.onmessage, undefined);
+    e.attach({}, e.origin);
+    assert.equal(e.port.onmessage, undefined);
+    e.Module.projectFileReady();
+    e.attach(e.parent, e.origin);
+    assert.equal(e.events.pop().type, "ready");
+    const data = makeBytes();
+    e.port.onmessage({data: {type:"open",bytes:data}});
+    assert.equal(e.events.pop().type, "readFile");
+    if (command === "save-copy") assert.equal(e.events.pop().type, "conversion-required");
+    const path = "/tmp/project.aseprite";
+    const reject = e.Module.persistProjectFile(path);
+    const first = e.events.pop();
+    assert.equal(first.type, command);
+    e.port.onmessage({data:{type:"save-failed",id:first.id}});
+    assert.equal(await reject, false);
+    assert.deepEqual(e.files.get(path), new Uint8Array(data));
+    const saved = e.Module.persistProjectFile(path);
+    const retry = e.events.pop();
+    e.port.onmessage({data:{type:"saved",id:retry.id}});
+    assert.equal(await saved, true);
+    assert.deepEqual(new Uint8Array(retry.bytes), new Uint8Array(data));
+  });
+}
+
+test("Editor operations dispatch capture, paint, undo, redo, and save", async () => {
+  const e = editor();
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  assert.equal(e.events.pop().type, "ready");
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007) } });
+  assert.equal(e.events.pop().type, "readFile");
+
+  e.port.onmessage({ data: { type: "editor-operation", id: "op-cap", action: "capture" } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-capture");
+  e.Module.workshopFrame(0, 2, 2, 0);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(
+    { type: e.events.at(-1).type, id: e.events.at(-1).id },
+    { type: "operation-frame", id: "op-cap" }
+  );
+  e.events.length = 0;
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-paint",
+      action: "paint",
+      frame: 0,
+      layer: 0,
+      layerPath: "Interior outlines/In - Board",
+      pixels: [{ x: 1, y: 2, rgba: [10, 20, 30, 255] }],
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  assert.equal(e.files.get("/tmp/workshop-paint").split("\n")[0], "V2 0 1");
+  assert.equal(
+    e.files.get("/tmp/workshop-paint").split("\n")[2],
+    "Interior outlines/In - Board"
+  );
+  e.Module.workshopFrame(0, 2, 2, 1);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(e.events.pop().id, "op-paint");
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-inspect",
+      action: "inspect-document",
+      query: { kind: "composite", x: 0, y: 0, width: 2, height: 2 },
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-inspect");
+  e.Module.workshopBinaryResult('{"width":2,"height":2}', 0, 16);
+  const inspectEvt = e.events.pop();
+  assert.equal(inspectEvt.type, "operation-binary");
+  assert.equal(inspectEvt.id, "op-inspect");
+  assert.equal(inspectEvt.bytes.byteLength, 16);
+  assert.equal(inspectEvt.data.width, 2);
+
+  e.port.onmessage({ data: { type: "editor-operation", id: "op-layers", action: "list-layers" } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-layers");
+  e.Module.workshopResult('{"layerCount":2,"layers":[]}');
+  assert.deepEqual(JSON.parse(JSON.stringify(e.events.pop())), {
+    type: "operation-result",
+    id: "op-layers",
+    data: { layerCount: 2, layers: [] },
+  });
+
+  e.port.onmessage({
+    data: {
+      type: "editor-operation",
+      id: "op-vis",
+      action: "set-layer-visibility",
+      layerPath: "Exterior outlines",
+      visible: false,
+      collapsed: true,
+    },
+  });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-layer-props");
+  assert.equal(e.files.get("/tmp/workshop-layer-props"), "-1 0 -1 1 0 0\nExterior outlines");
+  e.Module.workshopSetData('{"layer":{"name":"Exterior outlines","collapsed":true}}');
+  e.Module.workshopFrame(0, 2, 2, 1);
+  await new Promise(r => setTimeout(r, 10));
+  const visEvt = e.events.pop();
+  assert.equal(visEvt.id, "op-vis");
+  assert.equal(visEvt.data.layer.collapsed, true);
+
+  for (const [id, payload, expectedCmd] of [
+    ["op-undo", { action: "undo", steps: 2 }, "undo 2"],
+    ["op-redo", { action: "redo", steps: 1 }, "redo 1"],
+    ["op-save", { action: "save" }, "save 1"],
+  ]) {
+    e.port.onmessage({ data: { type: "editor-operation", id, ...payload } });
+    const dispatched = e.events.pop();
+    assert.equal(dispatched.type, "readFile");
+    assert.equal(dispatched.detail.path, "/tmp/workshop-command");
+    assert.equal(e.files.get("/tmp/workshop-command"), expectedCmd);
+    e.Module.workshopFrame(0, 2, 2, 1);
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(e.events.pop().id, id);
+  }
+});

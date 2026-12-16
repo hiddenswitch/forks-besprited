@@ -32,6 +32,93 @@ namespace render
 namespace
 {
 
+inline uint64_t fnv1a_mix(uint64_t h, uint64_t v)
+{
+  h ^= v;
+  h *= 1099511628211ULL;
+  return h;
+}
+
+inline int floor_div_pos(int a, int b)
+{
+  return a >= 0 ? (a / b) : -((-a + b - 1) / b);
+}
+
+void hash_layer_tree(const Layer* layer, frame_t frame, uint64_t& h, bool& allCelsAtOrigin, int& visibleImageLayers)
+{
+  h = fnv1a_mix(h, uint64_t(layer->id()));
+  h = fnv1a_mix(h, uint64_t(layer->version()));
+  h = fnv1a_mix(h, uint64_t(int(layer->flags()) & ~int(LayerFlags::Collapsed)));
+  if (!layer->isVisible())
+    return;
+
+  if (layer->isFolder())
+  {
+    const auto* folder = static_cast<const LayerFolder*>(layer);
+    h = fnv1a_mix(h, 0xF01DE2ULL);
+    h = fnv1a_mix(h, uint64_t(folder->opacity()));
+    h = fnv1a_mix(h, uint64_t(folder->blendMode()));
+    auto it = folder->getLayerBegin();
+    auto end = folder->getLayerEnd();
+    for (; it != end; ++it)
+      hash_layer_tree(*it, frame, h, allCelsAtOrigin, visibleImageLayers);
+    h = fnv1a_mix(h, 0xE0F01DULL);
+  }
+  else if (layer->isImage())
+  {
+    ++visibleImageLayers;
+    const auto* imgLayer = static_cast<const LayerImage*>(layer);
+    h = fnv1a_mix(h, uint64_t(imgLayer->opacity()));
+    h = fnv1a_mix(h, uint64_t(imgLayer->blendMode()));
+    h = fnv1a_mix(h, uint64_t(imgLayer->isBackground() ? 1 : 0));
+    auto cel = layer->cel(frame);
+    if (cel && cel->image())
+    {
+      const Image* img = cel->image();
+      if (cel->x() != 0 || cel->y() != 0)
+        allCelsAtOrigin = false;
+      h = fnv1a_mix(h, uint64_t(cel->id()));
+      h = fnv1a_mix(h, uint64_t(cel->version()));
+      h = fnv1a_mix(h, uint64_t(uint32_t(cel->x())));
+      h = fnv1a_mix(h, uint64_t(uint32_t(cel->y())));
+      h = fnv1a_mix(h, uint64_t(cel->opacity()));
+      h = fnv1a_mix(h, uint64_t(img->id()));
+      h = fnv1a_mix(h, uint64_t(img->version()));
+      h = fnv1a_mix(h, uint64_t(img->maskColor()));
+      h = fnv1a_mix(h, uint64_t(uint32_t(img->width())));
+      h = fnv1a_mix(h, uint64_t(uint32_t(img->height())));
+    }
+    else
+    {
+      h = fnv1a_mix(h, 0);
+    }
+  }
+}
+
+uint64_t compute_flat_scene_key(const Sprite* sprite, frame_t frame, uint64_t epoch, bool& allCelsAtOrigin,
+                                int& visibleImageLayers)
+{
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1a_mix(h, epoch);
+  h = fnv1a_mix(h, uint64_t(sprite->id()));
+  h = fnv1a_mix(h, uint64_t(sprite->version()));
+  h = fnv1a_mix(h, uint64_t(uint32_t(sprite->width())));
+  h = fnv1a_mix(h, uint64_t(uint32_t(sprite->height())));
+  h = fnv1a_mix(h, uint64_t(sprite->pixelFormat()));
+  h = fnv1a_mix(h, uint64_t(sprite->transparentColor()));
+  h = fnv1a_mix(h, uint64_t(sprite->aseHeaderFlags()));
+  h = fnv1a_mix(h, uint64_t(uint32_t(frame)));
+  if (const Palette* pal = sprite->palette(frame))
+  {
+    h = fnv1a_mix(h, uint64_t(pal->id()));
+    h = fnv1a_mix(h, uint64_t(pal->version()));
+  }
+  allCelsAtOrigin = true;
+  visibleImageLayers = 0;
+  hash_layer_tree(sprite->folder(), frame, h, allCelsAtOrigin, visibleImageLayers);
+  return h ? h : 1ULL;
+}
+
 //////////////////////////////////////////////////////////////////////
 // Scaled composite
 
@@ -568,8 +655,9 @@ void Render::renderLayer(Image* dstImage, const Layer* layer, frame_t frame, con
   renderLayer(layer, dstImage, area, frame, Zoom(1, 1), compositeImage, true, true, blendMode);
 }
 
-void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, const gfx::Clip& area, Zoom zoom)
+void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, const gfx::Clip& _area, Zoom zoom)
 {
+  gfx::Clip area = _area;
   m_sprite = sprite;
 
   CompositeImageFunc compositeImage = get_image_composition(dstImage->pixelFormat(), m_sprite->pixelFormat(), zoom);
@@ -598,7 +686,470 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
   // baked in now, every genuinely-transparent pixel would look opaque to
   // the layers' blend functions, which use backdrop alpha to decide when
   // to fall back to Normal blending (blend_funcs.cpp).
+  const auto computeCheckerTileSize = [&](Zoom z) -> gfx::Size
+  {
+    int tw = m_bgCheckedSize.w;
+    int th = m_bgCheckedSize.h;
+    if (m_bgZoom)
+    {
+      tw = z.apply(tw);
+      th = z.apply(th);
+    }
+    const int minTile = std::max(1, z.apply(1));
+    if (tw < minTile)
+      tw = minTile;
+    if (th < minTile)
+      th = minTile;
+    return {tw, th};
+  };
+
+  // Fast path for persistent interactive viewports (Editor & PreviewEditor):
+  // cache the 1x composited IMAGE_RGB sprite frame (pre-checkerboard, preserving
+  // true alpha) keyed by doc::Object versions + layer/cel attributes, and fuse
+  // zoom + checkerboard blending into a single write-only pass over dstImage.
+  // When a transient extraCel (e.g. a 1x1 BrushPreview) is active, serve all
+  // non-overlapping regions from the 1x cache without evicting it, and fall
+  // through only for the tiny extraCel overlap rectangle.
+  if (m_flatCacheEnabled && dstImage->pixelFormat() == IMAGE_RGB &&
+      (m_bgType == BgType::CHECKED || m_bgType == BgType::TRANSPARENT) &&
+      m_onionskin.type() == OnionskinType::NONE && m_sprite->width() > 0 &&
+      m_sprite->height() > 0 && int64_t(m_sprite->width()) * m_sprite->height() <= 4194304)
+  {
+    const bool hasActivePreview =
+        (m_previewImage != nullptr && m_selectedLayer != nullptr && m_selectedLayer->isImage() &&
+         m_selectedLayer->isVisibleHierarchy() && m_selectedFrame == frame &&
+         (m_extraType == ExtraType::NONE || m_extraImage == nullptr));
+    const bool hasActiveExtraPatch =
+        (m_previewImage == nullptr && m_extraType == ExtraType::PATCH && m_extraCel != nullptr &&
+         m_extraImage != nullptr && m_currentLayer != nullptr && m_currentLayer->isImage() &&
+         m_currentLayer->isVisibleHierarchy() && m_extraCel->frame() == frame && m_currentFrame == frame);
+
+    // 1x 3-Layer Sandwich Cache for live 120 Hz freehand brush strokes (m_previewImage)
+    // and live hover BrushPreview patches (m_extraImage): pre-composites all static layers
+    // below and above the single active target layer at 1x native resolution, then composites
+    // only the tiny dirty 1x sub-rectangle in O(1) independent of total layer count.
+    if (hasActivePreview || hasActiveExtraPatch)
+    {
+      const Layer* targetLayer = hasActivePreview ? m_selectedLayer : m_currentLayer;
+      bool hasNonTrivialGroup = false;
+      std::vector<const LayerImage*> visibleLayers;
+      auto collectFlatVisibleLayers = [&](auto& self, const Layer* node) -> void
+      {
+        if (!node->isVisible() || hasNonTrivialGroup)
+          return;
+        if (node->isFolder())
+        {
+          const auto* folder = static_cast<const LayerFolder*>(node);
+          if (node != m_sprite->folder() && m_sprite->hasGroupOpacityFlag() &&
+              (folder->opacity() < 255 || folder->blendMode() != BlendMode::NORMAL))
+          {
+            hasNonTrivialGroup = true;
+            return;
+          }
+          for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+            self(self, *it);
+        }
+        else if (node->isImage())
+        {
+          visibleLayers.push_back(static_cast<const LayerImage*>(node));
+        }
+      };
+      collectFlatVisibleLayers(collectFlatVisibleLayers, m_sprite->folder());
+
+      int targetPos = -1;
+      if (!hasNonTrivialGroup && visibleLayers.size() >= 2)
+      {
+        for (size_t i = 0; i < visibleLayers.size(); ++i)
+        {
+          if (visibleLayers[i] == targetLayer)
+          {
+            targetPos = int(i);
+            break;
+          }
+        }
+      }
+
+      CompositeImageFunc comp1x =
+          (targetPos >= 0) ? get_image_composition(IMAGE_RGB, m_sprite->pixelFormat(), Zoom(1, 1)) : nullptr;
+      CompositeImageFunc compRgb1x =
+          (targetPos >= 0) ? get_image_composition(IMAGE_RGB, IMAGE_RGB, Zoom(1, 1)) : nullptr;
+
+      if (targetPos >= 0 && comp1x && compRgb1x)
+      {
+        bool allCelsAtOrigin = true;
+        int visibleCount = 0;
+        const uint64_t sceneKey =
+            compute_flat_scene_key(m_sprite, frame, m_flatCacheEpoch, allCelsAtOrigin, visibleCount);
+        const uint64_t targetId = uint64_t(targetLayer->id());
+        const int sprW = m_sprite->width();
+        const int sprH = m_sprite->height();
+        const Palette* pal = m_sprite->palette(frame);
+
+        if (!m_sandwichBelowImage || m_sandwichBelowImage->width() != sprW ||
+            m_sandwichBelowImage->height() != sprH || m_sandwichKey != sceneKey || m_sandwichLayerId != targetId)
+        {
+          if (!m_sandwichBelowBuffer)
+            m_sandwichBelowBuffer.reset(new doc::ImageBuffer());
+          m_sandwichBelowImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_sandwichBelowBuffer));
+          const color_t initBg =
+              (bgLayer && bgLayer->isVisible() && (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
+                  ? bg_color
+                  : 0;
+          fill_rect(m_sandwichBelowImage.get(), m_sandwichBelowImage->bounds(), initBg);
+
+          const gfx::Clip full1x(m_sprite->bounds());
+          // Background layers first, then transparent layers strictly below targetPos
+          for (int pass = 0; pass < 2; ++pass)
+          {
+            const bool wantBg = (pass == 0);
+            for (int i = 0; i < targetPos; ++i)
+            {
+              const LayerImage* l = visibleLayers[size_t(i)];
+              if (l->isBackground() != wantBg)
+                continue;
+              auto cel = l->cel(frame);
+              if (!cel || !cel->image())
+                continue;
+              int t;
+              const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
+              renderCel(m_sandwichBelowImage.get(), cel->image(), pal, cel->position(), full1x, comp1x, op,
+                        l->blendMode(), Zoom(1, 1));
+            }
+          }
+
+          m_sandwichAboveAllNormal = true;
+          for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
+          {
+            if (visibleLayers[i]->isBackground() || visibleLayers[i]->blendMode() != BlendMode::NORMAL)
+            {
+              m_sandwichAboveAllNormal = false;
+              break;
+            }
+          }
+
+          if (m_sandwichAboveAllNormal)
+          {
+            if (!m_sandwichAboveBuffer)
+              m_sandwichAboveBuffer.reset(new doc::ImageBuffer());
+            m_sandwichAboveImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_sandwichAboveBuffer));
+            fill_rect(m_sandwichAboveImage.get(), m_sandwichAboveImage->bounds(), 0);
+            for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
+            {
+              const LayerImage* l = visibleLayers[i];
+              auto cel = l->cel(frame);
+              if (!cel || !cel->image())
+                continue;
+              int t;
+              const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
+              renderCel(m_sandwichAboveImage.get(), cel->image(), pal, cel->position(), full1x, comp1x, op,
+                        BlendMode::NORMAL, Zoom(1, 1));
+            }
+          }
+
+          m_sandwichKey = sceneKey;
+          m_sandwichLayerId = targetId;
+        }
+
+        const gfx::Rect dstRect = area.dstBounds().createIntersection(dstImage->bounds());
+        if (dstRect.isEmpty())
+          return;
+
+        const int offX = area.src.x + (dstRect.x - area.dst.x);
+        const int offY = area.src.y + (dstRect.y - area.dst.y);
+        const int sx0 = std::clamp(zoom.remove(offX), 0, sprW);
+        const int sy0 = std::clamp(zoom.remove(offY), 0, sprH);
+        const int sx1 = std::clamp(zoom.remove(offX + dstRect.w - 1) + 1, sx0, sprW);
+        const int sy1 = std::clamp(zoom.remove(offY + dstRect.h - 1) + 1, sy0, sprH);
+        const int subW = std::max(1, sx1 - sx0);
+        const int subH = std::max(1, sy1 - sy0);
+
+        if (!m_sandwichScratchBuffer)
+          m_sandwichScratchBuffer.reset(new doc::ImageBuffer());
+        std::unique_ptr<Image> patch1x(Image::create(IMAGE_RGB, subW, subH, m_sandwichScratchBuffer));
+
+        if (sx1 > sx0 && sy1 > sy0)
+        {
+          for (int y = 0; y < subH; ++y)
+          {
+            std::memcpy(patch1x->getPixelAddress(0, y), m_sandwichBelowImage->getPixelAddress(sx0, sy0 + y),
+                        size_t(subW) * sizeof(uint32_t));
+          }
+          const gfx::Clip patchClip(0, 0, sx0, sy0, subW, subH);
+          const auto* targetImgLayer = static_cast<const LayerImage*>(targetLayer);
+          auto targetCel = targetLayer->cel(frame);
+
+          if (hasActivePreview)
+          {
+            if (targetCel)
+            {
+              int t;
+              const int op = MUL_UN8(targetCel->opacity(), targetImgLayer->opacity(), t);
+              renderCel(patch1x.get(), m_previewImage, pal, m_previewPos, patchClip, comp1x, op,
+                        targetImgLayer->blendMode(), Zoom(1, 1));
+            }
+          }
+          else if (hasActiveExtraPatch)
+          {
+            const gfx::Rect extra1x(m_extraCel->x(), m_extraCel->y(), m_extraImage->width(), m_extraImage->height());
+            if (targetCel && targetCel->image())
+            {
+              int t;
+              const int op = MUL_UN8(targetCel->opacity(), targetImgLayer->opacity(), t);
+              gfx::Region origAreas(gfx::Rect(sx0, sy0, subW, subH));
+              origAreas.createSubtraction(origAreas, gfx::Region(extra1x));
+              for (const auto& rc : origAreas)
+              {
+                renderCel(patch1x.get(), targetCel->image(), pal, targetCel->position(),
+                          gfx::Clip(rc.x - sx0, rc.y - sy0, rc), comp1x, op, targetImgLayer->blendMode(), Zoom(1, 1));
+              }
+            }
+            if (m_extraCel->opacity() > 0)
+            {
+              const gfx::Rect ov = gfx::Rect(sx0, sy0, subW, subH).createIntersection(extra1x);
+              if (!ov.isEmpty())
+              {
+                renderCel(patch1x.get(), m_extraImage, pal, m_extraCel->position(),
+                          gfx::Clip(ov.x - sx0, ov.y - sy0, ov), comp1x, m_extraCel->opacity(), m_extraBlendMode,
+                          Zoom(1, 1));
+              }
+            }
+          }
+
+          if (m_sandwichAboveAllNormal && m_sandwichAboveImage)
+          {
+            compRgb1x(patch1x.get(), m_sandwichAboveImage.get(), pal, patchClip, 255, BlendMode::NORMAL, Zoom(1, 1));
+          }
+          else
+          {
+            for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
+            {
+              const LayerImage* l = visibleLayers[i];
+              if (l->isBackground())
+                continue;
+              auto cel = l->cel(frame);
+              if (!cel || !cel->image())
+                continue;
+              int t;
+              const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
+              renderCel(patch1x.get(), cel->image(), pal, cel->position(), patchClip, comp1x, op, l->blendMode(),
+                        Zoom(1, 1));
+            }
+          }
+        }
+        else
+        {
+          fill_rect(patch1x.get(), patch1x->bounds(), 0);
+        }
+
+        const bool useChecker =
+            (m_bgType == BgType::CHECKED) && !(bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) == 255);
+        color_t c1 = bg_color;
+        color_t c2 = bg_color;
+        gfx::Size tile{1, 1};
+        if (m_bgType == BgType::CHECKED)
+        {
+          if (!useChecker)
+          {
+            c1 = c2 = bg_color;
+          }
+          else if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
+          {
+            c1 = rgba_blender_normal(m_bgColor1, bg_color, 255);
+            c2 = rgba_blender_normal(m_bgColor2, bg_color, 255);
+            tile = computeCheckerTileSize(zoom);
+          }
+          else
+          {
+            c1 = m_bgColor1;
+            c2 = m_bgColor2;
+            tile = computeCheckerTileSize(zoom);
+          }
+        }
+
+        for (int dy = 0; dy < dstRect.h; ++dy)
+        {
+          const int sy = offY + dy;
+          const int srcY = zoom.remove(sy);
+          const uint32_t* srcRow =
+              (srcY >= sy0 && srcY < sy1)
+                  ? reinterpret_cast<const uint32_t*>(patch1x->getPixelAddress(0, srcY - sy0))
+                  : nullptr;
+          uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+          const int vTile = useChecker ? floor_div_pos(sy, tile.h) : 0;
+
+          for (int dx = 0; dx < dstRect.w; ++dx)
+          {
+            const int sx = offX + dx;
+            const int srcX = zoom.remove(sx);
+            const uint32_t fg = (srcRow && srcX >= sx0 && srcX < sx1) ? srcRow[srcX - sx0] : 0;
+            const uint32_t a = rgba_geta(fg);
+            if (a == 255)
+            {
+              dstRow[dx] = fg;
+            }
+            else
+            {
+              const color_t bg = (useChecker && (((floor_div_pos(sx, tile.w) + vTile) & 1) != 0)) ? c2 : c1;
+              dstRow[dx] = (a == 0) ? bg : rgba_blender_normal(bg, fg, 255);
+            }
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  if (m_flatCacheEnabled && dstImage->pixelFormat() == IMAGE_RGB &&
+      (m_bgType == BgType::CHECKED || m_bgType == BgType::TRANSPARENT) &&
+      m_previewImage == nullptr && m_onionskin.type() == OnionskinType::NONE && m_sprite->width() > 0 &&
+      m_sprite->height() > 0 && int64_t(m_sprite->width()) * m_sprite->height() <= 4194304)
+  {
+    gfx::Rect extraOverlap;
+    if (m_extraType != ExtraType::NONE && m_extraCel != nullptr && m_extraImage != nullptr &&
+        m_extraCel->frame() == frame && frame == m_currentFrame)
+    {
+      gfx::Rect extraArea(m_extraCel->x(), m_extraCel->y(), m_extraImage->width(), m_extraImage->height());
+      extraArea = zoom.apply(extraArea);
+      if (zoom.scale() < 1.0)
+      {
+        extraArea.w--;
+        extraArea.h--;
+      }
+      if (extraArea.w < 1)
+        extraArea.w = 1;
+      if (extraArea.h < 1)
+        extraArea.h = 1;
+      extraOverlap = area.srcBounds().createIntersection(extraArea);
+    }
+
+    if (extraOverlap != area.srcBounds())
+    {
+      bool allCelsAtOrigin = true;
+      int visibleImageLayers = 0;
+      const uint64_t sceneKey =
+          compute_flat_scene_key(m_sprite, frame, m_flatCacheEpoch, allCelsAtOrigin, visibleImageLayers);
+      if (visibleImageLayers >= 2)
+      {
+        const int sprW = m_sprite->width();
+        const int sprH = m_sprite->height();
+        if (!m_flatCacheImage || m_flatCacheImage->width() != sprW || m_flatCacheImage->height() != sprH ||
+            m_flatCacheKey != sceneKey)
+        {
+          CompositeImageFunc comp1x = get_image_composition(IMAGE_RGB, m_sprite->pixelFormat(), Zoom(1, 1));
+          if (comp1x)
+          {
+            if (!m_flatCacheBuffer)
+              m_flatCacheBuffer.reset(new doc::ImageBuffer());
+            m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
+            const gfx::Clip fullClip(m_sprite->bounds());
+            const color_t initBg = (bgLayer && bgLayer->isVisible() &&
+                                    (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
+                                       ? bg_color
+                                       : 0;
+            fill_rect(m_flatCacheImage.get(), m_flatCacheImage->bounds(), initBg);
+            const ExtraType savedExtraType = m_extraType;
+            const Cel* savedExtraCel = m_extraCel;
+            m_extraType = ExtraType::NONE;
+            m_extraCel = nullptr;
+            m_globalOpacity = 255;
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, true, false,
+                        BlendMode::UNSPECIFIED);
+            m_globalOpacity = 255;
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, false, true,
+                        BlendMode::UNSPECIFIED);
+            m_extraType = savedExtraType;
+            m_extraCel = savedExtraCel;
+            m_flatCacheKey = sceneKey;
+          }
+        }
+
+        if (m_flatCacheImage && m_flatCacheKey == sceneKey)
+        {
+          const bool useChecker =
+              (m_bgType == BgType::CHECKED) && !(bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) == 255);
+          color_t c1 = bg_color;
+          color_t c2 = bg_color;
+          gfx::Size tile{1, 1};
+          if (m_bgType == BgType::CHECKED)
+          {
+            if (!useChecker)
+            {
+              c1 = c2 = bg_color;
+            }
+            else if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
+            {
+              c1 = rgba_blender_normal(m_bgColor1, bg_color, 255);
+              c2 = rgba_blender_normal(m_bgColor2, bg_color, 255);
+              tile = computeCheckerTileSize(zoom);
+            }
+            else
+            {
+              c1 = m_bgColor1;
+              c2 = m_bgColor2;
+              tile = computeCheckerTileSize(zoom);
+            }
+          }
+
+          auto blitCachedSubClip = [&](const gfx::Clip& subArea)
+          {
+            const gfx::Rect dstRect = subArea.dstBounds().createIntersection(dstImage->bounds());
+            if (dstRect.isEmpty())
+              return;
+
+            const int offX = subArea.src.x + (dstRect.x - subArea.dst.x);
+            const int offY = subArea.src.y + (dstRect.y - subArea.dst.y);
+            for (int dy = 0; dy < dstRect.h; ++dy)
+            {
+              const int sy = offY + dy;
+              const int srcY = zoom.remove(sy);
+              const uint32_t* srcRow =
+                  (srcY >= 0 && srcY < sprH)
+                      ? reinterpret_cast<const uint32_t*>(m_flatCacheImage->getPixelAddress(0, srcY))
+                      : nullptr;
+              uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+              const int vTile = useChecker ? floor_div_pos(sy, tile.h) : 0;
+
+              for (int dx = 0; dx < dstRect.w; ++dx)
+              {
+                const int sx = offX + dx;
+                const int srcX = zoom.remove(sx);
+                const uint32_t fg = (srcRow && srcX >= 0 && srcX < sprW) ? srcRow[srcX] : 0;
+                const uint32_t a = rgba_geta(fg);
+                if (a == 255)
+                {
+                  dstRow[dx] = fg;
+                }
+                else
+                {
+                  const color_t bg =
+                      (useChecker && (((floor_div_pos(sx, tile.w) + vTile) & 1) != 0)) ? c2 : c1;
+                  dstRow[dx] = (a == 0) ? bg : rgba_blender_normal(bg, fg, 255);
+                }
+              }
+            }
+          };
+
+          if (extraOverlap.isEmpty())
+          {
+            blitCachedSubClip(area);
+            return;
+          }
+
+          gfx::Region cachedRgn(area.srcBounds());
+          cachedRgn.createSubtraction(cachedRgn, gfx::Region(extraOverlap));
+          for (const gfx::Rect& rc : cachedRgn)
+          {
+            blitCachedSubClip(gfx::Clip(area.dst.x + rc.x - area.src.x, area.dst.y + rc.y - area.src.y, rc));
+          }
+          area = gfx::Clip(area.dst.x + extraOverlap.x - area.src.x, area.dst.y + extraOverlap.y - area.src.y,
+                           extraOverlap);
+        }
+      }
+    }
+  }
+
   std::unique_ptr<Image> checkeredBg;
+  bool inlineRgbChecker = false;
 
   // Draw checked background
   switch (m_bgType)
@@ -609,9 +1160,17 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
     {
       fill_rect(dstImage, area.dstBounds(), bg_color);
     }
+    else if (dstImage->pixelFormat() == IMAGE_RGB)
+    {
+      inlineRgbChecker = true;
+      fill_rect(dstImage, area.dstBounds(), 0);
+    }
     else
     {
-      checkeredBg.reset(Image::create(dstImage->pixelFormat(), dstImage->width(), dstImage->height()));
+      if (!m_checkeredBgBuffer)
+        m_checkeredBgBuffer.reset(new doc::ImageBuffer());
+      checkeredBg.reset(Image::create(dstImage->pixelFormat(), dstImage->width(), dstImage->height(),
+                                      m_checkeredBgBuffer));
       checkeredBg->clear(0);
       renderBackground(checkeredBg.get(), area, zoom);
       if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
@@ -654,7 +1213,40 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
   // Now that the sprite has been fully composited with its real,
   // per-pixel alpha, drop the checkered pattern in behind it (display
   // purposes only) so transparent pixels still show the checkerboard.
-  if (checkeredBg)
+  if (inlineRgbChecker)
+  {
+    const gfx::Rect dstRect = area.dstBounds().createIntersection(dstImage->bounds());
+    if (!dstRect.isEmpty())
+    {
+      color_t c1 = m_bgColor1;
+      color_t c2 = m_bgColor2;
+      if (bgLayer && bgLayer->isVisible() && rgba_geta(bg_color) > 0)
+      {
+        c1 = rgba_blender_normal(m_bgColor1, bg_color, 255);
+        c2 = rgba_blender_normal(m_bgColor2, bg_color, 255);
+      }
+      const gfx::Size tile = computeCheckerTileSize(zoom);
+      const int offX = area.src.x + (dstRect.x - area.dst.x);
+      const int offY = area.src.y + (dstRect.y - area.dst.y);
+      for (int dy = 0; dy < dstRect.h; ++dy)
+      {
+        const int sy = offY + dy;
+        const int vTile = floor_div_pos(sy, tile.h);
+        uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+        for (int dx = 0; dx < dstRect.w; ++dx)
+        {
+          const uint32_t fg = dstRow[dx];
+          const uint32_t a = rgba_geta(fg);
+          if (a == 255)
+            continue;
+          const int sx = offX + dx;
+          const color_t bg = (((floor_div_pos(sx, tile.w) + vTile) & 1) != 0) ? c2 : c1;
+          dstRow[dx] = (a == 0) ? bg : rgba_blender_normal(bg, fg, 255);
+        }
+      }
+    }
+  }
+  else if (checkeredBg)
   {
     CompositeImageFunc composeBg =
         get_image_composition(checkeredBg->pixelFormat(), dstImage->pixelFormat(), Zoom(1, 1));
@@ -884,8 +1476,46 @@ void Render::renderLayer(const Layer* layer, Image* image, const gfx::Clip& area
 
   case ObjectType::LayerFolder:
   {
-    LayerConstIterator it = static_cast<const LayerFolder*>(layer)->getLayerBegin();
-    LayerConstIterator end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
+    const auto* folder = static_cast<const LayerFolder*>(layer);
+    const bool useGroupComposite =
+        (layer != m_sprite->folder() && render_transparent && m_sprite->hasGroupOpacityFlag() &&
+         blendMode == BlendMode::UNSPECIFIED && (folder->opacity() < 255 || folder->blendMode() != BlendMode::NORMAL));
+
+    if (useGroupComposite)
+    {
+      gfx::Rect dstBounds = area.dstBounds().createIntersection(image->bounds());
+      if (!dstBounds.isEmpty())
+      {
+        std::unique_ptr<Image> groupImage(Image::create(image->pixelFormat(), dstBounds.w, dstBounds.h));
+        groupImage->setMaskColor(image->maskColor());
+        groupImage->clear(image->maskColor());
+
+        gfx::Clip subArea(0, 0, area.src.x + (dstBounds.x - area.dst.x), area.src.y + (dstBounds.y - area.dst.y),
+                          dstBounds.w, dstBounds.h);
+        const int savedGlobalOpacity = m_globalOpacity;
+        m_globalOpacity = 255;
+        for (auto it = folder->getLayerBegin(), end = folder->getLayerEnd(); it != end; ++it)
+        {
+          renderLayer(*it, groupImage.get(), subArea, frame, zoom, compositeImage, false, true, BlendMode::UNSPECIFIED);
+        }
+        m_globalOpacity = savedGlobalOpacity;
+
+        CompositeImageFunc groupComp =
+            get_image_composition(image->pixelFormat(), groupImage->pixelFormat(), Zoom(1, 1));
+        if (groupComp)
+        {
+          int t;
+          int opacity = MUL_UN8(folder->opacity(), m_globalOpacity, t);
+          groupComp(image, groupImage.get(), m_sprite->palette(frame),
+                    gfx::Clip(dstBounds.x, dstBounds.y, 0, 0, dstBounds.w, dstBounds.h), opacity, folder->blendMode(),
+                    Zoom(1, 1));
+        }
+      }
+      break;
+    }
+
+    LayerConstIterator it = folder->getLayerBegin();
+    LayerConstIterator end = folder->getLayerEnd();
 
     for (; it != end; ++it)
     {

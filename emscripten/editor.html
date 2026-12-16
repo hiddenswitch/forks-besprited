@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Besprited</title>
+    <style>
+      html,body { width:100%;height:100%;margin:0;overflow:hidden;background:#202020;color:#eee;font:15px system-ui,sans-serif; }
+      #canvas { width:100%;height:100%;display:block;outline:none;touch-action:none;image-rendering:-moz-crisp-edges;image-rendering:crisp-edges;image-rendering:pixelated; }
+      #cursor-overlay { position:fixed;left:0;top:0;pointer-events:none;z-index:20;display:none;will-change:transform;image-rendering:-moz-crisp-edges;image-rendering:crisp-edges;image-rendering:pixelated; }
+      #status { position:absolute;inset:1rem auto auto 1rem;pointer-events:none; }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas" tabindex="0" aria-label="Besprited sprite editor"></canvas>
+    <div id="cursor-overlay" aria-hidden="true"></div>
+    <div id="status" role="status">Opening Besprited…</div>
+    <script>
+      const canvas = document.getElementById('canvas');
+      const status = document.getElementById('status');
+      var Module = {
+        canvas,
+        onRuntimeInitialized() { status.textContent = ''; },
+        onAbort() { status.textContent = 'The editor could not start. Reopen it to retry.'; }
+      };
+      canvas.addEventListener('pointerdown', () => canvas.focus());
+      canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+      window.addEventListener('contextmenu', event => event.preventDefault(), {capture: true});
+      document.addEventListener('keydown', event => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') event.preventDefault();
+      });
+      if (!crossOriginIsolated) status.textContent = 'This editor requires a cross-origin-isolated page.';
+    </script>
+    {{{ SCRIPT }}}
+  </body>
+</html>

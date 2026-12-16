@@ -105,6 +105,7 @@ enum
   PART_LAYER_EYE_ICON,
   PART_LAYER_PADLOCK_ICON,
   PART_LAYER_CONTINUOUS_ICON,
+  PART_LAYER_DISCLOSURE,
   PART_LAYER_TEXT,
   PART_CEL,
   PART_RANGE_OUTLINE,
@@ -132,7 +133,7 @@ Timeline::Timeline()
   , m_document(nullptr)
   , m_sprite(nullptr)
   , m_state(STATE_STANDBY)
-  , m_separator_x(100 * guiscale())
+  , m_separator_x(132 * guiscale())
   , m_separator_w(1)
   , m_confPopup(nullptr)
   , m_clipboard_timer(100, this)
@@ -278,7 +279,10 @@ void Timeline::prepareToMoveRange()
 {
   ASSERT(m_range.enabled());
 
-  m_moveRangeData.activeRelativeLayer = getLayerIndex(m_layer) - m_range.layerBegin();
+  LayerIndex activeRow = findNearestRowIndex(m_layer);
+  if (!validLayer(activeRow))
+    activeRow = m_range.layerBegin();
+  m_moveRangeData.activeRelativeLayer = activeRow - m_range.layerBegin();
   m_moveRangeData.activeRelativeFrame = m_frame - m_range.frameBegin();
 }
 
@@ -286,16 +290,17 @@ void Timeline::moveRange(Range& range)
 {
   regenerateLayers();
 
-  if (range.layerBegin() >= LayerIndex(0) &&
-      range.layerBegin() + m_moveRangeData.activeRelativeLayer < int(m_layers.size()))
+  Range rowRange = toRowRange(range);
+  if (rowRange.layerBegin() >= LayerIndex(0) &&
+      rowRange.layerBegin() + m_moveRangeData.activeRelativeLayer < int(m_layers.size()))
   {
-    setLayer(m_layers[range.layerBegin() + m_moveRangeData.activeRelativeLayer]);
+    setLayer(m_layers[rowRange.layerBegin() + m_moveRangeData.activeRelativeLayer]);
   }
 
-  if (range.frameBegin() >= frame_t(0))
-    setFrame(range.frameBegin() + m_moveRangeData.activeRelativeFrame, true);
+  if (rowRange.frameBegin() >= frame_t(0))
+    setFrame(rowRange.frameBegin() + m_moveRangeData.activeRelativeFrame, true);
 
-  m_range = range;
+  m_range = rowRange;
 }
 
 void Timeline::activateClipboardRange()
@@ -385,8 +390,11 @@ bool Timeline::onProcessMessage(Message* msg)
 
       if (selectFrame)
       {
+        LayerIndex activeRow = findNearestRowIndex(m_layer);
+        if (!validLayer(activeRow))
+          activeRow = firstLayer();
         m_state = STATE_SELECTING_FRAMES;
-        m_range.startRange(getLayerIndex(m_layer), m_clk.frame, Range::kFrames);
+        m_range.startRange(activeRow, m_clk.frame, Range::kFrames);
 
         setFrame(m_clk.frame, true);
       }
@@ -420,6 +428,8 @@ bool Timeline::onProcessMessage(Message* msg)
     case PART_LAYER_PADLOCK_ICON:
       break;
     case PART_LAYER_CONTINUOUS_ICON:
+      break;
+    case PART_LAYER_DISCLOSURE:
       break;
     case PART_CEL:
     {
@@ -555,7 +565,10 @@ bool Timeline::onProcessMessage(Message* msg)
 
       case STATE_SELECTING_FRAMES:
       {
-        m_range.endRange(getLayerIndex(m_layer), hit.frame);
+        LayerIndex activeRow = findNearestRowIndex(m_layer);
+        if (!validLayer(activeRow))
+          activeRow = firstLayer();
+        m_range.endRange(activeRow, hit.frame);
         setFrame(m_clk.frame = hit.frame, true);
         break;
       }
@@ -595,16 +608,30 @@ bool Timeline::onProcessMessage(Message* msg)
       {
 
       case PART_NOTHING:
-      case PART_SEPARATOR:
       case PART_HEADER_LAYER:
+        if (mouseMsg->right() && (mouseMsg->position().x - bounds().x) < m_separator_x)
+        {
+          Menu* popupMenu = AppMenus::instance()->getLayerPopupMenu();
+          if (popupMenu)
+          {
+            popupMenu->showPopup(mouseMsg->position());
+            m_state = STATE_STANDBY;
+            invalidate();
+          }
+        }
+        break;
+
+      case PART_SEPARATOR:
         // Do nothing.
         break;
 
       case PART_HEADER_EYE:
       {
         bool newVisibleState = !allLayersVisible();
-        for (size_t i = 0; i < m_layers.size(); i++)
-          m_layers[i]->setVisible(newVisibleState);
+        std::vector<Layer*> all;
+        m_sprite->allLayers(all);
+        for (Layer* l : all)
+          l->setVisible(newVisibleState);
 
         // Redraw all views.
         m_document->notifyGeneralUpdate();
@@ -614,16 +641,20 @@ bool Timeline::onProcessMessage(Message* msg)
       case PART_HEADER_PADLOCK:
       {
         bool newEditableState = !allLayersUnlocked();
-        for (size_t i = 0; i < m_layers.size(); i++)
-          m_layers[i]->setEditable(newEditableState);
+        std::vector<Layer*> all;
+        m_sprite->allLayers(all);
+        for (Layer* l : all)
+          l->setEditable(newEditableState);
         break;
       }
 
       case PART_HEADER_CONTINUOUS:
       {
         bool newContinuousState = !allLayersContinuous();
-        for (size_t i = 0; i < m_layers.size(); i++)
-          m_layers[i]->setContinuous(newContinuousState);
+        std::vector<Layer*> all;
+        m_sprite->allLayers(all);
+        for (Layer* l : all)
+          l->setContinuous(newContinuousState);
         break;
       }
 
@@ -686,6 +717,7 @@ bool Timeline::onProcessMessage(Message* msg)
         }
         break;
 
+      case PART_LAYER:
       case PART_LAYER_TEXT:
         // Show the layer pop-up menu.
         if (mouseMsg->right())
@@ -733,6 +765,39 @@ bool Timeline::onProcessMessage(Message* msg)
           Layer* layer = m_layers[m_clk.layer];
           ASSERT(layer != nullptr);
           layer->setContinuous(!layer->isContinuous());
+        }
+        break;
+
+      case PART_LAYER_DISCLOSURE:
+        if (mouseMsg->right())
+        {
+          if (m_clk.layer == m_hot.layer)
+          {
+            Menu* popupMenu = AppMenus::instance()->getLayerPopupMenu();
+            if (popupMenu)
+            {
+              popupMenu->showPopup(mouseMsg->position());
+              m_state = STATE_STANDBY;
+              invalidate();
+            }
+          }
+        }
+        else if (mouseMsg->left() && m_clk.part == PART_LAYER_DISCLOSURE && m_hot.layer == m_clk.layer && validLayer(m_hot.layer))
+        {
+          Layer* layer = m_layers[m_clk.layer];
+          if (layer && layer->isFolder())
+          {
+            const bool collapse = !layer->isCollapsed();
+            layer->setCollapsed(collapse);
+            if (collapse && m_layer && m_layer != layer && m_layer->hasAncestor(static_cast<LayerFolder*>(layer)))
+            {
+              setLayer(layer);
+            }
+            m_range.disableRange();
+            regenerateLayers();
+            setViewScroll(viewScroll());
+            invalidate();
+          }
         }
         break;
 
@@ -1032,10 +1097,27 @@ void Timeline::onPaint(ui::PaintEvent& ev)
       if (!clip)
         continue;
 
-      // Layer groups are not supported: the .ase loader flattens them
-      // on load, but guard here too in case a folder ever reaches the
-      // timeline (e.g. via undo/clipboard), since it has no cels.
-      ASSERT(m_layers[layer]->isImage());
+      if (m_layers[layer]->isFolder())
+      {
+        const auto* folderPtr = static_cast<const LayerFolder*>(m_layers[layer]);
+        auto folderHasCelAt = [](const LayerFolder* folder, frame_t fr, const auto& self) -> bool
+        {
+          for (const Layer* child : folder->getLayersList())
+          {
+            if (child->isImage() && child->cel(fr) != nullptr)
+              return true;
+            if (child->isFolder() && self(static_cast<const LayerFolder*>(child), fr, self))
+              return true;
+          }
+          return false;
+        };
+        for (frame = first_frame; frame <= last_frame; ++frame)
+        {
+          drawFolderCel(g, layer, frame, folderHasCelAt(folderPtr, frame, folderHasCelAt));
+        }
+        continue;
+      }
+
       if (!m_layers[layer]->isImage())
         continue;
 
@@ -1133,6 +1215,13 @@ void Timeline::onAfterCommandExecution(CommandExecutionEvent& ev)
   if (!m_document)
     return;
 
+  if (const Command* cmd = ev.command())
+  {
+    const std::string& id = cmd->id();
+    if (id == CommandId::SaveFile || id == CommandId::SaveFileAs || id == CommandId::SaveFileCopyAs)
+      return;
+  }
+
   regenerateLayers();
   showCurrentCel();
   invalidate();
@@ -1146,6 +1235,8 @@ void Timeline::onRemoveDocument(doc::Document* document)
 
 void Timeline::onGeneralUpdate(DocumentEvent& ev)
 {
+  if (m_document && m_sprite)
+    regenerateLayers();
   invalidate();
 }
 
@@ -1165,20 +1256,23 @@ void Timeline::onAfterRemoveLayer(doc::DocumentEvent& ev)
   Sprite* sprite = ev.sprite();
   Layer* layer = ev.layer();
 
-  // If the layer that was removed is the selected one
-  if (layer == getLayer())
+  // If the layer that was removed is the selected one (or an ancestor of it)
+  if (layer == getLayer() || (getLayer() && layer->isFolder() &&
+                              getLayer()->hasAncestor(static_cast<const LayerFolder*>(layer))))
   {
     LayerFolder* parent = layer->parent();
     Layer* layer_select = nullptr;
 
     // Select previous layer, or next layer, or the parent (if it is
-    // not the main layer of sprite set).
+    // not the main layer of sprite set), or fall back to top sprite layer.
     if (layer->getPrevious())
       layer_select = layer->getPrevious();
     else if (layer->getNext())
       layer_select = layer->getNext();
-    else if (parent != sprite->folder())
+    else if (parent && parent != sprite->folder())
       layer_select = parent;
+    else if (sprite->countLayers() > 0)
+      layer_select = sprite->indexToLayer(sprite->lastLayer());
 
     setLayer(layer_select);
   }
@@ -1373,7 +1467,7 @@ void Timeline::drawClipboardRange(ui::Graphics* g)
     m_clipboard_timer.start();
 
   CheckedDrawMode checked(g, m_offset_count);
-  g->drawRect(gfx::rgba(0, 0, 0), getRangeBounds(clipboard_range));
+  g->drawRect(gfx::rgba(0, 0, 0), getRangeBounds(toRowRange(clipboard_range)));
 }
 
 void Timeline::drawTop(ui::Graphics* g)
@@ -1443,6 +1537,7 @@ void Timeline::drawLayer(ui::Graphics* g, LayerIndex layerIdx)
   bool is_active = isLayerActive(layerIdx);
   bool hotlayer = (m_hot.layer == layerIdx);
   bool clklayer = (m_clk.layer == layerIdx);
+  const int s = ui::guiscale();
   gfx::Rect bounds = getPartBounds(Hit(PART_LAYER, layerIdx, firstFrame()));
   IntersectClip clip(g, bounds);
   if (!clip)
@@ -1452,12 +1547,20 @@ void Timeline::drawLayer(ui::Graphics* g, LayerIndex layerIdx)
   bounds = getPartBounds(Hit(PART_LAYER_EYE_ICON, layerIdx));
   drawPart(g, bounds, nullptr, layer->isVisible() ? styles.timelineOpenEye() : styles.timelineClosedEye(), is_active,
            (hotlayer && m_hot.part == PART_LAYER_EYE_ICON), (clklayer && m_clk.part == PART_LAYER_EYE_ICON));
+  if (layer->isVisible() && !layer->isVisibleHierarchy())
+  {
+    g->fillRect(gfx::rgba(0, 0, 0, 96), gfx::Rect(bounds).shrink(1 * s));
+  }
 
   // Draw the padlock (editable flag).
   bounds = getPartBounds(Hit(PART_LAYER_PADLOCK_ICON, layerIdx));
   drawPart(g, bounds, nullptr, layer->isEditable() ? styles.timelineOpenPadlock() : styles.timelineClosedPadlock(),
            is_active, (hotlayer && m_hot.part == PART_LAYER_PADLOCK_ICON),
            (clklayer && m_clk.part == PART_LAYER_PADLOCK_ICON));
+  if (layer->isEditable() && !layer->isEditableHierarchy())
+  {
+    g->fillRect(gfx::rgba(0, 0, 0, 96), gfx::Rect(bounds).shrink(1 * s));
+  }
 
   // Draw the continuous flag.
   bounds = getPartBounds(Hit(PART_LAYER_CONTINUOUS_ICON, layerIdx));
@@ -1467,35 +1570,94 @@ void Timeline::drawLayer(ui::Graphics* g, LayerIndex layerIdx)
 
   // Get the layer's name bounds.
   bounds = getPartBounds(Hit(PART_LAYER_TEXT, layerIdx));
+  const bool hoverText = hotlayer && (m_hot.part == PART_LAYER_TEXT || m_hot.part == PART_LAYER_DISCLOSURE);
+  const bool clickText = clklayer && (m_clk.part == PART_LAYER_TEXT || m_clk.part == PART_LAYER_DISCLOSURE);
 
-  // Draw layer name.
+  // Draw layer cell background (plus optional user-defined custom color).
+  drawPart(g, bounds, nullptr, styles.timelineLayer(), is_active, hoverText, clickText);
+
   doc::color_t layerColor = layer->userData().color();
   if (doc::rgba_geta(layerColor) > 0)
   {
-    drawPart(g, bounds, nullptr, styles.timelineLayer(), is_active, (hotlayer && m_hot.part == PART_LAYER_TEXT),
-             (clklayer && m_clk.part == PART_LAYER_TEXT));
-
-    // Fill with an user-defined custom color.
     auto b2 = bounds;
-    b2.shrink(1 * guiscale()).inflate(1 * guiscale());
+    b2.shrink(1 * s).inflate(1 * s);
     g->fillRect(gfx::rgba(doc::rgba_getr(layerColor), doc::rgba_getg(layerColor), doc::rgba_getb(layerColor),
                           doc::rgba_geta(layerColor)),
                 b2);
-
-    drawPart(g, bounds, layer->name().c_str(), styles.timelineLayerTextOnly(), is_active,
-             (hotlayer && m_hot.part == PART_LAYER_TEXT), (clklayer && m_clk.part == PART_LAYER_TEXT));
   }
-  else
+
+  const int depth = layer->ancestorDepth();
+  const int indentStep = 7 * s;
+  const gfx::Color textColor =
+      is_active ? skinTheme()->colors.timelineClickedText() : skinTheme()->colors.timelineNormalText();
+  const gfx::Color guideColor = gfx::rgba(gfx::getr(textColor), gfx::getg(textColor), gfx::getb(textColor), 76);
+
+  // Draw subtle tree guide lines for nested descendants.
+  for (int d = 0; d < depth; ++d)
   {
-    drawPart(g, bounds, layer->name().c_str(), styles.timelineLayer(), is_active,
-             (hotlayer && m_hot.part == PART_LAYER_TEXT), (clklayer && m_clk.part == PART_LAYER_TEXT));
+    const int gx = bounds.x + d * indentStep + 3 * s;
+    g->fillRect(guideColor, gfx::Rect(gx, bounds.y, s, bounds.h));
+    if (d == depth - 1)
+    {
+      g->fillRect(guideColor, gfx::Rect(gx, bounds.y + bounds.h / 2, 3 * s, s));
+    }
+  }
+
+  int textShift = depth * indentStep;
+  if (layer->isFolder())
+  {
+    const gfx::Rect discBounds = getPartBounds(Hit(PART_LAYER_DISCLOSURE, layerIdx));
+    const bool hotDisc = (hotlayer && m_hot.part == PART_LAYER_DISCLOSURE);
+    const gfx::Color chevronColor =
+        hotDisc ? gfx::rgba(255, 255, 255, 245)
+                : gfx::rgba(gfx::getr(textColor), gfx::getg(textColor), gfx::getb(textColor), 220);
+
+    const int cx = discBounds.x + 2 * s;
+    const int cy = discBounds.y + (discBounds.h - 5 * s) / 2;
+    if (layer->isCollapsed())
+    {
+      // Right-pointing pixel triangle (▸)
+      g->fillRect(chevronColor, gfx::Rect(cx + 1 * s, cy + 0 * s, 1 * s, 5 * s));
+      g->fillRect(chevronColor, gfx::Rect(cx + 2 * s, cy + 1 * s, 1 * s, 3 * s));
+      g->fillRect(chevronColor, gfx::Rect(cx + 3 * s, cy + 2 * s, 1 * s, 1 * s));
+    }
+    else
+    {
+      // Down-pointing pixel triangle (▾)
+      g->fillRect(chevronColor, gfx::Rect(cx + 0 * s, cy + 1 * s, 5 * s, 1 * s));
+      g->fillRect(chevronColor, gfx::Rect(cx + 1 * s, cy + 2 * s, 3 * s, 1 * s));
+      g->fillRect(chevronColor, gfx::Rect(cx + 2 * s, cy + 3 * s, 1 * s, 1 * s));
+    }
+
+    // Crisp pixel-art folder icon next to disclosure triangle.
+    const int fx = discBounds.x + discBounds.w;
+    const int fy = bounds.y + (bounds.h - 6 * s) / 2;
+    const gfx::Color folderFill =
+        gfx::rgba(gfx::getr(textColor), gfx::getg(textColor), gfx::getb(textColor), layer->isCollapsed() ? 185 : 140);
+    g->fillRect(folderFill, gfx::Rect(fx, fy, 3 * s, 1 * s));
+    g->fillRect(folderFill, gfx::Rect(fx, fy + 1 * s, 7 * s, 5 * s));
+    if (!layer->isCollapsed())
+    {
+      g->fillRect(gfx::rgba(255, 255, 255, 64), gfx::Rect(fx + 1 * s, fy + 2 * s, 5 * s, 1 * s));
+    }
+
+    textShift += discBounds.w + 8 * s;
+  }
+  else if (depth > 0)
+  {
+    textShift += 2 * s;
+  }
+
+  gfx::Rect labelBounds(bounds.x + textShift, bounds.y, MAX(0, bounds.w - textShift), bounds.h);
+  if (labelBounds.w > 0)
+  {
+    drawPart(g, labelBounds, layer->name().c_str(), styles.timelineLayerTextOnly(), is_active, hoverText, clickText);
   }
 
   if (layer->isBackground())
   {
-    int s = ui::guiscale();
-    g->fillRect(is_active ? skinTheme()->colors.timelineClickedText() : skinTheme()->colors.timelineNormalText(),
-                gfx::Rect(bounds.x + 4 * s, bounds.y + bounds.h - 2 * s, font()->textLength(layer->name().c_str()), s));
+    g->fillRect(textColor, gfx::Rect(labelBounds.x + 4 * s, bounds.y + bounds.h - 2 * s,
+                                     font()->textLength(layer->name().c_str()), s));
   }
 
   // If this layer wasn't clicked but there are another layer clicked,
@@ -1505,6 +1667,34 @@ void Timeline::drawLayer(ui::Graphics* g, LayerIndex layerIdx)
   {
     // TODO this should be skinneable
     g->fillRect(skinTheme()->colors.timelineActive(), gfx::Rect(bounds.x, bounds.y, bounds.w, 2));
+  }
+}
+
+void Timeline::drawFolderCel(ui::Graphics* g, LayerIndex layerIndex, frame_t frame, bool hasChildCel)
+{
+  SkinTheme::Styles& styles = skinTheme()->styles;
+  Layer* layer = m_layers[layerIndex];
+  bool is_hover = (m_hot.part == PART_CEL && m_hot.layer == layerIndex && m_hot.frame == frame);
+  bool is_active = (isLayerActive(layerIndex) || isFrameActive(frame));
+  gfx::Rect bounds = getPartBounds(Hit(PART_CEL, layerIndex, frame));
+  IntersectClip clip(g, bounds);
+  if (!clip)
+    return;
+
+  if (layer == m_layer && frame == m_frame)
+    drawPart(g, bounds, nullptr, styles.timelineSelectedCel(), false, false, true);
+  else
+    drawPart(g, bounds, nullptr, styles.timelineBox(), is_active, is_hover);
+
+  if (hasChildCel)
+  {
+    const int s = ui::guiscale();
+    const gfx::Color textColor =
+        is_active ? skinTheme()->colors.timelineClickedText() : skinTheme()->colors.timelineNormalText();
+    const gfx::Color barColor = gfx::rgba(gfx::getr(textColor), gfx::getg(textColor), gfx::getb(textColor), 108);
+    const int barW = MAX(2 * s, bounds.w - 4 * s);
+    const int barH = 2 * s;
+    g->fillRect(barColor, gfx::Rect(bounds.x + (bounds.w - barW) / 2, bounds.y + (bounds.h - barH) / 2, barW, barH));
   }
 }
 
@@ -1913,6 +2103,18 @@ gfx::Rect Timeline::getPartBounds(const Hit& hit) const
     }
     break;
 
+  case PART_LAYER_DISCLOSURE:
+    if (validLayer(hit.layer) && m_layers[hit.layer]->isFolder())
+    {
+      const int s = ui::guiscale();
+      const int depth = m_layers[hit.layer]->ancestorDepth();
+      const int x = FRMSIZE * 3 + depth * 7 * s;
+      const int w = MIN(9 * s, MAX(0, m_separator_x - x));
+      return gfx::Rect(bounds.x + x, bounds.y + y + HDRSIZE + LAYSIZE * (lastLayer() - hit.layer) - viewScroll().y, w,
+                       LAYSIZE);
+    }
+    break;
+
   case PART_LAYER_TEXT:
     if (validLayer(hit.layer))
     {
@@ -1999,17 +2201,8 @@ void Timeline::regenerateLayers()
   ASSERT(m_document != nullptr);
   ASSERT(m_sprite != nullptr);
 
-  size_t nlayers = m_sprite->countLayers();
-  if (m_layers.size() != nlayers)
-  {
-    if (nlayers > 0)
-      m_layers.resize(nlayers, nullptr);
-    else
-      m_layers.clear();
-  }
-
-  for (size_t c = 0; c < nlayers; c++)
-    m_layers[c] = m_sprite->indexToLayer(LayerIndex(c));
+  m_layers.clear();
+  m_sprite->allBrowsableLayers(m_layers);
 
   updateScrollBars();
 }
@@ -2132,6 +2325,9 @@ Timeline::Hit Timeline::hitTest(ui::Message* msg, const gfx::Point& mousePos)
           hit.part = PART_LAYER_PADLOCK_ICON;
         else if (getPartBounds(Hit(PART_LAYER_CONTINUOUS_ICON, hit.layer)).contains(mousePos))
           hit.part = PART_LAYER_CONTINUOUS_ICON;
+        else if (validLayer(hit.layer) && m_layers[hit.layer]->isFolder() &&
+                 getPartBounds(Hit(PART_LAYER_DISCLOSURE, hit.layer)).contains(mousePos))
+          hit.part = PART_LAYER_DISCLOSURE;
         else if (getPartBounds(Hit(PART_LAYER_TEXT, hit.layer)).contains(mousePos))
           hit.part = PART_LAYER_TEXT;
         else
@@ -2284,11 +2480,22 @@ void Timeline::updateStatusBar(ui::Message* msg)
       return;
     }
 
+    case PART_LAYER_DISCLOSURE:
+      if (layer != nullptr && layer->isFolder())
+      {
+        sb->setStatusText(0, "Group '%s' [%s] (click to %s)", layer->name().c_str(),
+                          layer->isCollapsed() ? "collapsed" : "expanded",
+                          layer->isCollapsed() ? "expand" : "collapse");
+        return;
+      }
+      break;
+
     case PART_LAYER_TEXT:
       if (layer != nullptr)
       {
-        sb->setStatusText(0, "Layer '%s' [%s%s]", layer->name().c_str(), layer->isVisible() ? "visible" : "hidden",
-                          layer->isEditable() ? "" : " locked");
+        sb->setStatusText(0, "%s '%s' [%s%s]", layer->isFolder() ? "Group" : "Layer", layer->name().c_str(),
+                          layer->isVisibleHierarchy() ? "visible" : "hidden",
+                          layer->isEditableHierarchy() ? "" : " locked");
         return;
       }
       break;
@@ -2393,7 +2600,7 @@ void Timeline::showCel(LayerIndex layer, frame_t frame)
 
 void Timeline::showCurrentCel()
 {
-  LayerIndex layer = getLayerIndex(m_layer);
+  LayerIndex layer = findNearestRowIndex(m_layer);
   if (layer >= firstLayer())
     showCel(layer, m_frame);
 }
@@ -2487,17 +2694,75 @@ LayerIndex Timeline::getLayerIndex(const Layer* layer) const
 {
   for (int i = 0; i < (int)m_layers.size(); i++)
     if (m_layers[i] == layer)
-    {
-      ASSERT(m_sprite->layerToIndex(layer) == LayerIndex(i));
       return LayerIndex(i);
-    }
 
   return LayerIndex::NoLayer;
 }
 
+LayerIndex Timeline::findNearestRowIndex(const Layer* layer) const
+{
+  LayerIndex idx = getLayerIndex(layer);
+  if (idx != LayerIndex::NoLayer || !layer || !m_sprite)
+    return idx;
+
+  for (const LayerFolder* p = layer->parent(); p && p != m_sprite->folder(); p = p->parent())
+  {
+    idx = getLayerIndex(p);
+    if (idx != LayerIndex::NoLayer)
+      return idx;
+  }
+  return LayerIndex::NoLayer;
+}
+
+Timeline::Range Timeline::toSpriteRange(const Range& rowRange) const
+{
+  if (!m_sprite || !rowRange.enabled() || m_layers.empty())
+    return rowRange;
+
+  const int b = MID(0, int(rowRange.layerBegin()), int(m_layers.size()) - 1);
+  const int e = MID(0, int(rowRange.layerEnd()), int(m_layers.size()) - 1);
+  const Layer* beginLayer = m_layers[b];
+  const Layer* endLayer = m_layers[e];
+
+  if (beginLayer->isFolder() && beginLayer->isCollapsed())
+  {
+    beginLayer = static_cast<const LayerFolder*>(beginLayer)->getFirstDescendant();
+  }
+
+  LayerIndex sprBegin = m_sprite->layerToIndex(beginLayer);
+  LayerIndex sprEnd = m_sprite->layerToIndex(endLayer);
+  if (sprBegin == LayerIndex::NoLayer || sprEnd == LayerIndex::NoLayer)
+    return rowRange;
+
+  Range res = rowRange;
+  res.startRange(sprBegin, rowRange.frameBegin(), rowRange.type());
+  res.endRange(sprEnd, rowRange.frameEnd());
+  return res;
+}
+
+Timeline::Range Timeline::toRowRange(const Range& spriteRange) const
+{
+  if (!m_sprite || !spriteRange.enabled() || m_layers.empty())
+    return spriteRange;
+
+  const Layer* beginLayer = m_sprite->indexToLayer(spriteRange.layerBegin());
+  const Layer* endLayer = m_sprite->indexToLayer(spriteRange.layerEnd());
+  LayerIndex rowBegin = findNearestRowIndex(beginLayer);
+  LayerIndex rowEnd = findNearestRowIndex(endLayer);
+  if (rowBegin == LayerIndex::NoLayer)
+    rowBegin = firstLayer();
+  if (rowEnd == LayerIndex::NoLayer)
+    rowEnd = lastLayer();
+
+  Range res = spriteRange;
+  res.startRange(rowBegin, spriteRange.frameBegin(), spriteRange.type());
+  res.endRange(rowEnd, spriteRange.frameEnd());
+  return res;
+}
+
 bool Timeline::isLayerActive(LayerIndex layerIndex) const
 {
-  if (layerIndex == getLayerIndex(m_layer))
+  if (layerIndex == findNearestRowIndex(m_layer))
     return true;
   else
     return m_range.inRange(layerIndex);
@@ -2533,10 +2798,12 @@ void Timeline::dropRange(DropOp op)
 
   try
   {
+    const Range srcSprRange = toSpriteRange(m_range);
+    const Range dstSprRange = toSpriteRange(m_dropRange);
     if (copy)
-      newFromRange = copy_range(m_document, m_range, m_dropRange, place);
+      newFromRange = copy_range(m_document, srcSprRange, dstSprRange, place);
     else
-      newFromRange = move_range(m_document, m_range, m_dropRange, place);
+      newFromRange = move_range(m_document, srcSprRange, dstSprRange, place);
 
     // If we drop a cel in the same frame (but in another layer),
     // document views are not updated, so we are forcing the updating of
@@ -2620,7 +2887,9 @@ void Timeline::updateDropRange(const gfx::Point& pt)
       frameEnd = frame + m_range.frames() - 1;
     }
 
-    LayerIndex layerIdx = getLayerIndex(m_layer);
+    LayerIndex layerIdx = findNearestRowIndex(m_layer);
+    if (!validLayer(layerIdx))
+      layerIdx = firstLayer();
     m_dropRange.startRange(layerIdx, frame, m_range.type());
     m_dropRange.endRange(layerIdx, frameEnd);
     break;
@@ -2758,7 +3027,7 @@ bool Timeline::onCopy(Context* ctx)
     const ContextReader reader(ctx);
     if (reader.document())
     {
-      clipboard::copy_range(reader, m_range);
+      clipboard::copy_range(reader, range());
       return true;
     }
   }

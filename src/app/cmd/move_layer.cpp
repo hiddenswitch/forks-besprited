@@ -22,24 +22,62 @@ namespace app::cmd
 using namespace doc;
 
 MoveLayer::MoveLayer(const Layer* layer, const Layer* afterThis)
+  : MoveLayer(layer, afterThis ? afterThis->parent() : layer->parent(), afterThis)
+{
+}
+
+MoveLayer::MoveLayer(const Layer* layer, const LayerFolder* newParent, const Layer* afterThis)
   : m_layer(layer)
+  , m_oldParent(layer->parent())
   , m_oldAfterThis(layer->getPrevious())
+  , m_newParent(newParent ? newParent : layer->parent())
   , m_newAfterThis(afterThis)
 {
 }
 
+void MoveLayer::move(LayerFolder* targetParent, Layer* afterThis)
+{
+  Layer* layer = m_layer.layer();
+  if (!layer || !targetParent)
+    return;
+
+  // Invariants: Background layer stays in root, and a folder cannot move into itself or its own descendant.
+  if (layer->isBackground() && targetParent != layer->sprite()->folder())
+    targetParent = layer->sprite()->folder();
+  if (layer == targetParent || targetParent->hasAncestor(layer))
+    return;
+  if (afterThis && afterThis->parent() != targetParent)
+    afterThis = nullptr;
+  if (afterThis == layer)
+    afterThis = layer->getPrevious();
+
+  LayerFolder* curParent = layer->parent();
+  if (curParent == targetParent)
+  {
+    curParent->stackLayer(layer, afterThis);
+    curParent->incrementVersion();
+  }
+  else
+  {
+    if (curParent)
+    {
+      curParent->removeLayer(layer);
+      curParent->incrementVersion();
+    }
+    targetParent->addLayer(layer);
+    targetParent->stackLayer(layer, afterThis);
+    targetParent->incrementVersion();
+  }
+}
+
 void MoveLayer::onExecute()
 {
-  m_layer.layer()->parent()->stackLayer(m_layer.layer(), m_newAfterThis.layer());
-
-  m_layer.layer()->parent()->incrementVersion();
+  move(static_cast<LayerFolder*>(m_newParent.layer()), m_newAfterThis.layer());
 }
 
 void MoveLayer::onUndo()
 {
-  m_layer.layer()->parent()->stackLayer(m_layer.layer(), m_oldAfterThis.layer());
-
-  m_layer.layer()->parent()->incrementVersion();
+  move(static_cast<LayerFolder*>(m_oldParent.layer()), m_oldAfterThis.layer());
 }
 
 void MoveLayer::onFireNotifications()

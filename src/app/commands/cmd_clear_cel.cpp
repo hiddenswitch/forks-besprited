@@ -69,7 +69,7 @@ void ClearCelCommand::onExecute(Context* context)
         {
           if (layerImage->cel(frame))
           {
-            if (layerImage->isEditable())
+            if (layerImage->isEditableHierarchy())
               document->getApi(transaction).clearCel(layerImage, frame);
             else
               nonEditableLayers = true;
@@ -79,7 +79,7 @@ void ClearCelCommand::onExecute(Context* context)
     }
     else if (writer.cel())
     {
-      if (writer.layer()->isEditable())
+      if (writer.layer()->isEditableHierarchy())
         document->getApi(transaction).clearCel(writer.cel());
       else
         nonEditableLayers = true;

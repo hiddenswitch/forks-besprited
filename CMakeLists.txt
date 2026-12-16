@@ -200,8 +200,12 @@ find_path(WEBP_INCLUDE_DIR webp/mux.h REQUIRED)
 find_library(WEBP_LIBRARY NAMES webp libwebp REQUIRED)
 find_library(WEBPMUX_LIBRARY NAMES webpmux libwebpmux REQUIRED)
 find_library(WEBPDEMUX_LIBRARY NAMES webpdemux libwebpdemux REQUIRED)
+find_library(SHARPYUV_LIBRARY NAMES sharpyuv libsharpyuv)
 include_directories(${WEBP_INCLUDE_DIR})
 set(WEBP_LIBRARIES ${WEBPMUX_LIBRARY} ${WEBPDEMUX_LIBRARY} ${WEBP_LIBRARY})
+if(SHARPYUV_LIBRARY)
+  list(APPEND WEBP_LIBRARIES ${SHARPYUV_LIBRARY})
+endif()
 
 # pixman
 find_library(PIXMAN_LIBRARY NAMES pixman pixman-1)
@@ -231,17 +235,19 @@ include_directories(${DELTA_DIR})
 set(PLATFORM_LIBS)
 
 # SDL3 backend
-# SDL3 ships proper CMake config packages (imported SDL3::SDL3 and
-# SDL3_image::SDL3_image targets), so no custom Find module is needed.
-# 3.2.12 added SDL_MouseWheelEvent::integer_x/y, used by she/sdl3.
-find_package(SDL3 3.2.12 CONFIG REQUIRED)
-# IMG_SavePNG_IO() is available since SDL3_image 3.0.0, i.e. its first
-# release, but pin it explicitly since we rely on it (see #264).
-find_package(SDL3_image 3.0 CONFIG REQUIRED)
+if(NOT GEN_ONLY)
+  # SDL3 ships proper CMake config packages (imported SDL3::SDL3 and
+  # SDL3_image::SDL3_image targets), so no custom Find module is needed.
+  # 3.2.12 added SDL_MouseWheelEvent::integer_x/y, used by she/sdl3.
+  find_package(SDL3 3.2.12 CONFIG REQUIRED)
+  # IMG_SavePNG_IO() is available since SDL3_image 3.0.0, i.e. its first
+  # release, but pin it explicitly since we rely on it (see #264).
+  find_package(SDL3_image 3.0 CONFIG REQUIRED)
+endif()
 
 # -- Unix --
 
-if(UNIX AND NOT APPLE AND NOT BEOS AND NOT GEN_ONLY)
+if(UNIX AND NOT APPLE AND NOT BEOS AND NOT GEN_ONLY AND NOT EMSCRIPTEN)
   # Pthreads
   find_package(Threads REQUIRED)
   list(APPEND PLATFORM_LIBS m ${CMAKE_THREAD_LIBS_INIT})

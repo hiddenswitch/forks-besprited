@@ -323,17 +323,12 @@ TEST(AseFormat, ModeratelyLargeImageRoundTripsWithoutCorruption)
   delete loaded;
 }
 
-TEST(AseFormat, LayerGroupsAreFlattenedToTopLevelLayersOnLoad)
+TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
 {
-  // Besprited doesn't support layer groups, so on load (AseFormat::onPostLoad)
-  // any group must be flattened into top-level image layers, preserving both
-  // the original stacking order (Timeline::onPaint indexes m_layers assuming
-  // a flat list built from Sprite::indexToLayer, which must agree with
-  // Sprite::countLayers once groups are gone) and each layer's pixels.
-  //
-  // Stack (bottom to top): Base, G1{ A, B, G2{ C } }, Top - the "Top" layer
-  // after a 2-level-deep group in particular exercises the child_level
-  // ascend-by-more-than-one-level fix in ase_file_read_layer_chunk.
+  // Stack (bottom to top): Base, G1{ A, B, G2{ C } }, Top.
+  // Verifies native LayerFolder preservation, pre-order .ase Cel layer_index
+  // decoupling from post-order Sprite::LayerIndex, Collapsed (32) and Visible/Editable
+  // flags, UserData on folders, and rawAseOpacity=0 pass-through preservation.
   std::unique_ptr<she::System> sys(she::create_system());
 
   app::Context ctx;
@@ -342,6 +337,7 @@ TEST(AseFormat, LayerGroupsAreFlattenedToTopLevelLayersOnLoad)
   doc->setFilename("ase_layer_groups_test.ase");
 
   doc::Sprite* sprite = doc->sprite();
+  sprite->setAseHeaderFlags(1 | 4); // Layer UUIDs enabled, Group opacity flag (0x2) unset
   doc::LayerFolder* root = sprite->folder();
 
   doc::Layer* base = root->getFirstLayer();
@@ -351,11 +347,17 @@ TEST(AseFormat, LayerGroupsAreFlattenedToTopLevelLayersOnLoad)
 
   auto* g1 = new doc::LayerFolder(sprite);
   g1->setName("G1");
+  g1->setCollapsed(true);
+  g1->setRawAseOpacity(0); // Riviera pattern: op=0 when header flag 0x2 is unset
+  g1->userData().setText("group-note");
+  doc::Layer::Uuid expectedUuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  g1->setUuid(expectedUuid);
   addImageLayer(sprite, g1, "A", doc::rgba(20, 20, 20, 255));
   addImageLayer(sprite, g1, "B", doc::rgba(30, 30, 30, 255));
 
   auto* g2 = new doc::LayerFolder(sprite);
   g2->setName("G2");
+  g2->setVisible(false);
   addImageLayer(sprite, g2, "C", doc::rgba(40, 40, 40, 255));
   g1->addLayer(g2);
 
@@ -369,30 +371,51 @@ TEST(AseFormat, LayerGroupsAreFlattenedToTopLevelLayersOnLoad)
   app::Document* loaded = load_document(&ctx, "ase_layer_groups_test.ase");
   ASSERT_NE(nullptr, loaded);
 
-  doc::LayerFolder* loadedRoot = loaded->sprite()->folder();
-  EXPECT_FALSE(hasAnyFolder(loadedRoot)) << "no group should survive AseFormat::onPostLoad's flattening";
+  doc::Sprite* loadedSpr = loaded->sprite();
+  doc::LayerFolder* loadedRoot = loadedSpr->folder();
+  EXPECT_TRUE(hasAnyFolder(loadedRoot));
+  ASSERT_EQ(3, loadedRoot->getLayersCount());
+  EXPECT_EQ(doc::LayerIndex(7), loadedSpr->countLayers());
+  EXPECT_FALSE(loadedSpr->hasGroupOpacityFlag());
+  EXPECT_TRUE(loadedSpr->hasLayerUuidFlag());
 
-  ASSERT_EQ(5, loadedRoot->getLayersCount());
+  std::vector<doc::Layer*> rootChildren(loadedRoot->getLayerBegin(), loadedRoot->getLayerEnd());
+  ASSERT_TRUE(rootChildren[0]->isImage());
+  EXPECT_EQ("Base", rootChildren[0]->name());
+  EXPECT_EQ(doc::rgba(10, 10, 10, 255), doc::get_pixel(rootChildren[0]->cel(doc::frame_t(0))->image(), 0, 0));
 
-  std::vector<doc::Layer*> layers(loadedRoot->getLayerBegin(), loadedRoot->getLayerEnd());
-  const char* expectedNames[] = {"Base", "G1-A", "G1-B", "G1-G2-C", "Top"};
-  const doc::color_t expectedColors[] = {doc::rgba(10, 10, 10, 255), doc::rgba(20, 20, 20, 255),
-                                         doc::rgba(30, 30, 30, 255), doc::rgba(40, 40, 40, 255),
-                                         doc::rgba(50, 50, 50, 255)};
+  ASSERT_TRUE(rootChildren[1]->isFolder());
+  auto* loadedG1 = static_cast<doc::LayerFolder*>(rootChildren[1]);
+  EXPECT_EQ("G1", loadedG1->name());
+  EXPECT_TRUE(loadedG1->isCollapsed());
+  EXPECT_EQ(255, loadedG1->opacity());
+  EXPECT_EQ(0, loadedG1->rawAseOpacity());
+  EXPECT_EQ("group-note", loadedG1->userData().text());
+  EXPECT_TRUE(loadedG1->hasUuid());
+  EXPECT_EQ(expectedUuid, loadedG1->uuid());
 
-  for (int i = 0; i < 5; ++i)
-  {
-    SCOPED_TRACE(i);
-    ASSERT_TRUE(layers[i]->isImage());
-    EXPECT_EQ(expectedNames[i], layers[i]->name());
-    EXPECT_EQ(expectedColors[i], doc::get_pixel(layers[i]->cel(doc::frame_t(0))->image(), 0, 0));
+  std::vector<doc::Layer*> g1Children(loadedG1->getLayerBegin(), loadedG1->getLayerEnd());
+  ASSERT_EQ(3u, g1Children.size());
+  EXPECT_EQ("A", g1Children[0]->name());
+  EXPECT_EQ(doc::rgba(20, 20, 20, 255), doc::get_pixel(g1Children[0]->cel(doc::frame_t(0))->image(), 0, 0));
+  EXPECT_EQ("B", g1Children[1]->name());
+  EXPECT_EQ(doc::rgba(30, 30, 30, 255), doc::get_pixel(g1Children[1]->cel(doc::frame_t(0))->image(), 0, 0));
 
-    // The flat stacking order the timeline depends on: indexToLayer's
-    // depth-first walk must agree with the root's own child order once
-    // there are no more nested groups.
-    EXPECT_EQ(layers[i], loaded->sprite()->indexToLayer(doc::LayerIndex(i)));
-  }
-  EXPECT_EQ(doc::LayerIndex(5), loaded->sprite()->countLayers());
+  ASSERT_TRUE(g1Children[2]->isFolder());
+  auto* loadedG2 = static_cast<doc::LayerFolder*>(g1Children[2]);
+  EXPECT_EQ("G2", loadedG2->name());
+  EXPECT_FALSE(loadedG2->isVisible());
+
+  doc::Layer* loadedC = loadedSpr->findLayerByPath("G1/G2/C");
+  ASSERT_NE(nullptr, loadedC);
+  ASSERT_TRUE(loadedC->isImage());
+  EXPECT_TRUE(loadedC->isVisible());
+  EXPECT_FALSE(loadedC->isVisibleHierarchy());
+  EXPECT_EQ(doc::rgba(40, 40, 40, 255), doc::get_pixel(loadedC->cel(doc::frame_t(0))->image(), 0, 0));
+
+  ASSERT_TRUE(rootChildren[2]->isImage());
+  EXPECT_EQ("Top", rootChildren[2]->name());
+  EXPECT_EQ(doc::rgba(50, 50, 50, 255), doc::get_pixel(rootChildren[2]->cel(doc::frame_t(0))->image(), 0, 0));
 
   loaded->close();
   delete loaded;
@@ -483,13 +506,18 @@ TEST(AseFormat, DeeplyNestedGroupDropIsReparentedToRootNotCrashing)
   ASSERT_NE(nullptr, loaded);
 
   doc::LayerFolder* loadedRoot = loaded->sprite()->folder();
-  EXPECT_FALSE(hasAnyFolder(loadedRoot));
+  EXPECT_TRUE(hasAnyFolder(loadedRoot));
   ASSERT_EQ(3, loadedRoot->getLayersCount());
 
   std::vector<doc::Layer*> layers(loadedRoot->getLayerBegin(), loadedRoot->getLayerEnd());
   EXPECT_EQ("Base", layers[0]->name());
-  EXPECT_EQ("G1-G2-G3-X", layers[1]->name());
+  EXPECT_TRUE(layers[1]->isFolder());
+  EXPECT_EQ("G1", layers[1]->name());
+  doc::Layer* leafX = loaded->sprite()->findLayerByPath("G1/G2/G3/X");
+  ASSERT_NE(nullptr, leafX);
+  EXPECT_EQ(doc::rgba(2, 2, 2, 255), doc::get_pixel(leafX->cel(doc::frame_t(0))->image(), 0, 0));
   EXPECT_EQ("Y", layers[2]->name());
+  EXPECT_EQ(doc::rgba(3, 3, 3, 255), doc::get_pixel(layers[2]->cel(doc::frame_t(0))->image(), 0, 0));
 
   loaded->close();
   delete loaded;

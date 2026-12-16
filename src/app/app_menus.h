@@ -59,6 +59,7 @@ public:
   Menu* getCelPopupMenu() { return getById("cel_popup"); }
   Menu* getCelMovementPopupMenu() { return getById("cel_movement_popup"); }
   Menu* getFrameTagPopupMenu() { return getById("frame_tag_popup"); }
+  Menu* getSelectionPopupMenu() { return getById("selection_popup"); }
   Menu* getPalettePopupMenu() { return getById("palette_popup"); }
   Menu* getInkPopupMenu() { return getById("ink_popup"); }
 

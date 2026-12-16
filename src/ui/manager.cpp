@@ -285,7 +285,7 @@ void Manager::generateMessagesFromSheEvents()
   she::Event lastMouseMoveEvent;
   she::Event pendingMove;
 
-  // Only the newest of consecutive mouse moves is handled.
+  // Hover only needs the last position. A drag needs the complete path.
   auto flushPendingMove = [&]
   {
     if (pendingMove.type() == she::Event::None)
@@ -372,6 +372,9 @@ void Manager::generateMessagesFromSheEvents()
     case she::Event::MouseMove:
     {
       pendingMove = sheEvent;
+      Widget* target = (capture_widget ? capture_widget : mouse_widget);
+      if (m_mouseButtons != kButtonNone && target && target->requireEveryMouseMove())
+        flushPendingMove();
       lastMouseMoveEvent = sheEvent;
       break;
     }
@@ -1003,7 +1006,13 @@ void Manager::_openWindow(Window* window)
   // Free all widgets of special states.
   if (window->isWantFocus())
   {
+    Widget* prevCapture = capture_widget;
     freeCapture();
+    if (prevCapture && prevCapture != window)
+    {
+      Message loseMsg(kMouseCaptureLostMessage);
+      prevCapture->sendMessage(&loseMsg);
+    }
     freeMouse();
     freeFocus();
   }

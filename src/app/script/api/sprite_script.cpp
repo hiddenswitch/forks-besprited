@@ -100,6 +100,22 @@ public:
       return JSON::makeNative(script_api::wrap(layer));
     };
 
+    clazz.addMethod("findLayer") = [](SpriteSite&, const std::string& pathOrName) -> JSON::Value
+    {
+      auto* layer = activeSprite()->findLayerByPath(pathOrName);
+      return JSON::makeNative(script_api::wrap(layer));
+    };
+
+    clazz.addMethod("newGroup") = [](SpriteSite&, const std::string& name) -> JSON::Value
+    {
+      auto* doc = activeDocument();
+      auto* spr = activeSprite();
+      app::Transaction tx(app::UIContext::instance(), "Script Execution", app::ModifyDocument);
+      auto* group = doc->getApi(tx).newLayerFolder(spr, name.empty() ? "Group" : name);
+      tx.commit();
+      return JSON::makeNative(script_api::wrap(static_cast<doc::Layer*>(group)));
+    };
+
     // In the proxy model each mutation commits its own transaction, so there
     // is no persistent transaction to commit here. Kept as a no-op for
     // backward compatibility with the old API.

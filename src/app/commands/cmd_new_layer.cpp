@@ -119,10 +119,21 @@ void NewLayerCommand::onExecute(Context* context)
     DocumentApi api = document->getApi(transaction);
     layer = api.newLayer(sprite, name);
 
-    // If "top" parameter is false, create the layer above the active
-    // one.
+    // If "top" parameter is false, create the layer above the active one
+    // (or inside the active group if a group is selected).
     if (activeLayer && !m_top)
-      api.restackLayerAfter(layer, activeLayer);
+    {
+      if (activeLayer->isFolder())
+      {
+        auto* folder = static_cast<LayerFolder*>(activeLayer);
+        folder->setCollapsed(false);
+        api.restackLayerAfter(layer, folder, folder->getLastLayer());
+      }
+      else
+      {
+        api.restackLayerAfter(layer, activeLayer->parent(), activeLayer);
+      }
+    }
 
     transaction.commit();
   }

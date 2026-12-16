@@ -15,6 +15,7 @@
 #include "base/string.h"
 #include "evalmath/evalmath.h"
 #include "she/clipboard.h"
+#include "she/display.h"
 #include "she/font.h"
 #include "she/keys.h"
 #include "she/system.h"

@@ -1,0 +1,636 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * 120 Hz (8.33 ms/frame) 5K HiDPI (5004x2642) Cursor & Freehand Ink Latency Benchmark
+ * on a private scratch copy of grouped Riviera revision 47 (1280x720, 66 layers).
+ *
+ * Profiles separately:
+ *   1. cursorIdle         - 120 Hz pointer hover -> visible cursor commit
+ *   2. cursorUnderMcpLoad - 120 Hz pointer hover -> visible cursor commit during concurrent MCP captures & saves
+ *   3. inkIdle            - 120 Hz freehand Pencil drag -> visible WebGL ink present
+ *   4. inkUnderMcpLoad    - 120 Hz freehand Pencil drag -> visible WebGL ink present during concurrent MCP captures & saves
+ *
+ * Reports p50 (median), p95, max, mean (ms), 120 Hz missed frames (> 8.333 ms or coalesced/skipped presents),
+ * WebGL renderer string, and exact backing dimensions (5004x2642).
+ */
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const extraModules = path.resolve(
+  process.env.BESPRITED_MCP_DIR
+    ? path.join(process.env.BESPRITED_MCP_DIR, "node_modules")
+    : path.resolve(__dirname, "../../../besprited-mcp/node_modules")
+);
+if (fs.existsSync(extraModules) && !module.paths.includes(extraModules)) {
+  module.paths.push(extraModules);
+}
+
+const { chromium } = require("playwright-core");
+
+const webDir = path.resolve(
+  process.argv[2] || path.resolve(__dirname, "../../../.build-cache/build/web/bin")
+);
+const fixtureSource = path.resolve(
+  process.argv[3] ||
+    path.resolve(__dirname, "../../../scratch/riviera-r47-bench/riviera-47-soft-copy.aseprite")
+);
+const outJsonPath = process.argv[4] ? path.resolve(process.argv[4]) : "";
+const useHardwareGl = process.env.BENCH_SWIFTSHADER !== "1";
+const chromeExecutable =
+  process.env.CHROMIUM || (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined);
+
+const TARGET_BACKING_W = 5004;
+const TARGET_BACKING_H = 2642;
+const TARGET_DPR = 2;
+const TARGET_CSS_W = TARGET_BACKING_W / TARGET_DPR; // 2502
+const TARGET_CSS_H = TARGET_BACKING_H / TARGET_DPR; // 1321
+const FRAME_BUDGET_120HZ_MS = 1000 / 120; // 8.3333 ms
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((p / 100) * sorted.length)));
+  return Number(sorted[idx].toFixed(2));
+}
+
+function summarizeLatency(samples, totalDispatched) {
+  const latencies = samples.map((s) => s.latencyMs);
+  const sorted = [...latencies].sort((a, b) => a - b);
+  const mean = sorted.length ? sorted.reduce((a, b) => a + b, 0) / sorted.length : 0;
+  const overBudget = latencies.filter((v) => v > FRAME_BUDGET_120HZ_MS).length;
+  const overTwoFrames = latencies.filter((v) => v > FRAME_BUDGET_120HZ_MS * 2).length;
+  const unpresented = Math.max(0, totalDispatched - samples.length);
+  // A 120 Hz frame is missed if an input sample either took > 8.333 ms to become visible
+  // or shared a delayed batch/never received its own timely visible update.
+  const uniquePresentIds = new Set(samples.map((s) => s.presentId)).size;
+  const skippedFrames = Math.max(0, totalDispatched - uniquePresentIds);
+  const missedFrames120Hz = Math.max(overBudget + unpresented, skippedFrames);
+
+  return {
+    dispatchedSamples: totalDispatched,
+    matchedSamples: samples.length,
+    uniqueVisiblePresents: uniquePresentIds,
+    p50Ms: percentile(sorted, 50),
+    p95Ms: percentile(sorted, 95),
+    maxMs: sorted.length ? Number(sorted[sorted.length - 1].toFixed(2)) : 0,
+    meanMs: Number(mean.toFixed(2)),
+    over8_33msCount: overBudget,
+    over16_67msCount: overTwoFrames,
+    skippedOrCoalescedFrames: skippedFrames,
+    missedFrames120Hz,
+    missedFramePct120Hz: Number(((missedFrames120Hz / Math.max(1, totalDispatched)) * 100).toFixed(1)),
+  };
+}
+
+async function main() {
+  assert.ok(fs.existsSync(path.join(webDir, "besprited.wasm")), `Missing besprited.wasm in ${webDir}`);
+  assert.ok(fs.existsSync(fixtureSource), `Missing fixture ${fixtureSource}`);
+
+  const scratchSaveDir = path.resolve(__dirname, "../../../scratch/riviera-r47-bench/live-save-sink");
+  fs.mkdirSync(scratchSaveDir, { recursive: true });
+  const scratchSaveTarget = path.join(scratchSaveDir, "bench-sink.aseprite");
+  const initialBytes = fs.readFileSync(fixtureSource);
+
+  let diskSavesCompleted = 0;
+
+  const hostHtml = `<!doctype html>
+<html><head><meta charset="utf-8"><style>*{margin:0}html,body,iframe{width:100%;height:100%;border:0;display:block;overflow:hidden}</style></head>
+<body>
+<iframe id="ed" src="/besprited.html"></iframe>
+<script>
+const iframe = document.getElementById("ed");
+window.__saves = 0;
+iframe.onload = () => {
+  const { port1, port2 } = new MessageChannel();
+  window.__op = (body) => new Promise((resolve, reject) => {
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => reject(new Error("Timed out: " + body.action)), 45000);
+    function receive({ data }) {
+      if (!data || data.id !== id) return;
+      clearTimeout(timer);
+      port1.removeEventListener("message", receive);
+      if (data.type === "operation-frame" || data.type === "operation-result" || data.type === "operation-binary") {
+        resolve({ type: data.type, byteLength: data.bytes ? data.bytes.byteLength : 0, data: data.data });
+      } else {
+        reject(new Error(data.message || "Operation failed"));
+      }
+    }
+    port1.addEventListener("message", receive);
+    port1.postMessage({ type: "editor-operation", id, ...body });
+  });
+  port1.onmessage = async ({ data }) => {
+    if (data.type === "ready") {
+      const bytes = await fetch("/__fixture.aseprite").then(r => r.arrayBuffer());
+      port1.postMessage({ type: "open", bytes }, [bytes]);
+      window.__ready = true;
+    } else if (data.type === "save" || data.type === "save-copy") {
+      try {
+        await fetch("/__save_sink", { method: "POST", body: data.bytes });
+        window.__saves++;
+        port1.postMessage({ type: "saved", id: data.id });
+      } catch {
+        port1.postMessage({ type: "save-failed", id: data.id });
+      }
+    }
+  };
+  iframe.contentWindow.postMessage({ type: "besprited:connect" }, location.origin, [port2]);
+};
+</script>
+</body></html>`;
+
+  const mime = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".data": "application/octet-stream",
+  };
+  const server = http.createServer((req, res) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    res.setHeader("Cache-Control", "no-store");
+    if (req.url === "/") {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end(hostHtml);
+      return;
+    }
+    if (req.url === "/__fixture.aseprite") {
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.end(initialBytes);
+      return;
+    }
+    if (req.url === "/__save_sink" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        fs.writeFileSync(scratchSaveTarget, buf);
+        diskSavesCompleted++;
+        res.statusCode = 200;
+        res.end("ok");
+      });
+      return;
+    }
+    const file = path.join(webDir, path.basename(req.url));
+    if (!fs.existsSync(file)) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
+    res.setHeader("Content-Type", mime[path.extname(file)] || "application/octet-stream");
+    fs.createReadStream(file).pipe(res);
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  const args = [
+    "--disable-dev-shm-usage",
+    `--force-device-scale-factor=${TARGET_DPR}`,
+    `--window-size=${TARGET_CSS_W + 40},${TARGET_CSS_H + 120}`,
+    "--disable-frame-rate-limit",
+    "--disable-gpu-vsync",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+  ];
+  const glBackend = process.env.BENCH_GL || (useHardwareGl ? "vulkan" : "swiftshader");
+  if (glBackend === "swiftshader") {
+    args.push("--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader");
+  } else if (glBackend === "vulkan") {
+    args.push(
+      "--use-gl=angle",
+      "--use-angle=vulkan",
+      "--enable-features=Vulkan",
+      "--enable-gpu-rasterization",
+      "--ignore-gpu-blocklist"
+    );
+  } else {
+    args.push("--enable-gpu-rasterization", "--ignore-gpu-blocklist");
+  }
+
+  const browser = await chromium.launch({
+    headless: false,
+    ...(chromeExecutable ? { executablePath: chromeExecutable } : {}),
+    args,
+  });
+
+  try {
+    const context = await browser.newContext({ viewport: null });
+    await context.addInitScript(() => {
+      if (window === window.top) return;
+      const trace = {
+        active: false,
+        mode: "cursor", // "cursor" | "ink"
+        nextPresentId: 1,
+        pendingRects: [],
+        webglPresents: [],
+        overlayCommits: [],
+        inputs: [],
+        glRenderer: "unknown",
+      };
+      window.__benchTrace = trace;
+
+      // Hook for main-thread hardware/overlay cursor commits (when present)
+      window.__recordCursorOverlayCommit = (surfX, surfY) => {
+        if (!trace.active) return;
+        trace.overlayCommits.push({
+          id: `ov-${trace.overlayCommits.length + 1}`,
+          t: performance.now(),
+          surfX,
+          surfY,
+        });
+      };
+
+      window.addEventListener(
+        "pointermove",
+        (e) => {
+          if (!trace.active || e.pointerType !== "mouse") return;
+          const canvas = document.getElementById("canvas");
+          const r = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: 1, height: 1 };
+          const sx = (canvas?.width || r.width) / (r.width || 1);
+          const sy = (canvas?.height || r.height) / (r.height || 1);
+          const x = e.clientX - r.left;
+          const y = e.clientY - r.top;
+          trace.inputs.push({
+            seq: trace.inputs.length + 1,
+            t: performance.now(),
+            buttons: e.buttons,
+            x,
+            y,
+            surfX: x * sx,
+            surfY: y * sy,
+            webglIdxBefore: trace.webglPresents.length,
+            overlayIdxBefore: trace.overlayCommits.length,
+          });
+        },
+        { capture: true, passive: true }
+      );
+
+      for (const Proto of [window.WebGLRenderingContext?.prototype, window.WebGL2RenderingContext?.prototype]) {
+        if (!Proto) continue;
+        const origSub = Proto.texSubImage2D;
+        if (typeof origSub === "function") {
+          Proto.texSubImage2D = function (...subArgs) {
+            if (trace.glRenderer === "unknown") {
+              try {
+                const dbg = this.getExtension("WEBGL_debug_renderer_info");
+                trace.glRenderer = dbg
+                  ? this.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
+                  : this.getParameter(this.RENDERER);
+              } catch {}
+            }
+            if (trace.active && subArgs.length >= 7 && typeof subArgs[2] === "number" && typeof subArgs[4] === "number") {
+              trace.pendingRects.push({
+                x: subArgs[2],
+                y: subArgs[3],
+                w: subArgs[4],
+                h: subArgs[5],
+              });
+            }
+            return origSub.apply(this, subArgs);
+          };
+        }
+        for (const drawFn of ["drawArrays", "drawElements"]) {
+          const origDraw = Proto[drawFn];
+          if (typeof origDraw === "function") {
+            Proto[drawFn] = function (...drawArgs) {
+              const ret = origDraw.apply(this, drawArgs);
+              if (trace.active && trace.pendingRects.length > 0) {
+                trace.webglPresents.push({
+                  id: `gl-${trace.nextPresentId++}`,
+                  t: performance.now(),
+                  rects: trace.pendingRects.splice(0, trace.pendingRects.length),
+                });
+              }
+              return ret;
+            };
+          }
+        }
+      }
+    });
+
+    const page = await context.newPage();
+    page.on("pageerror", (err) => console.error("[pageerror]", err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error" || msg.text().includes("[workshop-cpp]")) {
+        console.error("[browser]", msg.text());
+      }
+    });
+    const cdp = await context.newCDPSession(page);
+
+    // Adjust outer Chrome window bounds until inner viewport is exact 2502x1321 CSS -> 5004x2642 physical!
+    console.error("[bench] navigating...");
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
+    console.error("[bench] ready! sizing window...");
+
+    const { windowId } = await cdp.send("Browser.getWindowForTarget");
+    let winW = TARGET_CSS_W;
+    let winH = TARGET_CSS_H + 90;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await cdp.send("Browser.setWindowBounds", {
+        windowId,
+        bounds: { left: 0, top: 0, width: winW, height: winH, windowState: "normal" },
+      });
+      await page.waitForTimeout(250);
+      const inner = await page.evaluate(() => ({ w: window.innerWidth, h: window.innerHeight }));
+      const dw = TARGET_CSS_W - inner.w;
+      const dh = TARGET_CSS_H - inner.h;
+      if (dw === 0 && dh === 0) break;
+      winW += dw;
+      winH += dh;
+    }
+
+    const edFrame = page.frames().find((f) => f !== page.mainFrame());
+    assert.ok(edFrame, "Missing Besprited iframe");
+
+    // Wait for document open & pick an editable grouped layer in Riviera r47
+    let layerList = null;
+    for (let i = 0; i < 80; i++) {
+      try {
+        const res = await page.evaluate(() => window.__op({ action: "list-layers" }));
+        layerList = res.data;
+        break;
+      } catch {
+        await page.waitForTimeout(100);
+      }
+    }
+    assert.ok(layerList && Array.isArray(layerList.layers), "Failed to list layers");
+    const targetPaintLayer =
+      layerList.layers.find(
+        (l) => l.kind === "image" && l.effectiveVisible && l.effectiveEditable && l.path.includes("/")
+      ) ||
+      layerList.layers.find((l) => l.kind === "image" && l.effectiveVisible && l.effectiveEditable);
+    assert.ok(targetPaintLayer, "No editable visible image layer found");
+
+    await page.evaluate((lp) =>
+      window.__op({
+        action: "set-layer-visibility",
+        layerPath: lp,
+        select: true,
+      }),
+      targetPaintLayer.path
+    );
+    await edFrame.locator("#canvas").click({ position: { x: 1250, y: 660 } });
+    await page.keyboard.press("KeyB"); // Pencil tool
+    await page.keyboard.press("Digit3"); // 400% sprite zoom (5120x2880 physical -> fills full 5004x2642 5K editor!)
+    await page.waitForTimeout(250);
+
+    const canvasMetrics = await edFrame.evaluate(() => {
+      const c = document.getElementById("canvas");
+      const r = c.getBoundingClientRect();
+      return {
+        dpr: window.devicePixelRatio,
+        cssWidth: r.width,
+        cssHeight: r.height,
+        backingWidth: c.width,
+        backingHeight: c.height,
+      };
+    });
+
+    async function runPhase({ mode, withMcpLoad, steps = 120 }) {
+      // Position pointer at start of path before activating trace
+      const startX = 920;
+      const startY = 480;
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: startX,
+        y: startY,
+        button: "none",
+        buttons: 0,
+        pointerType: "mouse",
+      });
+      if (mode === "ink") {
+        await page.evaluate(() =>
+          window.__op({ action: "inspect-document", query: { mode: "snapshot-save", name: "bench-ink-pre" } })
+        );
+        // Set foreground color to bright magenta so stroke visibly modifies pixels
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: startX,
+          y: startY,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+      }
+      await page.waitForTimeout(60);
+
+      await edFrame.evaluate((m) => {
+        const t = window.__benchTrace;
+        t.mode = m;
+        t.pendingRects.length = 0;
+        t.webglPresents.length = 0;
+        t.overlayCommits.length = 0;
+        t.inputs.length = 0;
+        t.active = true;
+      }, mode);
+
+      let stopMcp = false;
+      let mcpCaptures = 0;
+      let mcpRegionCrops = 0;
+      let mcpSaves = 0;
+      const mcpWorker = withMcpLoad
+        ? (async () => {
+            let iter = 0;
+            while (!stopMcp) {
+              try {
+                if (iter % 3 === 0) {
+                  await page.evaluate(() =>
+                    window.__op({
+                      action: "inspect-document",
+                      query: { mode: "composite", x: 635, y: 431, width: 132, height: 82 },
+                    })
+                  );
+                  mcpRegionCrops++;
+                } else if (iter % 3 === 1) {
+                  await page.evaluate(() => window.__op({ action: "save" }));
+                  mcpSaves++;
+                } else {
+                  await page.evaluate(() => window.__op({ action: "capture" }));
+                  mcpCaptures++;
+                }
+                iter++;
+              } catch {
+                await new Promise((r) => setTimeout(r, 10));
+              }
+            }
+          })()
+        : Promise.resolve();
+
+      // Dispatch 120 Hz pointer stream (8.333 ms per step), moving >= 4 CSS px (8 physical px) per step
+      // so EVERY step crosses onto a new sprite pixel!
+      const t0 = performance.now();
+      let lastX = startX;
+      let lastY = startY;
+      for (let i = 1; i <= steps; i++) {
+        const targetElapsed = i * FRAME_BUDGET_120HZ_MS;
+        const row = Math.floor((i - 1) / 40);
+        const col = (i - 1) % 40;
+        const x = startX + col * 14;
+        const y = startY + row * 18 + (col % 3) * 4;
+        lastX = x;
+        lastY = y;
+
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x,
+          y,
+          button: mode === "ink" ? "left" : "none",
+          buttons: mode === "ink" ? 1 : 0,
+          pointerType: "mouse",
+        });
+
+        const now = performance.now() - t0;
+        const waitMs = targetElapsed - now;
+        if (waitMs > 1) {
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+
+      // Allow trailing frames to settle before stopping trace
+      await page.waitForTimeout(160);
+      stopMcp = true;
+      await mcpWorker;
+
+      if (mode === "ink") {
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: lastX,
+          y: lastY,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+          pointerType: "mouse",
+        });
+        await page.waitForTimeout(80);
+      }
+
+      const raw = await edFrame.evaluate(() => {
+        const t = window.__benchTrace;
+        t.active = false;
+        return {
+          glRenderer: t.glRenderer,
+          inputs: t.inputs,
+          webglPresents: t.webglPresents,
+          overlayCommits: t.overlayCommits,
+        };
+      });
+
+      let inkChangedPixels = 0;
+      if (mode === "ink") {
+        const cmp = await page.evaluate(() =>
+          window.__op({
+            action: "inspect-document",
+            query: { mode: "snapshot-compare", name: "bench-ink-pre", x: 0, y: 0, width: 1, height: 1 },
+          })
+        );
+        inkChangedPixels = cmp.data?.perLayerChanges?.reduce((s, l) => s + l.changedPixels, 0) || 0;
+        assert.ok(inkChangedPixels > 20, `Expected freehand stroke to paint >20 sprite pixels, got ${inkChangedPixels}`);
+        // Revert painted benchmark stroke cleanly via MCP undo (without saving) or Ctrl+Z
+        await page.keyboard.down("Control");
+        await page.keyboard.press("KeyZ");
+        await page.keyboard.up("Control");
+        await page.waitForTimeout(100);
+      }
+
+      // Match each input sample to the FIRST visible output covering (surfX, surfY)
+      const webglMatched = [];
+      const visibleCursorMatched = [];
+
+      for (const inp of raw.inputs) {
+        // 1. WebGL texture upload + drawArrays covering (surfX, surfY) within tolerance
+        let glHit = null;
+        for (let pi = inp.webglIdxBefore; pi < raw.webglPresents.length; pi++) {
+          const p = raw.webglPresents[pi];
+          if (p.t < inp.t) continue;
+          const covers = p.rects.some(
+            (r) =>
+              inp.surfX >= r.x - 36 &&
+              inp.surfX <= r.x + r.w + 36 &&
+              inp.surfY >= r.y - 36 &&
+              inp.surfY <= r.y + r.h + 36
+          );
+          if (covers) {
+            glHit = { latencyMs: p.t - inp.t, presentId: p.id };
+            break;
+          }
+        }
+        if (glHit) webglMatched.push(glHit);
+
+        // 2. For cursor mode: check main-thread overlay cursor commit if present, else WebGL cursor present
+        if (mode === "cursor") {
+          let ovHit = null;
+          for (let oi = inp.overlayIdxBefore; oi < raw.overlayCommits.length; oi++) {
+            const ov = raw.overlayCommits[oi];
+            if (ov.t >= inp.t - 0.05 && Math.hypot(ov.surfX - inp.surfX, ov.surfY - inp.surfY) <= 6) {
+              ovHit = { latencyMs: Math.max(0, ov.t - inp.t), presentId: ov.id };
+              break;
+            }
+          }
+          if (ovHit) visibleCursorMatched.push(ovHit);
+          else if (glHit) visibleCursorMatched.push(glHit);
+        }
+      }
+
+      return {
+        glRenderer: raw.glRenderer,
+        mcpOpsDuringPhase: { regionCrops: mcpRegionCrops, viewportCaptures: mcpCaptures, saves: mcpSaves },
+        ...(mode === "cursor"
+          ? {
+              visibleCursor: summarizeLatency(visibleCursorMatched, raw.inputs.length),
+              webglBrushPreview: summarizeLatency(webglMatched, raw.inputs.length),
+            }
+          : {
+              inkChangedSpritePixels: inkChangedPixels,
+              visibleInk: summarizeLatency(webglMatched, raw.inputs.length),
+            }),
+      };
+    }
+
+    console.error("[bench] running cursorIdle...");
+    const cursorIdle = await runPhase({ mode: "cursor", withMcpLoad: false });
+    console.error("[bench] cursorIdle done:", JSON.stringify(cursorIdle.visibleCursor));
+    console.error("[bench] running cursorUnderMcpLoad...");
+    const cursorUnderMcpLoad = await runPhase({ mode: "cursor", withMcpLoad: true });
+    console.error("[bench] cursorUnderMcpLoad done:", JSON.stringify(cursorUnderMcpLoad.visibleCursor));
+    console.error("[bench] running inkIdle...");
+    const inkIdle = await runPhase({ mode: "ink", withMcpLoad: false });
+    console.error("[bench] inkIdle done:", JSON.stringify(inkIdle.visibleInk));
+    console.error("[bench] running inkUnderMcpLoad...");
+    const inkUnderMcpLoad = await runPhase({ mode: "ink", withMcpLoad: true });
+    console.error("[bench] inkUnderMcpLoad done:", JSON.stringify(inkUnderMcpLoad.visibleInk));
+
+    const report = {
+      timestamp: new Date().toISOString(),
+      fixture: path.basename(fixtureSource),
+      targetRefreshHz: 120,
+      frameBudgetMs: Number(FRAME_BUDGET_120HZ_MS.toFixed(2)),
+      canvasMetrics,
+      glRenderer: cursorIdle.glRenderer || inkIdle.glRenderer,
+      diskSavesCompleted,
+      cursorIdle,
+      cursorUnderMcpLoad,
+      inkIdle,
+      inkUnderMcpLoad,
+    };
+
+    if (outJsonPath) {
+      fs.mkdirSync(path.dirname(outJsonPath), { recursive: true });
+      fs.writeFileSync(outJsonPath, JSON.stringify(report, null, 2));
+    }
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    await browser.close();
+    server.close();
+    fs.rmSync(scratchSaveDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

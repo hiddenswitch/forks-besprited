@@ -12,6 +12,7 @@
 #include <exception>
 #include "app/xml_document.h"
 #include "base/file_handle.h"
+#include "cfg/cfg_wasm.h"
 #include "tinyxml2.h"
 
 namespace app
@@ -23,7 +24,20 @@ XmlDocumentRef open_xml(const std::string& filename)
 {
   FileHandle file(open_file(filename, "rb"));
   if (!file)
+  {
+#ifdef __EMSCRIPTEN__
+    const std::string data = cfg_wasm_load(filename);
+    if (!data.empty())
+    {
+      XmlDocumentRef doc(new tinyxml2::XMLDocument());
+      doc->SetValue(filename.c_str());
+      if (doc->Parse(data.c_str(), data.size()) != tinyxml2::XML_SUCCESS)
+        throw Exception(doc->ErrorStr());
+      return doc;
+    }
+#endif
     throw Exception("Error loading file: " + filename);
+  }
 
   // Try to load the XML file
   XmlDocumentRef doc(new tinyxml2::XMLDocument());
@@ -36,6 +50,12 @@ XmlDocumentRef open_xml(const std::string& filename)
 
 void save_xml(XmlDocumentRef doc, const std::string& filename)
 {
+#ifdef __EMSCRIPTEN__
+  tinyxml2::XMLPrinter printer;
+  doc->Print(&printer);
+  cfg_wasm_save(filename, std::string(printer.CStr(), printer.CStrSize() > 0 ? printer.CStrSize() - 1 : 0));
+#endif
+
   FileHandle file(open_file(filename, "wb"));
   if (!file)
     throw Exception("Error saving file: " + filename);

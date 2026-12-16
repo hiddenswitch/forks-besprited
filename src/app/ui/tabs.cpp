@@ -164,6 +164,7 @@ void Tabs::updateTabs()
   double x = 0.0;
   int i = 0;
 
+  bool changed = false;
   for (auto& tab : m_list)
   {
     if (tab == m_floatingTab && !m_dragCopy)
@@ -177,16 +178,24 @@ void Tabs::updateTabs()
       x += tabWidth;
     }
 
-    tab->text = tab->view->getTabText();
-    tab->icon = tab->view->getTabIcon();
-    tab->x = int(x);
-    tab->width = int(x + tabWidth) - int(x);
+    const std::string nextText = tab->view->getTabText();
+    const TabIcon nextIcon = tab->view->getTabIcon();
+    const int nextX = int(x);
+    const int nextWidth = int(x + tabWidth) - int(x);
+    if (tab->text != nextText || tab->icon != nextIcon || tab->x != nextX || tab->width != nextWidth)
+      changed = true;
+
+    tab->text = nextText;
+    tab->icon = nextIcon;
+    tab->x = nextX;
+    tab->width = nextWidth;
     x += tabWidth;
     ++i;
   }
 
   calculateHot();
-  invalidate();
+  if (changed)
+    invalidate();
 }
 
 // Returns true if the user can select other tab.

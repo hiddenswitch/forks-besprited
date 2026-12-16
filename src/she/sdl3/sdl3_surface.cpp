@@ -186,6 +186,12 @@ void SDL3Surface::applyScale(int scale)
   m_destroy = DestroyHandle;
 }
 
+void SDL3Surface::setOpaqueBlit(bool opaque)
+{
+  if (m_bmp)
+    SDL_SetSurfaceBlendMode(m_bmp, opaque ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
+}
+
 void* SDL3Surface::nativeHandle()
 {
   return reinterpret_cast<void*>(m_bmp);
@@ -608,7 +614,8 @@ SDL_Texture* SDL3Surface::getTexture(const SDL_Rect* rect)
     // SDL3 textures default to linear filtering; SDL2 was nearest. Force
     // nearest to keep the canvas/UI pixel-crisp at scale >= 2 (see #261).
     SDL_SetTextureScaleMode(m_texture, SDL_SCALEMODE_NEAREST);
-    SDL_UpdateTexture(m_texture, nullptr, pixels, m_bmp->pitch);
+    SDL_SetTextureBlendMode(m_texture, SDL_BLENDMODE_NONE);
+    SDL_UpdateTexture(m_texture, nullptr, m_bmp->pixels, m_bmp->pitch);
   }
   else
   {

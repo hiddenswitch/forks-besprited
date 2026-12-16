@@ -30,14 +30,19 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #define ASE_FILE_MAGIC 0xA5E0
 #define ASE_FILE_FRAME_MAGIC 0xF1FA
 
 #define ASE_FILE_FLAG_LAYER_WITH_OPACITY 1
+#define ASE_FILE_FLAG_GROUP_WITH_OPACITY 2
+#define ASE_FILE_FLAG_LAYER_WITH_UUID 4
 
 #define ASE_FILE_CHUNK_FLI_COLOR2 4
 #define ASE_FILE_CHUNK_FLI_COLOR 11
@@ -137,9 +142,10 @@ static bool ase_file_read_frame_header(FILE* f, ASE_FrameHeader* frame_header);
 static void ase_file_prepare_frame_header(FILE* f, ASE_FrameHeader* frame_header);
 static void ase_file_write_frame_header(FILE* f, ASE_FrameHeader* frame_header);
 
-static void ase_file_write_layers(FILE* f, ASE_FrameHeader* frame_header, const Layer* layer);
+static void ase_file_write_layers(FILE* f, ASE_FrameHeader* frame_header, const ASE_Header* header, const Layer* layer,
+                                  std::unordered_map<const Layer*, int>& fileLayerIndices, int& nextFileLayerIndex);
 static void ase_file_write_cels(FILE* f, ASE_FrameHeader* frame_header, const Sprite* sprite, const Layer* layer,
-                                frame_t frame);
+                                frame_t frame, const std::unordered_map<const Layer*, int>& fileLayerIndices);
 
 static void ase_file_write_padding(FILE* f, int bytes);
 static void ase_file_write_string(FILE* f, const std::string& string);
@@ -154,12 +160,13 @@ static void ase_file_write_color2_chunk(FILE* f, ASE_FrameHeader* frame_header, 
 static void ase_file_write_palette_chunk(FILE* f, ASE_FrameHeader* frame_header, const Palette* pal, int from, int to);
 static ASE_Layer ase_file_read_layer_chunk(AseReader& f, ASE_Header* header, Sprite* sprite, Layer** previous_layer,
                                            int* current_level);
-static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, const Layer* layer);
+static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, const ASE_Header* header,
+                                       const Layer* layer);
 static Cel* ase_file_read_cel_chunk(AseReader& f, Sprite* sprite, const std::vector<ASE_Layer>& layers,
                                     AseTilemaps& tilemaps, frame_t frame, PixelFormat pixelFormat, FileOp* fop,
                                     ASE_Header* header);
 static void ase_file_write_cel_chunk(FILE* f, ASE_FrameHeader* frame_header, const Cel* cel, const LayerImage* layer,
-                                     const Sprite* sprite);
+                                     int layer_index);
 static Mask* ase_file_read_mask_chunk(AseReader& f);
 #if 0
 static void ase_file_write_mask_chunk(FILE* f, ASE_FrameHeader* frame_header, Mask* mask);
@@ -168,8 +175,6 @@ static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags);
 static void ase_file_write_frame_tags_chunk(FILE* f, ASE_FrameHeader* frame_header, const FrameTags* frameTags);
 static void ase_file_read_user_data_chunk(AseReader& f, UserData* userData);
 static void ase_file_write_user_data_chunk(FILE* f, ASE_FrameHeader* frame_header, const UserData* userData);
-static bool ase_has_groups(LayerFolder* layer);
-static void ase_ungroup_all(LayerFolder* layer);
 
 class ChunkWriter
 {
@@ -249,12 +254,14 @@ bool AseFormat::onLoad(FileOp* fop)
   sprite->setTotalFrames(frame_t(header.frames));
   sprite->setDurationForAllFrames(header.speed);
 
-  // Set transparent entry
+  // Set transparent entry and preserve ASE header flags
   sprite->setTransparentColor(header.transparent_index);
+  sprite->setAseHeaderFlags(header.flags);
 
   // Prepare variables for layer chunks
   Layer* last_layer = sprite->folder();
   WithUserData* last_object_with_user_data = nullptr;
+  doc::Slice* lastSlice = nullptr;
   int current_level = -1;
   std::vector<ASE_Layer> layers; // In file order
   AseTilemaps tilemaps;
@@ -317,6 +324,8 @@ bool AseFormat::onLoad(FileOp* fop)
         AseReader reader(f, chunk_size - 6);
         try
         {
+          if (chunk_type != ASE_FILE_CHUNK_USER_DATA)
+            lastSlice = nullptr;
           switch (chunk_type)
           {
 
@@ -394,6 +403,13 @@ bool AseFormat::onLoad(FileOp* fop)
 
           case ASE_FILE_CHUNK_USER_DATA:
           {
+            if (lastSlice)
+            {
+              lastSlice->userData.resize(reader.remaining());
+              reader.read(lastSlice->userData.data(), lastSlice->userData.size());
+              lastSlice = nullptr;
+              break;
+            }
             UserData userData;
             ase_file_read_user_data_chunk(reader, &userData);
             if (last_object_with_user_data)
@@ -403,10 +419,10 @@ bool AseFormat::onLoad(FileOp* fop)
 
           case ASE_FILE_CHUNK_COLOR_PROFILE:
           {
-            (void)reader.word();  //  type
-            (void)reader.word();  //  flags
-            (void)reader.dword(); //  gamma
-            reader.skip(8);
+            reader.require(16);
+            auto& profile = sprite->colorProfileBytes();
+            profile.resize(reader.remaining());
+            reader.read(profile.data(), profile.size());
             break;
           }
 
@@ -416,8 +432,37 @@ bool AseFormat::onLoad(FileOp* fop)
             tilemaps.readTileset(reader, sprite.get());
             break;
 
-          case ASE_FILE_CHUNK_SLICES:
           case ASE_FILE_CHUNK_SLICE:
+          {
+            doc::Slice slice;
+            const auto count = reader.dword();
+            slice.flags = reader.dword();
+            slice.reserved = reader.dword();
+            slice.name = reader.string();
+            const size_t keySize = 20 + ((slice.flags & 1) ? 16 : 0) + ((slice.flags & 2) ? 8 : 0);
+            if (count > reader.remaining() / keySize)
+              throw base::Exception("Truncated ASE slice keys.");
+            slice.keys.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+              doc::SliceKey k;
+              k.frame = reader.dword();
+              k.x = static_cast<int32_t>(reader.dword());
+              k.y = static_cast<int32_t>(reader.dword());
+              k.width = reader.dword();
+              k.height = reader.dword();
+              if (slice.flags & 1)
+                for (auto& value : k.center) value = reader.dword();
+              if (slice.flags & 2)
+                for (auto& value : k.pivot) value = static_cast<int32_t>(reader.dword());
+              slice.keys.push_back(k);
+            }
+            sprite->slices().push_back(std::move(slice));
+            lastSlice = &sprite->slices().back();
+            last_object_with_user_data = nullptr;
+            break;
+          }
+          case ASE_FILE_CHUNK_SLICES:
             // Not supported; neither is their user data.
             last_object_with_user_data = nullptr;
             break;
@@ -491,26 +536,6 @@ bool AseFormat::onLoad(FileOp* fop)
 
 bool AseFormat::onPostLoad(FileOp* fop)
 {
-  LayerFolder* folder = fop->document()->sprite()->folder();
-
-  // Besprited does not support layer groups yet: flatten any group
-  // layers into top-level layers so the rest of the app (which assumes
-  // a flat layer list, e.g. the timeline) keeps working.
-  if (ase_has_groups(folder))
-  {
-    if (fop->context() && App::hasGui() &&
-        ui::Alert::show("Warning"
-                        "<<The file \"%s\" contains layer groups, which %s does not support yet."
-                        "<<Open it anyway? Layers inside groups will become top-level layers"
-                        "<<named \"Group-Layer\", and the groups will be lost if you save the file."
-                        "||&Open||&Cancel",
-                        base::get_file_name(fop->filename()).c_str(), PACKAGE) != 1)
-    {
-      return false;
-    }
-    ase_ungroup_all(folder);
-  }
-
   // A null context means nobody asked for this file (e.g. a thumbnail).
   if (fop->context() && !fop->warnings().empty())
   {
@@ -534,6 +559,10 @@ bool AseFormat::onSave(FileOp* fop)
   const Sprite* sprite = fop->document()->sprite();
   FileHandle handle(open_file_with_exception(fop->filename(), "wb"));
   FILE* f = handle.get();
+  // Use a 256 KB stdio buffer so multi-layer saves emit a handful of large writes
+  // instead of thousands of 1 KB syscall crossings (especially on Emscripten MEMFS).
+  static thread_local std::vector<char> s_saveStdioBuf(262144);
+  std::setvbuf(f, s_saveStdioBuf.data(), _IOFBF, s_saveStdioBuf.size());
 
   // Write the header
   ASE_Header header;
@@ -549,6 +578,11 @@ bool AseFormat::onSave(FileOp* fop)
       break;
     }
   }
+
+  // Map each Layer* to its 0-based order in the written Layer Chunks (pre-order),
+  // which Cel Chunks reference per the .ase file format specification.
+  std::unordered_map<const Layer*, int> fileLayerIndices;
+  int nextFileLayerIndex = 0;
 
   // Write frames
   for (frame_t frame(0); frame < sprite->totalFrames(); ++frame)
@@ -583,7 +617,41 @@ bool AseFormat::onSave(FileOp* fop)
 
       // Write layer chunks
       for (; it != end; ++it)
-        ase_file_write_layers(f, &frame_header, *it);
+        ase_file_write_layers(f, &frame_header, &header, *it, fileLayerIndices, nextFileLayerIndex);
+
+      const auto& profile = sprite->colorProfileBytes();
+      if (!profile.empty())
+      {
+        ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_COLOR_PROFILE);
+        fwrite(profile.data(), 1, profile.size(), f);
+      }
+      for (const auto& slice : sprite->slices())
+      {
+        {
+          ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_SLICE);
+          fputl(slice.keys.size(), f);
+          fputl(slice.flags, f);
+          fputl(slice.reserved, f);
+          ase_file_write_string(f, slice.name);
+          for (const auto& k : slice.keys)
+          {
+            fputl(k.frame, f);
+            fputl(k.x, f);
+            fputl(k.y, f);
+            fputl(k.width, f);
+            fputl(k.height, f);
+            if (slice.flags & 1)
+              for (auto value : k.center) fputl(value, f);
+            if (slice.flags & 2)
+              for (auto value : k.pivot) fputl(value, f);
+          }
+        }
+        if (!slice.userData.empty())
+        {
+          ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_USER_DATA);
+          fwrite(slice.userData.data(), 1, slice.userData.size(), f);
+        }
+      }
 
       // Writer frame tags
       if (sprite->frameTags().size() > 0)
@@ -591,7 +659,7 @@ bool AseFormat::onSave(FileOp* fop)
     }
 
     // Write cel chunks
-    ase_file_write_cels(f, &frame_header, sprite, sprite->folder(), frame);
+    ase_file_write_cels(f, &frame_header, sprite, sprite->folder(), frame, fileLayerIndices);
 
     // Write the frame header
     ase_file_write_frame_header(f, &frame_header);
@@ -661,6 +729,25 @@ static void ase_file_prepare_header(FILE* f, ASE_Header* header, const Sprite* s
                    : sprite->pixelFormat() == IMAGE_INDEXED   ? 8
                                                               : 0);
   header->flags = ASE_FILE_FLAG_LAYER_WITH_OPACITY;
+  std::vector<Layer*> allLayers;
+  sprite->allLayers(allLayers);
+  bool anyUuid = false;
+  bool nonDefaultGroupBlend = false;
+  for (const Layer* l : allLayers)
+  {
+    if (l->uuid().has_value())
+      anyUuid = true;
+    if (l->isFolder())
+    {
+      const auto* gf = static_cast<const LayerFolder*>(l);
+      if (gf->opacity() != 255 || gf->blendMode() != BlendMode::NORMAL)
+        nonDefaultGroupBlend = true;
+    }
+  }
+  if ((sprite->aseHeaderFlags() & ASE_FILE_FLAG_GROUP_WITH_OPACITY) || nonDefaultGroupBlend)
+    header->flags |= ASE_FILE_FLAG_GROUP_WITH_OPACITY;
+  if ((sprite->aseHeaderFlags() & ASE_FILE_FLAG_LAYER_WITH_UUID) && anyUuid)
+    header->flags |= ASE_FILE_FLAG_LAYER_WITH_UUID;
   header->speed = sprite->frameDuration(frame_t(0));
   header->next = 0;
   header->frit = 0;
@@ -754,9 +841,11 @@ static void ase_file_write_frame_header(FILE* f, ASE_FrameHeader* frame_header)
   fseek(f, end, SEEK_SET);
 }
 
-static void ase_file_write_layers(FILE* f, ASE_FrameHeader* frame_header, const Layer* layer)
+static void ase_file_write_layers(FILE* f, ASE_FrameHeader* frame_header, const ASE_Header* header, const Layer* layer,
+                                  std::unordered_map<const Layer*, int>& fileLayerIndices, int& nextFileLayerIndex)
 {
-  ase_file_write_layer_chunk(f, frame_header, layer);
+  fileLayerIndices[layer] = nextFileLayerIndex++;
+  ase_file_write_layer_chunk(f, frame_header, header, layer);
   if (!layer->userData().isEmpty())
     ase_file_write_user_data_chunk(f, frame_header, &layer->userData());
 
@@ -766,21 +855,20 @@ static void ase_file_write_layers(FILE* f, ASE_FrameHeader* frame_header, const 
          end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
 
     for (; it != end; ++it)
-      ase_file_write_layers(f, frame_header, *it);
+      ase_file_write_layers(f, frame_header, header, *it, fileLayerIndices, nextFileLayerIndex);
   }
 }
 
 static void ase_file_write_cels(FILE* f, ASE_FrameHeader* frame_header, const Sprite* sprite, const Layer* layer,
-                                frame_t frame)
+                                frame_t frame, const std::unordered_map<const Layer*, int>& fileLayerIndices)
 {
   if (layer->isImage())
   {
     if (auto cel = layer->cel(frame))
     {
-      /*       fop->setError("New cel in frame %d, in layer %d\n", */
-      /*                   frame, sprite_layer2index(sprite, layer)); */
-
-      ase_file_write_cel_chunk(f, frame_header, cel.get(), static_cast<const LayerImage*>(layer), sprite);
+      auto itIdx = fileLayerIndices.find(layer);
+      const int layerIndex = (itIdx != fileLayerIndices.end()) ? itIdx->second : int(sprite->layerToIndex(layer));
+      ase_file_write_cel_chunk(f, frame_header, cel.get(), static_cast<const LayerImage*>(layer), layerIndex);
 
       if (!cel->link() && !cel->data()->userData().isEmpty())
       {
@@ -795,7 +883,7 @@ static void ase_file_write_cels(FILE* f, ASE_FrameHeader* frame_header, const Sp
          end = static_cast<const LayerFolder*>(layer)->getLayerEnd();
 
     for (; it != end; ++it)
-      ase_file_write_cels(f, frame_header, sprite, *it, frame);
+      ase_file_write_cels(f, frame_header, sprite, *it, frame, fileLayerIndices);
   }
 }
 
@@ -1020,14 +1108,32 @@ static ASE_Layer ase_file_read_layer_chunk(AseReader& f, ASE_Header* header, Spr
         static_cast<LayerImage*>(layer.get())->setOpacity(opacity);
     }
   }
-  // Layer set
+  // Layer set (group)
   else if (layer_type == ASE_LAYER_GROUP)
   {
-    layer = std::make_unique<LayerFolder>(sprite);
+    auto folder = std::make_unique<LayerFolder>(sprite);
+    folder->setRawAseOpacity(opacity);
+    if (header->flags & ASE_FILE_FLAG_GROUP_WITH_OPACITY)
+    {
+      if (is_layer_blend_mode(blendmode))
+        folder->setBlendMode((BlendMode)blendmode);
+      else
+        result.unknownBlendMode = true;
+      folder->setOpacity(opacity);
+    }
+    layer = std::move(folder);
   }
   else
   {
     result.unsupported = true;
+  }
+
+  if ((header->flags & ASE_FILE_FLAG_LAYER_WITH_UUID) && f.remaining() >= 16)
+  {
+    Layer::Uuid uuid{};
+    f.read(uuid.data(), uuid.size());
+    if (layer)
+      layer->setUuid(uuid);
   }
 
   if (layer)
@@ -1070,7 +1176,8 @@ static ASE_Layer ase_file_read_layer_chunk(AseReader& f, ASE_Header* header, Spr
   return result;
 }
 
-static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, const Layer* layer)
+static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, const ASE_Header* header,
+                                       const Layer* layer)
 {
   ChunkWriter chunk(f, frame_header, ASE_FILE_CHUNK_LAYER);
 
@@ -1093,8 +1200,23 @@ static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, c
   // Default width & height, and blend mode
   fputw(0, f);
   fputw(0, f);
-  fputw(layer->isImage() ? (int)static_cast<const LayerImage*>(layer)->blendMode() : 0, f);
-  fputc(layer->isImage() ? (int)static_cast<const LayerImage*>(layer)->opacity() : 0, f);
+  if (layer->isImage())
+  {
+    fputw((int)static_cast<const LayerImage*>(layer)->blendMode(), f);
+    fputc((int)static_cast<const LayerImage*>(layer)->opacity(), f);
+  }
+  else if (layer->isFolder())
+  {
+    const auto* folder = static_cast<const LayerFolder*>(layer);
+    const bool writeGroupOpacity = (header->flags & ASE_FILE_FLAG_GROUP_WITH_OPACITY) != 0;
+    fputw(writeGroupOpacity ? (int)folder->blendMode() : 0, f);
+    fputc(writeGroupOpacity ? folder->opacity() : folder->rawAseOpacity(), f);
+  }
+  else
+  {
+    fputw(0, f);
+    fputc(0, f);
+  }
 
   // padding
   ase_file_write_padding(f, 3);
@@ -1102,8 +1224,13 @@ static void ase_file_write_layer_chunk(FILE* f, ASE_FrameHeader* frame_header, c
   /* layer name */
   ase_file_write_string(f, layer->name());
 
-  /* fop->setError("Layer name \"%s\" child level: %d\n", layer->name,
-   * child_level); */
+  if (header->flags & ASE_FILE_FLAG_LAYER_WITH_UUID)
+  {
+    Layer::Uuid uuid{};
+    if (layer->uuid().has_value())
+      uuid = *layer->uuid();
+    fwrite(uuid.data(), 1, uuid.size(), f);
+  }
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1244,6 +1371,48 @@ template <typename ImageTraits> static void write_raw_image(FILE* f, const Image
 // Compressed Image
 //////////////////////////////////////////////////////////////////////
 
+struct CompressedCelCacheEntry
+{
+  doc::ObjectId id = 0;
+  doc::ObjectVersion version = 0;
+  int width = 0;
+  int height = 0;
+  int format = 0;
+  std::shared_ptr<const std::vector<uint8_t>> payload;
+};
+
+static std::mutex g_compressedCelCacheMutex;
+static std::deque<CompressedCelCacheEntry> g_compressedCelCache;
+static size_t g_compressedCelCacheBytes = 0;
+
+static void storeCompressedCelCache(const Image* image, std::shared_ptr<std::vector<uint8_t>> encoded)
+{
+  if (!image || image->id() == doc::NullId || !encoded || encoded->empty() || encoded->size() > (8u * 1024u * 1024u))
+    return;
+  constexpr size_t kMaxCacheEntries = 128;
+  constexpr size_t kMaxCacheBytes = 32u * 1024u * 1024u;
+  std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
+  for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
+  {
+    if (it->id == image->id())
+    {
+      g_compressedCelCacheBytes -= it->payload->size();
+      g_compressedCelCache.erase(it);
+      break;
+    }
+  }
+  while (!g_compressedCelCache.empty() &&
+         (g_compressedCelCache.size() >= kMaxCacheEntries || g_compressedCelCacheBytes + encoded->size() > kMaxCacheBytes))
+  {
+    g_compressedCelCacheBytes -= g_compressedCelCache.front().payload->size();
+    g_compressedCelCache.pop_front();
+  }
+  g_compressedCelCacheBytes += encoded->size();
+  g_compressedCelCache.push_back(CompressedCelCacheEntry{image->id(), image->version(), image->width(),
+                                                         image->height(), int(image->pixelFormat()),
+                                                         std::move(encoded)});
+}
+
 template <typename ImageTraits>
 static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_Header* header)
 {
@@ -1259,6 +1428,13 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
   PixelIO<ImageTraits> pixel_io;
   std::array<uint8_t, 4096> input;
   std::vector<uint8_t> row(ImageTraits::getRowStrideBytes(image->width()));
+  std::shared_ptr<std::vector<uint8_t>> rawCompressed;
+  if (image->id() != doc::NullId && f.remaining() <= (8u * 1024u * 1024u))
+  {
+    rawCompressed = std::make_shared<std::vector<uint8_t>>();
+    rawCompressed->reserve(f.remaining());
+  }
+  int lastResult = Z_OK;
   size_t row_offset = 0;
   // Stop once every row is decoded: bytes past the image (including a
   // missing or damaged zlib trailer) are skipped with the rest of the chunk.
@@ -1274,6 +1450,8 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
 
       const size_t count = std::min(f.remaining(), input.size());
       f.read(input.data(), count);
+      if (rawCompressed)
+        rawCompressed->insert(rawCompressed->end(), input.begin(), input.begin() + count);
       stream.next_in = input.data();
       stream.avail_in = static_cast<uInt>(count);
     }
@@ -1284,6 +1462,7 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
     const int result = inflate(&stream, Z_NO_FLUSH);
     if (result != Z_OK && result != Z_STREAM_END && result != Z_BUF_ERROR)
       throw base::Exception("Invalid compressed ASE image.");
+    lastResult = result;
     const size_t produced = row.size() - row_offset - stream.avail_out;
     row_offset += produced;
     if (row_offset == row.size())
@@ -1296,10 +1475,59 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
     else if (result == Z_STREAM_END || (before_in == stream.avail_in && produced == 0))
       throw base::Exception("Compressed ASE image has missing pixels.");
   }
+
+  if (rawCompressed && lastResult != Z_STREAM_END && f.remaining() <= 16)
+  {
+    if (stream.avail_in == 0 && f.remaining() > 0)
+    {
+      const size_t count = f.remaining();
+      f.read(input.data(), count);
+      rawCompressed->insert(rawCompressed->end(), input.begin(), input.begin() + count);
+      stream.next_in = input.data();
+      stream.avail_in = static_cast<uInt>(count);
+    }
+    uint8_t dummy[8];
+    stream.next_out = dummy;
+    stream.avail_out = sizeof(dummy);
+    lastResult = inflate(&stream, Z_NO_FLUSH);
+  }
+  if (rawCompressed && lastResult == Z_STREAM_END)
+  {
+    if (stream.avail_in > 0 && rawCompressed->size() >= stream.avail_in)
+      rawCompressed->resize(rawCompressed->size() - stream.avail_in);
+    storeCompressedCelCache(image, std::move(rawCompressed));
+  }
 }
 
 template <typename ImageTraits> static void write_compressed_image(FILE* f, const Image* image)
 {
+  const bool canCache = (image->id() != doc::NullId);
+  if (canCache)
+  {
+    std::shared_ptr<const std::vector<uint8_t>> hit;
+    {
+      std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
+      for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
+      {
+        if (it->id == image->id() && it->version == image->version() && it->width == image->width() &&
+            it->height == image->height() && it->format == int(image->pixelFormat()))
+        {
+          hit = it->payload;
+          auto entry = *it;
+          g_compressedCelCache.erase(it);
+          g_compressedCelCache.push_back(std::move(entry));
+          break;
+        }
+      }
+    }
+    if (hit && !hit->empty())
+    {
+      if ((fwrite(hit->data(), 1, hit->size(), f) != hit->size()) || ferror(f))
+        throw base::Exception("Error writing compressed image pixels.\n");
+      return;
+    }
+  }
+
   PixelIO<ImageTraits> pixel_io;
   z_stream zstream;
   int y, err;
@@ -1307,12 +1535,20 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
   zstream.zalloc = (alloc_func)0;
   zstream.zfree = (free_func)0;
   zstream.opaque = (voidpf)0;
-  err = deflateInit(&zstream, Z_DEFAULT_COMPRESSION);
+#ifdef __EMSCRIPTEN__
+  const int deflateLevel = Z_BEST_SPEED;
+#else
+  const int deflateLevel = Z_DEFAULT_COMPRESSION;
+#endif
+  err = deflateInit(&zstream, deflateLevel);
   if (err != Z_OK)
     throw base::Exception("ZLib error %d in deflateInit().", err);
 
   std::vector<uint8_t> scanline(ImageTraits::getRowStrideBytes(image->width()));
-  std::vector<uint8_t> compressed(4096);
+  std::vector<uint8_t> compressed(16384);
+  std::shared_ptr<std::vector<uint8_t>> encoded;
+  if (canCache)
+    encoded = std::make_shared<std::vector<uint8_t>>();
 
   for (y = 0; y < image->height(); y++)
   {
@@ -1339,6 +1575,8 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
       {
         if ((fwrite(&compressed[0], 1, output_bytes, f) != (size_t)output_bytes) || ferror(f))
           throw base::Exception("Error writing compressed image pixels.\n");
+        if (encoded)
+          encoded->insert(encoded->end(), compressed.begin(), compressed.begin() + output_bytes);
       }
     } while (zstream.avail_out == 0);
   }
@@ -1346,6 +1584,8 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
   err = deflateEnd(&zstream);
   if (err != Z_OK)
     throw base::Exception("ZLib error %d in deflateEnd().", err);
+
+  storeCompressedCelCache(image, std::move(encoded));
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1520,11 +1760,10 @@ static Cel* ase_file_read_cel_chunk(AseReader& f, Sprite* sprite, const std::vec
 }
 
 static void ase_file_write_cel_chunk(FILE* f, ASE_FrameHeader* frame_header, const Cel* cel, const LayerImage* layer,
-                                     const Sprite* sprite)
+                                     int layer_index)
 {
   ChunkWriter chunk(f, frame_header, ASE_FILE_CHUNK_CEL);
 
-  int layer_index = sprite->layerToIndex(layer);
   auto link = cel->link();
   int cel_type = (link ? ASE_FILE_LINK_CEL : ASE_FILE_COMPRESSED_CEL);
 
@@ -1782,80 +2021,6 @@ static void ase_file_write_user_data_chunk(FILE* f, ASE_FrameHeader* frame_heade
     fputc(doc::rgba_getb(userData->color()), f);
     fputc(doc::rgba_geta(userData->color()), f);
   }
-}
-
-static bool ase_has_groups(LayerFolder* folder)
-{
-  for (Layer* child : folder->getLayersList())
-  {
-    if (child->isFolder())
-      return true;
-  }
-  return false;
-}
-
-// Recursively walks "folder" (in stack order) collecting every image
-// layer (renamed to reflect the group chain it was found in) and every
-// group folder found underneath it, both in depth-first order.
-static void ase_collect_flattened_layers(LayerFolder* folder, LayerFolder* root, LayerList& outImageLayers,
-                                         LayerList& outFolders)
-{
-  for (Layer* child : folder->getLayersList())
-  {
-    if (child->isFolder())
-    {
-      ase_collect_flattened_layers(static_cast<LayerFolder*>(child), root, outImageLayers, outFolders);
-      outFolders.push_back(child);
-    }
-    else
-    {
-      if (folder != root)
-      {
-        // Create a new name adding all group layer names
-        std::string name;
-        for (Layer* layer = child; layer != root; layer = layer->parent())
-        {
-          if (!name.empty())
-            name.insert(0, "-");
-          name.insert(0, layer->name());
-        }
-        child->setName(name);
-      }
-      outImageLayers.push_back(child);
-    }
-  }
-}
-
-// Moves every image layer nested inside a group directly under "root",
-// preserving their original relative stacking order, and destroys the
-// (now-empty) groups. Unlike a naive "reparent as we go" approach, this
-// avoids moving layers to the top of the stack, which would silently
-// reorder the visible composition of files with more than one group.
-static void ase_ungroup_all(LayerFolder* root)
-{
-  LayerList imageLayers, folders;
-  ase_collect_flattened_layers(root, root, imageLayers, folders);
-
-  // Detach every collected layer/folder from its current parent first,
-  // so none of the folders we are about to delete still owns a layer
-  // (or nested folder) we need to keep.
-  for (Layer* layer : imageLayers)
-    layer->parent()->removeLayer(layer);
-  for (Layer* folder : folders)
-    folder->parent()->removeLayer(folder);
-
-  for (Layer* folder : folders)
-  {
-    ASSERT(static_cast<LayerFolder*>(folder)->getLayersCount() == 0);
-    delete folder;
-  }
-
-  // Re-add the image layers to the root, in their original relative
-  // stacking order.
-  for (Layer* layer : imageLayers)
-    root->addLayer(layer);
-
-  ASSERT(!ase_has_groups(root));
 }
 
 } // namespace app

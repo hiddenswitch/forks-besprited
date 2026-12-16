@@ -70,7 +70,7 @@ void UnlinkCelCommand::onExecute(Context* context)
           auto cel = layerImage->cel(frame);
           if (cel && cel->links())
           {
-            if (layerImage->isEditable())
+            if (layerImage->isEditableHierarchy())
               transaction.execute(new cmd::UnlinkCel(cel));
             else
               nonEditableLayers = true;
@@ -83,7 +83,7 @@ void UnlinkCelCommand::onExecute(Context* context)
       auto cel = writer.cel();
       if (cel && cel->links())
       {
-        if (cel->layer()->isEditable())
+        if (cel->layer()->isEditableHierarchy())
           transaction.execute(new cmd::UnlinkCel(writer.cel()));
         else
           nonEditableLayers = true;

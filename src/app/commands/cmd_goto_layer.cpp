@@ -19,6 +19,8 @@
 #include "doc/layer.h"
 #include "doc/sprite.h"
 
+#include <algorithm>
+
 namespace app
 {
 
@@ -61,11 +63,14 @@ bool GotoPreviousLayerCommand::onEnabled(Context* context)
 void GotoPreviousLayerCommand::onExecute(Context* context)
 {
   Site site = current_editor->getSite();
+  std::vector<Layer*> browsable;
+  site.sprite()->allBrowsableLayers(browsable);
+  if (browsable.empty())
+    return;
 
-  if (site.layerIndex() > 0)
-    site.layerIndex(site.layerIndex().previous());
-  else
-    site.layerIndex(LayerIndex(site.sprite()->countLayers() - 1));
+  auto it = std::find(browsable.begin(), browsable.end(), site.layer());
+  Layer* target = (it == browsable.end() || it == browsable.begin()) ? browsable.back() : *(it - 1);
+  site.layer(target);
 
   // Flash the current layer
   current_editor->setLayer(site.layer());
@@ -97,11 +102,14 @@ bool GotoNextLayerCommand::onEnabled(Context* context)
 void GotoNextLayerCommand::onExecute(Context* context)
 {
   Site site = current_editor->getSite();
+  std::vector<Layer*> browsable;
+  site.sprite()->allBrowsableLayers(browsable);
+  if (browsable.empty())
+    return;
 
-  if (site.layerIndex() < site.sprite()->countLayers() - 1)
-    site.layerIndex(site.layerIndex().next());
-  else
-    site.layerIndex(LayerIndex(0));
+  auto it = std::find(browsable.begin(), browsable.end(), site.layer());
+  Layer* target = (it == browsable.end() || (it + 1) == browsable.end()) ? browsable.front() : *(it + 1);
+  site.layer(target);
 
   // Flash the current layer
   current_editor->setLayer(site.layer());

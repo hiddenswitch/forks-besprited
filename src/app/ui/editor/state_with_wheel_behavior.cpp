@@ -42,7 +42,9 @@ bool StateWithWheelBehavior::onMouseWheel(Editor* editor, MouseMessage* msg)
   double dz = delta.x + delta.y;
   const bool noModifiers = (msg->modifiers() & (kKeyShiftModifier | kKeyCtrlModifier | kKeyAltModifier |
                                                 kKeyCmdModifier | kKeyWinModifier)) == 0;
-  const Action wheelAction = KeyboardShortcuts::instance()->getWheelAction(msg->modifiers());
+  Action wheelAction = KeyboardShortcuts::instance()->getWheelAction(msg->modifiers());
+  if (noModifiers && msg->pointerType() == ui::PointerType::Multitouch)
+    wheelAction = Action::WheelScrollV;
 
   auto stepColor = [dz](const app::Color& color, auto setColor)
   {

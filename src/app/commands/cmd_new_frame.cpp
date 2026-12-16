@@ -179,8 +179,11 @@ void NewFrameCommand::onExecute(Context* context)
       }
       else
       {
-        api.copyCel(static_cast<LayerImage*>(writer.layer()), writer.frame(), static_cast<LayerImage*>(writer.layer()),
-                    writer.frame() + 1);
+        if (writer.layer() && writer.layer()->isImage())
+        {
+          api.copyCel(static_cast<LayerImage*>(writer.layer()), writer.frame(), static_cast<LayerImage*>(writer.layer()),
+                      writer.frame() + 1);
+        }
 
         // TODO should we use DocumentObserver?
         if (UIContext::instance() == context)

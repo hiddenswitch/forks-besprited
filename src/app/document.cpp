@@ -324,6 +324,9 @@ void Document::copyLayerContent(const Layer* sourceLayer0, Document* destDoc, La
   {
     const LayerFolder* sourceLayer = static_cast<const LayerFolder*>(sourceLayer0);
     LayerFolder* destLayer = static_cast<LayerFolder*>(destLayer0);
+    destLayer->setBlendMode(sourceLayer->blendMode());
+    destLayer->setOpacity(sourceLayer->opacity());
+    destLayer->setRawAseOpacity(sourceLayer->rawAseOpacity());
 
     LayerConstIterator it = sourceLayer->getLayerBegin();
     LayerConstIterator end = sourceLayer->getLayerEnd();
@@ -381,6 +384,8 @@ Document* Document::duplicate(DuplicateType type) const
     spriteCopy->setFrameDuration(i, sourceSprite->frameDuration(i));
 
   // Copy frame tags
+  spriteCopy->colorProfileBytes() = sourceSprite->colorProfileBytes();
+  spriteCopy->slices() = sourceSprite->slices();
   for (const FrameTag* tag : sourceSprite->frameTags())
     spriteCopy->frameTags().add(new FrameTag(*tag));
 

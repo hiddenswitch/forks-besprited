@@ -30,10 +30,12 @@ public:
   virtual bool onKeyUp(Editor* editor, ui::KeyMessage* msg) override;
   virtual bool onUpdateStatusBar(Editor* editor) override;
   virtual void onExposeSpritePixels(const gfx::Region& rgn) override;
+  virtual void onCaptureLost(Editor* editor) override;
 
   // Drawing state doesn't require the brush-preview because we are
   // already drawing (viewing the real trace).
   virtual bool requireBrushPreview() override { return false; }
+  [[nodiscard]] bool requireEveryMouseMove() const override { return true; }
 
   void initToolLoop(Editor* editor, ui::MouseMessage* msg);
   void notifyToolLoopModifiersChange(Editor* editor);
@@ -52,6 +54,8 @@ private:
   // cancel selection tool (deselect) when the user click (press and
   // release the mouse button in the same location).
   bool m_mouseMoveReceived;
+  bool m_startedRightInsideSelection;
+  gfx::Point m_pressScreenPos;
 
   // Stores the last drawing position before we start this
   // DrawingState. It's used to restore the last drawing position in

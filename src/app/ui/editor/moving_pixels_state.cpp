@@ -13,6 +13,7 @@
 #include "app/ui/editor/moving_pixels_state.h"
 
 #include "app/app.h"
+#include "app/app_menus.h"
 #include "app/color_utils.h"
 #include "app/commands/cmd_flip.h"
 #include "app/commands/cmd_move_mask.h"
@@ -46,6 +47,7 @@
 #include "ui/system.h"
 #include "ui/view.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -59,6 +61,8 @@ MovingPixelsState::MovingPixelsState(Editor* editor, MouseMessage* msg, PixelsMo
   : m_editor(editor)
   , m_observingEditor(false)
   , m_discarded(false)
+  , m_rightClickPendingPopup(false)
+  , m_rightClickPressPos(-9999, -9999)
 {
   // MovingPixelsState needs a selection tool to avoid problems
   // sharing the extra cel between the drawing cursor preview and the
@@ -242,8 +246,8 @@ bool MovingPixelsState::onMouseDown(Editor* editor, MouseMessage* msg)
   Decorator* decorator = static_cast<Decorator*>(editor->decorator());
   Document* document = editor->document();
 
-  // Transform selected pixels
-  if (document->isMaskVisible() && decorator->getTransformHandles(editor))
+  // Transform selected pixels (left-button only; right-button subtracts or opens context menu)
+  if (msg->left() && document->isMaskVisible() && decorator->getTransformHandles(editor))
   {
     TransformHandles* transfHandles = decorator->getTransformHandles(editor);
 
@@ -280,6 +284,15 @@ bool MovingPixelsState::onMouseDown(Editor* editor, MouseMessage* msg)
     editor->captureMouse();
     return true;
   }
+  else if (editor->isInsideSelection() && msg->right() && clickedInk->isSelection())
+  {
+    // Defer dropping floating pixels until we know whether this is a stationary
+    // right-click (selection context menu) or a right-drag (subtract selection).
+    m_rightClickPendingPopup = true;
+    m_rightClickPressPos = msg->position();
+    editor->captureMouse();
+    return true;
+  }
   // End "moving pixels" loop
   else
   {
@@ -296,6 +309,15 @@ bool MovingPixelsState::onMouseUp(Editor* editor, MouseMessage* msg)
   ASSERT(m_pixelsMovement);
   ASSERT(editor == m_editor);
 
+  if (m_rightClickPendingPopup)
+  {
+    m_rightClickPendingPopup = false;
+    editor->releaseMouse();
+    if (Menu* popup = AppMenus::instance()->getSelectionPopupMenu())
+      popup->showPopup(msg->position());
+    return true;
+  }
+
   // Drop the image temporarily in this location (where the user releases the
   // mouse)
   m_pixelsMovement->dropImageTemporarily();
@@ -311,6 +333,24 @@ bool MovingPixelsState::onMouseMove(Editor* editor, MouseMessage* msg)
 {
   ASSERT(m_pixelsMovement);
   ASSERT(editor == m_editor);
+
+  if (m_rightClickPendingPopup)
+  {
+    if (std::abs(msg->position().x - m_rightClickPressPos.x) > 3 ||
+        std::abs(msg->position().y - m_rightClickPressPos.y) > 3)
+    {
+      const gfx::Point startPos = m_rightClickPressPos;
+      m_rightClickPendingPopup = false;
+      editor->releaseMouse();
+      dropPixels();
+      MouseMessage synthDown(kMouseDownMessage, msg->pointerType(), kButtonRight, msg->modifiers(), startPos);
+      StandbyState::onMouseDown(editor, &synthDown);
+      if (EditorStatePtr state = editor->getState())
+        return state->onMouseMove(editor, msg);
+      return true;
+    }
+    return true;
+  }
 
   // If there is a button pressed
   if (m_pixelsMovement->isDragging())

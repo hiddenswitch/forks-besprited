@@ -148,6 +148,7 @@ void MainWindow::alternateTimeline()
 {
   auto old = Preferences::instance().general.verticalTimeline();
   Preferences::instance().general.verticalTimeline(!old);
+  Preferences::instance().save();
   timelineSplitter()->setAlign(Preferences::instance().general.verticalTimeline() ? HORIZONTAL : VERTICAL);
   configureWorkspaceLayout();
 }
@@ -156,6 +157,7 @@ void MainWindow::alternateToolbar()
 {
   auto left = !Preferences::instance().general.leftToolBar();
   Preferences::instance().general.leftToolBar(left);
+  Preferences::instance().save();
   auto parent = left ? toolBarAltPlaceholder() : toolBarPlaceholder();
   m_toolBar->parent()->removeChild(m_toolBar);
   parent->addChild(m_toolBar);
@@ -166,6 +168,7 @@ void MainWindow::alternateTouchbar()
 {
   auto left = !Preferences::instance().touchBar.alternatePosition();
   Preferences::instance().touchBar.alternatePosition(left);
+  Preferences::instance().save();
   bool altTouchBar = Preferences::instance().touchBar.alternatePosition();
   auto touchbarParent = altTouchBar ? touchBarAltPlaceholder() : touchBarPlaceholder();
   m_touchBar->parent()->removeChild(m_touchBar.get());
@@ -177,6 +180,7 @@ void MainWindow::toggleTouchbar()
 {
   auto visible = !Preferences::instance().touchBar.visible();
   Preferences::instance().touchBar.visible(visible);
+  Preferences::instance().save();
   configureWorkspaceLayout();
 }
 
@@ -294,6 +298,7 @@ bool MainWindow::getTimelineVisibility() const
 void MainWindow::setTimelineVisibility(bool visible)
 {
   Preferences::instance().general.visibleTimeline(visible);
+  Preferences::instance().save();
 
   configureWorkspaceLayout();
 }

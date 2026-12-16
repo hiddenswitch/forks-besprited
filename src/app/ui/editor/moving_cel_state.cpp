@@ -35,44 +35,44 @@ namespace app
 using namespace ui;
 
 MovingCelState::MovingCelState(Editor* editor, MouseMessage* msg)
-  : m_reader(UIContext::instance(), 500)
-  , m_canceled(false)
+  : m_canceled(false)
+  , m_maskVisible(false)
 {
-  ContextWriter writer(m_reader);
   Document* document = editor->document();
-  auto range = App::instance()->timeline()->range();
-  LayerImage* layer = static_cast<LayerImage*>(editor->layer());
-  ASSERT(layer->isImage());
-
-  auto currentCel = layer->cel(editor->frame());
-  ASSERT(currentCel); // The cel cannot be null
-
-  if (!range.enabled())
-    range = DocumentRange(currentCel.get());
-
-  // Record start positions of all cels in selected range
-  for (auto cel : get_unique_cels(writer.sprite(), range))
   {
-    Layer* layer = cel->layer();
-    ASSERT(layer);
+    ContextWriter writer(UIContext::instance(), 500);
+    auto range = App::instance()->timeline()->range();
+    Layer* activeLayer = editor->layer();
+    LayerImage* layer = (activeLayer && activeLayer->isImage()) ? static_cast<LayerImage*>(activeLayer) : nullptr;
+    std::shared_ptr<Cel> currentCel = layer ? layer->cel(editor->frame()) : nullptr;
 
-    if (layer && layer->isMovable() && !layer->isBackground())
+    if (!range.enabled() && currentCel)
+      range = DocumentRange(currentCel.get());
+
+    // Record start positions of all cels in selected range
+    for (auto cel : get_unique_cels(writer.sprite(), range))
     {
-      m_celList.push_back(cel);
-      m_celStarts.push_back(cel->position());
+      Layer* celLayer = cel->layer();
+      ASSERT(celLayer);
+
+      if (celLayer && celLayer->isMovableHierarchy() && celLayer->isEditableHierarchy() && !celLayer->isBackground())
+      {
+        m_celList.push_back(cel);
+        m_celStarts.push_back(cel->position());
+      }
+    }
+
+    // Hide the mask (temporarily, until mouse-up event)
+    m_maskVisible = document->isMaskVisible();
+    if (m_maskVisible)
+    {
+      document->setMaskVisible(false);
+      document->generateMaskBoundaries();
     }
   }
 
   beginDrag(editor, editor->screenToEditor(msg->position()));
   m_celOffset = gfx::Point(0, 0);
-
-  // Hide the mask (temporarily, until mouse-up event)
-  m_maskVisible = document->isMaskVisible();
-  if (m_maskVisible)
-  {
-    document->setMaskVisible(false);
-    document->generateMaskBoundaries();
-  }
 }
 
 MovingCelState::~MovingCelState() = default;
@@ -97,7 +97,7 @@ void MovingCelState::onDragEnd(Editor* editor)
     // If the user didn't cancel the operation...
     if (!m_canceled)
     {
-      ContextWriter writer(m_reader);
+      ContextWriter writer(UIContext::instance(), 500);
       Transaction transaction(writer.context(), "Cel Movement", ModifyDocument);
       DocumentApi api = document->getApi(transaction);
 
@@ -156,6 +156,20 @@ void MovingCelState::onDrag(Editor* editor, const gfx::Point& delta)
 
   // Redraw the new cel position.
   editor->invalidate();
+}
+
+bool MovingCelState::onKeyUp(Editor* editor, KeyMessage* msg)
+{
+  if (msg->scancode() == ui::kKeyEsc)
+  {
+    m_canceled = true;
+    onDragEnd(editor);
+    editor->backToPreviousState();
+    editor->releaseMouse();
+    editor->invalidate();
+    return true;
+  }
+  return StandbyState::onKeyUp(editor, msg);
 }
 
 bool MovingCelState::onUpdateStatusBar(Editor* editor)

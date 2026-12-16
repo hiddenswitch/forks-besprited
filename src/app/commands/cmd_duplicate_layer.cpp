@@ -43,8 +43,7 @@ DuplicateLayerCommand::DuplicateLayerCommand()
 
 bool DuplicateLayerCommand::onEnabled(Context* context)
 {
-  return context->checkFlags(ContextFlags::ActiveDocumentIsWritable | ContextFlags::HasActiveLayer |
-                             ContextFlags::ActiveLayerIsImage);
+  return context->checkFlags(ContextFlags::ActiveDocumentIsWritable | ContextFlags::HasActiveLayer);
 }
 
 void DuplicateLayerCommand::onExecute(Context* context)
@@ -54,7 +53,7 @@ void DuplicateLayerCommand::onExecute(Context* context)
 
   {
     Transaction transaction(writer.context(), "Layer Duplication");
-    LayerImage* sourceLayer = static_cast<LayerImage*>(writer.layer());
+    Layer* sourceLayer = writer.layer();
     DocumentApi api = document->getApi(transaction);
     api.duplicateLayerAfter(sourceLayer, sourceLayer);
     transaction.commit();

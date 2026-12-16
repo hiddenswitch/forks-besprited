@@ -42,6 +42,11 @@ Graphics::~Graphics()
     Manager::getDefault()->dirtyRect(m_dirtyBounds);
 }
 
+void Graphics::dirty(const gfx::Rect& bounds)
+{
+  m_dirtyBounds |= bounds.createIntersection(m_surface->getClipBounds());
+}
+
 int Graphics::width() const
 {
   return m_surface->width();

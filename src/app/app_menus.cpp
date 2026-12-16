@@ -24,6 +24,7 @@
 #include "app/tools/tool_box.h"
 #include "app/ui/app_menuitem.h"
 #include "app/ui/keyboard_shortcuts.h"
+#include "cfg/cfg_wasm.h"
 #include "app/ui/main_window.h"
 #include "app/util/filetoks.h"
 #include "base/bind.h"
@@ -92,7 +93,11 @@ void AppMenus::reload()
     ResourceFinder rf;
     rf.includeUserDir("user.aseprite-keys");
     std::string fn = rf.getFirstOrCreateDefault();
+#ifdef __EMSCRIPTEN__
+    if (base::is_file(fn) || !cfg_wasm_load(fn).empty())
+#else
     if (base::is_file(fn))
+#endif
       KeyboardShortcuts::instance()->importFile(fn, KeySource::UserDefined);
   }
 }

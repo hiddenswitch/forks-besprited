@@ -891,6 +891,10 @@ void DocumentExporter::createDataFile(const Samples& samples, std::ostream& os, 
         else
           os << ",";
         os << "\n   { \"name\": \"" << escape_for_json(layer->name()) << "\"";
+        if (layer->parent() && layer->parent() != sprite->folder())
+        {
+          os << ", \"group\": \"" << escape_for_json(layer->parent()->name()) << "\"";
+        }
         if (LayerImage* layerImg = dynamic_cast<LayerImage*>(layer))
         {
           os << ", \"opacity\": " << layerImg->opacity() << ", \"blendMode\": \""

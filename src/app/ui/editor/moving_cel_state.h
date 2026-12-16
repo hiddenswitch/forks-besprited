@@ -31,6 +31,7 @@ public:
   virtual ~MovingCelState();
 
   virtual bool onUpdateStatusBar(Editor* editor) override;
+  virtual bool onKeyUp(Editor* editor, ui::KeyMessage* msg) override;
 
   virtual bool requireBrushPreview() override { return false; }
 
@@ -40,7 +41,6 @@ protected:
   bool afterDrag(Editor* editor, ui::MouseMessage* msg) override { return StandbyState::onMouseMove(editor, msg); }
 
 private:
-  ContextReader m_reader;
   CelList m_celList;
   std::vector<gfx::Point> m_celStarts;
   gfx::Point m_celOffset;

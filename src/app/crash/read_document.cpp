@@ -300,7 +300,6 @@ private:
   {
     LayerFlags flags = (LayerFlags)read32(s);
     ObjectType type = (ObjectType)read16(s);
-    ASSERT(type == ObjectType::LayerImage);
 
     std::string name = read_string(s);
 
@@ -328,6 +327,24 @@ private:
         }
       }
       return lay.release();
+    }
+    else if (type == ObjectType::LayerFolder)
+    {
+      auto folder = std::make_unique<LayerFolder>(m_sprite);
+      folder->setName(name);
+      folder->setFlags(flags);
+
+      int nchildren = read32(s);
+      if (nchildren < 0 || nchildren >= 0xfffff)
+        nchildren = 0;
+      for (int i = 0; i < nchildren; ++i)
+      {
+        ObjectId childId = read32(s);
+        Layer* child = loadObject<Layer*>("lay", childId, &Reader::readLayer);
+        if (child)
+          folder->addLayer(child);
+      }
+      return folder.release();
     }
     else
     {

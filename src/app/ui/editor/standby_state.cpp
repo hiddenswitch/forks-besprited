@@ -221,11 +221,11 @@ bool StandbyState::tryStartCelMovement(Editor* editor, MouseMessage* msg, const 
     {
       StatusBar::instance()->showTip(1000, "The background layer cannot be moved");
     }
-    else if (!layer->isVisible())
+    else if (!layer->isVisibleHierarchy())
     {
       StatusBar::instance()->showTip(1000, "Layer '%s' is hidden", layer->name().c_str());
     }
-    else if (!layer->isMovable() || !layer->isEditable())
+    else if (!layer->isMovableHierarchy() || !layer->isEditableHierarchy())
     {
       StatusBar::instance()->showTip(1000, "Layer '%s' is locked", layer->name().c_str());
     }
@@ -246,8 +246,8 @@ bool StandbyState::tryStartCelMovement(Editor* editor, MouseMessage* msg, const 
 bool StandbyState::tryStartSelectionTransform(Editor* editor, MouseMessage* msg, const Site& site, Layer* layer,
                                               app::Document* document)
 {
-  // Transform selected pixels
-  if (editor->isActive() && document->isMaskVisible() && m_decorator->getTransformHandles(editor))
+  // Transform selected pixels (left-button only; right-button subtracts or opens context menu)
+  if (msg->left() && editor->isActive() && document->isMaskVisible() && m_decorator->getTransformHandles(editor))
   {
     TransformHandles* transfHandles = m_decorator->getTransformHandles(editor);
 
@@ -358,7 +358,14 @@ bool StandbyState::onMouseMove(Editor* editor, MouseMessage* msg)
   }
 
   editor->showBrushPreview(msg->position());
-  editor->updateStatusBar();
+  const gfx::Point spritePos = editor->screenToEditor(msg->position());
+  const int mods = static_cast<int>(msg->modifiers());
+  if (spritePos != m_lastStatusSpritePos || mods != m_lastStatusModifiers || msg->buttons() != ui::kButtonNone)
+  {
+    m_lastStatusSpritePos = spritePos;
+    m_lastStatusModifiers = mods;
+    editor->updateStatusBar();
+  }
   return true;
 }
 

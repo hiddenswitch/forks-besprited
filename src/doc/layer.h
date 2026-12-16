@@ -14,6 +14,9 @@
 #include "doc/object.h"
 #include "doc/with_user_data.h"
 
+#include <array>
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace doc
@@ -36,6 +39,8 @@ enum class [[clang::flag_enum]] LayerFlags
   LockMove = 4,    // Cannot be moved
   Background = 8,  // Stack order cannot be changed
   Continuous = 16, // Prefer to link cels when the user copy them
+  Collapsed = 32,  // Group is collapsed in timeline (.ase layer flag 32)
+  Reference = 64,  // Reference layer (.ase layer flag 64)
 
   BackgroundLayerFlags = LockMove | Background,
 };
@@ -46,20 +51,34 @@ protected:
   Layer(ObjectType type, Sprite* sprite);
 
 public:
+  using Uuid = std::array<uint8_t, 16>;
+
   virtual ~Layer();
 
   virtual size_t getMemSize() const override;
 
   std::string name() const { return m_name; }
   void setName(const std::string& name) { m_name = name; }
+  std::string fullPath() const;
 
   Sprite* sprite() const { return m_sprite; }
   LayerFolder* parent() const { return m_parent; }
   void setParent(LayerFolder* folder) { m_parent = folder; }
 
-  // Gets the previous sibling of this layer.
+  // Gets the previous/next sibling of this layer within the same parent.
   Layer* getPrevious() const;
   Layer* getNext() const;
+
+  // Post-order whole-hierarchy navigation (children before their parent folder).
+  Layer* getPreviousInWholeHierarchy() const;
+  Layer* getNextInWholeHierarchy() const;
+
+  int ancestorDepth() const;
+  bool hasAncestor(const Layer* ancestor) const;
+  bool isVisibleHierarchy() const;
+  bool isEditableHierarchy() const;
+  bool isMovableHierarchy() const;
+  bool isBrowsable() const;
 
   bool isImage() const { return type() == ObjectType::LayerImage; }
   bool isFolder() const { return type() == ObjectType::LayerFolder; }
@@ -70,12 +89,20 @@ public:
   bool isEditable() const { return hasFlags(LayerFlags::Editable); }
   bool isMovable() const { return !hasFlags(LayerFlags::LockMove); }
   bool isContinuous() const { return hasFlags(LayerFlags::Continuous); }
+  bool isCollapsed() const { return hasFlags(LayerFlags::Collapsed); }
+  bool isExpanded() const { return !hasFlags(LayerFlags::Collapsed); }
+  bool isReference() const { return hasFlags(LayerFlags::Reference); }
 
   void setBackground(bool state) { switchFlags(LayerFlags::Background, state); }
   void setVisible(bool state) { switchFlags(LayerFlags::Visible, state); }
   void setEditable(bool state) { switchFlags(LayerFlags::Editable, state); }
   void setMovable(bool state) { switchFlags(LayerFlags::LockMove, !state); }
   void setContinuous(bool state) { switchFlags(LayerFlags::Continuous, state); }
+  void setCollapsed(bool state) { switchFlags(LayerFlags::Collapsed, state); }
+  void setExpanded(bool state) { switchFlags(LayerFlags::Collapsed, !state); }
+
+  const std::optional<Uuid>& uuid() const { return m_uuid; }
+  void setUuid(const std::optional<Uuid>& uuid) { m_uuid = uuid; }
 
   LayerFlags flags() const { return m_flags; }
 
@@ -99,7 +126,8 @@ private:
   std::string m_name;    // layer name
   Sprite* m_sprite;      // owner of the layer
   LayerFolder* m_parent; // parent layer
-  LayerFlags m_flags;    // stack order cannot be changed
+  LayerFlags m_flags;    // layer flags
+  std::optional<Uuid> m_uuid;
 
   // Disable assigment
   Layer& operator=(const Layer& other);
@@ -162,7 +190,16 @@ public:
 
   virtual size_t getMemSize() const override;
 
-  const LayerList& getLayersList() { return m_layers; }
+  BlendMode blendMode() const { return m_blendmode; }
+  void setBlendMode(BlendMode blendmode) { m_blendmode = blendmode; }
+
+  int opacity() const { return m_opacity; }
+  void setOpacity(int opacity) { m_opacity = opacity; }
+
+  int rawAseOpacity() const { return m_rawAseOpacity; }
+  void setRawAseOpacity(int rawOpacity) { m_rawAseOpacity = rawOpacity; }
+
+  const LayerList& getLayersList() const { return m_layers; }
   LayerIterator getLayerBegin() { return m_layers.begin(); }
   LayerIterator getLayerEnd() { return m_layers.end(); }
   LayerConstIterator getLayerBegin() const { return m_layers.begin(); }
@@ -173,8 +210,9 @@ public:
   void removeLayer(Layer* layer);
   void stackLayer(Layer* layer, Layer* after);
 
-  Layer* getFirstLayer() { return (m_layers.empty() ? NULL : m_layers.front()); }
-  Layer* getLastLayer() { return (m_layers.empty() ? NULL : m_layers.back()); }
+  Layer* getFirstLayer() const { return (m_layers.empty() ? nullptr : m_layers.front()); }
+  Layer* getLastLayer() const { return (m_layers.empty() ? nullptr : m_layers.back()); }
+  Layer* getFirstDescendant() const;
 
   void getCels(CelList& cels) const override;
   void displaceFrames(frame_t fromThis, frame_t delta) override;
@@ -182,6 +220,9 @@ public:
 private:
   void destroyAllLayers();
 
+  BlendMode m_blendmode = BlendMode::NORMAL;
+  int m_opacity = 255;
+  int m_rawAseOpacity = 0;
   LayerList m_layers;
 };
 

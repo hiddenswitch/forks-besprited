@@ -7,6 +7,11 @@
 #pragma once
 
 #include "she/display.h"
+#ifdef __EMSCRIPTEN__
+#include "gfx/region.h"
+#include <atomic>
+#include <mutex>
+#endif
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -31,6 +36,8 @@ public:
   bool setIcon(Surface*) override;
   [[nodiscard]] int width() const override;
   [[nodiscard]] int height() const override;
+  void setWidth(int width) { m_width = width; }
+  void setHeight(int height) { m_height = height; }
   [[nodiscard]] int originalWidth() const override;
   [[nodiscard]] int originalHeight() const override;
   void setOriginalWidth(int width);
@@ -58,6 +65,19 @@ public:
   void* nativeHandle() override;
 
   void present() override;
+#ifdef __EMSCRIPTEN__
+  bool tryPresentMainThread();
+  void requestRepaint()
+  {
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    m_repaintRequested = true;
+    m_hasPendingPresent.store(true, std::memory_order_release);
+  }
+  [[nodiscard]] bool hasPendingPresent() const
+  {
+    return m_hasPendingPresent.load(std::memory_order_acquire);
+  }
+#endif
   SDL_Renderer* renderer() { return m_renderer; }
   SDL_Window* window() { return m_window; }
 
@@ -74,8 +94,16 @@ private:
   NativeCursor m_nativeCursor;
   int m_restoredWidth;
   int m_restoredHeight;
+  std::string m_title;
   bool m_isFullscreen = false;
   bool m_dirty = true;
+#ifdef __EMSCRIPTEN__
+  mutable std::mutex m_presentMutex;
+  std::atomic<bool> m_hasPendingPresent{true};
+  std::atomic<bool> m_immediatePresentScheduled{false};
+  gfx::Region m_dirtyRegion;
+  bool m_repaintRequested = false;
+#endif
 };
 
 extern SDL3Display* unique_display;

@@ -150,7 +150,7 @@ script::HttpResult performRequest(const std::string& url, const std::string& met
         const bodySize = get('bodySize');
 
         const parsedHeaders = {};
-        headers.split('\n').forEach(line = > {
+        headers.split('\n').forEach(line => {
           const i = line.indexOf(':');
           if (i > 0)
             parsedHeaders[line.substring(0, i).trim()] = line.substring(i + 1).trim();
@@ -211,15 +211,14 @@ script::HttpResult performRequest(const std::string& url, const std::string& met
         try
         {
           fetch(url, {method, mode : 'cors', headers : parsedHeaders, body})
-              .then(response =
-                        >
+              .then(response =>
                         {
                           const headerPairs = [];
-                          response.headers.forEach((value, name) = > headerPairs.push([ name, value ]));
-                          return response.arrayBuffer().then(buffer = > finish(response.status, 0, response.statusText,
+                          response.headers.forEach((value, name) => headerPairs.push([ name, value ]));
+                          return response.arrayBuffer().then(buffer => finish(response.status, 0, response.statusText,
                                                                                headerPairs, new Uint8Array(buffer)));
                         })
-              .catch(ex = > finish(0, 1, String(ex && ex.message ? ex.message : ex), [], new Uint8Array(0)));
+              .catch(ex => finish(0, 1, String(ex && ex.message ? ex.message : ex), [], new Uint8Array(0)));
         }
         catch (ex)
         {

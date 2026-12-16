@@ -109,11 +109,13 @@ void ClearMask::clear() const
   }
 
   ASSERT(it == maskBits.end());
+  image->incrementVersion();
 }
 
 void ClearMask::restore() const
 {
   copy_image(m_dstImage->image(), m_copy.get(), m_boundsX, m_boundsY);
+  m_dstImage->image()->incrementVersion();
 }
 
 } // namespace app::cmd

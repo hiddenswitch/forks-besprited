@@ -38,8 +38,20 @@
 
 #include <memory>
 
+#ifdef __EMSCRIPTEN__
+#include <atomic>
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#include <fstream>
+#endif
+
 namespace app
 {
+
+#ifdef __EMSCRIPTEN__
+bool g_workshopAsyncSaveActive = false;
+bool g_workshopAsyncSaveQueued = false;
+#endif
 
 class SaveAsCopyDelegate : public FileSelectorDelegate
 {
@@ -113,7 +125,11 @@ static bool save_document_in_background(const Context* context, const Document* 
   // is pumped by the headless pump, and a Job worker would leave the
   // main thread blocked in waitJob() with nothing to pump the reply
   // (deadlock). Built-in formats keep the Job path.
-  if (!App::instance()->isGui() && dynamic_cast<ScriptFileFormat*>(fop->format()))
+  if ((!App::instance()->isGui() && dynamic_cast<ScriptFileFormat*>(fop->format()))
+#ifdef __EMSCRIPTEN__
+      || document->filename() == "/tmp/project.aseprite"
+#endif
+  )
   {
     try
     {
@@ -149,15 +165,86 @@ static bool save_document_in_background(const Context* context, const Document* 
     return false;
   }
 
+#ifdef __EMSCRIPTEN__
+  if (document->filename() == "/tmp/project.aseprite")
+  {
+    if (g_workshopAsyncSaveActive)
+    {
+      // Read the saved MEMFS bytes directly in C++ into a 2-slot shared ring buffer
+      // and hand off via MAIN_THREAD_ASYNC_EM_ASM so the 120 Hz UI worker pthread
+      // never stalls in emscripten_futex_wait waiting for main-thread proxy wakeup.
+      static std::vector<uint8_t> s_savedRing[4];
+      static size_t s_savedSlot = 0;
+      auto& savedBuf = s_savedRing[s_savedSlot];
+      s_savedSlot = (s_savedSlot + 1) & 3;
+
+      std::ifstream in(document->filename(), std::ios::binary | std::ios::ate);
+      const auto sz = in ? static_cast<std::streamoff>(in.tellg()) : std::streamoff(-1);
+      if (!in || sz < 128)
+      {
+        const_cast<Document*>(document)->impossibleToBackToSavedState();
+        return false;
+      }
+      savedBuf.resize(static_cast<size_t>(sz));
+      in.seekg(0, std::ios::beg);
+      if (!in.read(reinterpret_cast<char*>(savedBuf.data()), sz))
+      {
+        const_cast<Document*>(document)->impossibleToBackToSavedState();
+        return false;
+      }
+      g_workshopAsyncSaveQueued = true;
+      MAIN_THREAD_ASYNC_EM_ASM(
+          {
+            Module._pendingWorkshopSave = Promise.resolve(Module.persistProjectBytes($0, $1));
+          },
+          savedBuf.data(),
+          static_cast<int>(savedBuf.size()));
+    }
+    else
+    {
+      std::atomic<int32_t> result{0};
+      MAIN_THREAD_EM_ASM({
+        const slot = $0;
+        const path = UTF8ToString($1);
+        const finish = ok => {
+          Atomics.store(HEAP32, slot >>> 2, ok ? 1 : -1);
+          Atomics.notify(HEAP32, slot >>> 2, 1);
+        };
+        try {
+          Promise.resolve(Module.persistProjectFile(path)).then(finish, () => finish(false));
+        } catch (e) {
+          finish(false);
+        }
+      }, &result, document->filename().c_str());
+      while (!result.load())
+        emscripten_futex_wait(&result, 0, 1000);
+      if (result.load() < 0)
+      {
+        Console().error("Project save failed. Your edits are still open; save again to retry.");
+        const_cast<Document*>(document)->impossibleToBackToSavedState();
+        return false;
+      }
+    }
+  }
+#endif
   if (context->isUIAvailable() && App::instance()->isGui())
   {
-    App::instance()->recentFiles()->addRecentFile(document->filename().c_str());
+    bool isEphemeralWorkshopFile = false;
+#ifdef __EMSCRIPTEN__
+    if (document->filename() == "/tmp/project.aseprite")
+      isEphemeralWorkshopFile = true;
+#endif
+    if (!isEphemeralWorkshopFile)
+      App::instance()->recentFiles()->addRecentFile(document->filename().c_str());
     if (mark_as_saved)
       const_cast<Document*>(document)->markAsSaved();
 
-    std::string status = i18n("File {file}, saved.");
-    base::replace_string(status, "{file}", document->name());
-    StatusBar::instance()->setStatusText(2000, "%s", status.c_str());
+    if (!isEphemeralWorkshopFile)
+    {
+      std::string status = i18n("File {file}, saved.");
+      base::replace_string(status, "{file}", document->name());
+      StatusBar::instance()->setStatusText(2000, "%s", status.c_str());
+    }
   }
   return true;
 }
@@ -315,10 +402,10 @@ void SaveFileCommand::onExecute(Context* context)
   // save it directly without user interaction.
   if (document->isAssociatedToFile())
   {
-    ContextWriter writer(context);
-    Document* documentWriter = writer.document();
+    ContextReader reader(context);
+    const Document* documentReader = reader.document();
 
-    save_document_in_background(context, documentWriter, true, m_filenameFormat.c_str());
+    save_document_in_background(context, documentReader, true, m_filenameFormat.c_str());
   }
   // If the document isn't associated to a file, we must to show the
   // save-as dialog to the user to select for first time the file-name

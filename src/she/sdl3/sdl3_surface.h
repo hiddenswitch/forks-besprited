@@ -46,6 +46,7 @@ public:
   void unlock() override;
   void setDrawMode(DrawMode mode, int param) override;
   void applyScale(int scale) override;
+  void setOpaqueBlit(bool opaque) override;
   void* nativeHandle() override;
   void clear() override;
   [[nodiscard]] uint8_t* getData(int x, int y) const override;

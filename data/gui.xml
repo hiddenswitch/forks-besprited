@@ -68,6 +68,9 @@
       <key command="LayerProperties" shortcut="Shift+P" />
       <key command="LayerVisibility" shortcut="Shift+X" />
       <key command="NewLayer" shortcut="Ctrl+Shift+N" mac="Cmd+Shift+N" label="LYR+"/>
+      <key command="NewGroup" shortcut="Alt+Shift+N" label="GRP+"/>
+      <key command="GroupLayers" shortcut="Ctrl+G" mac="Cmd+G" />
+      <key command="UngroupLayers" shortcut="Ctrl+Shift+G" mac="Cmd+Shift+G" />
       <key command="DuplicateLayer" shortcut="Ctrl+J" mac="Cmd+J" />
       <key command="MergeDownLayer" shortcut="Ctrl+E" mac="Cmd+E" />
       <key command="FlattenLayers" shortcut="Ctrl+Shift+E" mac="Cmd+Shift+E" />
@@ -509,9 +512,9 @@
 
       <!-- Mouse wheel modifiers: the wheel direction/axis is not part of
            the shortcut, an empty shortcut means "no modifier" -->
-      <key action="WheelScrollV" shortcut="" />
+      <key action="WheelScrollV" shortcut="" web="Ctrl" />
       <key action="WheelScrollH" shortcut="Shift" />
-      <key action="WheelZoom" shortcut="Ctrl" mac="Cmd" />
+      <key action="WheelZoom" shortcut="Ctrl" mac="Cmd" web="" />
       <key action="WheelFrame" shortcut="Ctrl+Shift" mac="Cmd+Shift" />
       <key action="WheelFgColor" shortcut="Alt" />
       <key action="WheelBgColor" shortcut="Alt+Shift" />
@@ -686,6 +689,9 @@
         <item command="LayerVisibility" text="&amp;Visible" />
         <separator />
         <item command="NewLayer" text="&amp;New Layer" />
+        <item command="NewGroup" text="New &amp;Group" />
+        <item command="GroupLayers" text="G&amp;roup Layers" />
+        <item command="UngroupLayers" text="&amp;Ungroup" />
         <item command="RemoveLayer" text="&amp;Remove Layer" />
         <item command="BackgroundFromLayer" text="&amp;Background from Layer" />
         <item command="LayerFromBackground" text="&amp;Layer from Background" />
@@ -873,6 +879,9 @@
       <item command="LayerProperties" text="&amp;Properties..." />
       <separator />
       <item command="NewLayer" text="&amp;New" />
+      <item command="NewGroup" text="New &amp;Group" />
+      <item command="GroupLayers" text="&amp;Group" />
+      <item command="UngroupLayers" text="&amp;Ungroup" />
       <item command="RemoveLayer" text="&amp;Remove" />
       <item command="BackgroundFromLayer" text="&amp;Background from Layer" />
       <item command="LayerFromBackground" text="&amp;Layer from Background" />
@@ -924,6 +933,28 @@
     <menu id="frame_tag_popup">
       <item command="FrameTagProperties" text="Tag &amp;Properties..." />
       <item command="RemoveFrameTag" text="&amp;Remove Tag" />
+    </menu>
+
+    <menu id="selection_popup">
+      <item command="Cut" text="Cu&amp;t" />
+      <item command="Copy" text="&amp;Copy" />
+      <item command="CopyMerged" text="Copy Mer&amp;ged" />
+      <item command="Paste" text="&amp;Paste" />
+      <item command="Clear" text="C&amp;lear" />
+      <separator />
+      <item command="DeselectMask" text="&amp;Deselect" />
+      <item command="MaskAll" text="Select &amp;All" />
+      <item command="InvertMask" text="&amp;Inverse" />
+      <separator />
+      <item command="NewBrush" text="New &amp;Brush" />
+      <item command="Flip" text="Flip &amp;Horizontal">
+        <param name="target" value="mask" />
+        <param name="orientation" value="horizontal" />
+      </item>
+      <item command="Flip" text="Flip &amp;Vertical">
+        <param name="target" value="mask" />
+        <param name="orientation" value="vertical" />
+      </item>
     </menu>
 
     <menu id="palette_popup">

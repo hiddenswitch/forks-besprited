@@ -46,7 +46,7 @@ CelsRange::iterator::iterator(const Sprite* sprite, frame_t first, frame_t last,
         break;
       m_cel = nullptr;
     }
-    layer = layer->getNext();
+    layer = layer->getNextInWholeHierarchy();
   }
   if (m_cel && flags == CelsRange::UNIQUE)
     m_visited.insert(m_cel->data()->id());
@@ -83,7 +83,7 @@ CelsRange::iterator& CelsRange::iterator::operator++()
           break;
       }
     }
-    layer = layer->getNext();
+    layer = layer->getNextInWholeHierarchy();
     first = m_first;
   }
   return *this;

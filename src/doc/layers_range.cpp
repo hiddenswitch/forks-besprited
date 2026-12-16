@@ -48,7 +48,7 @@ LayersRange::iterator& LayersRange::iterator::operator++()
   if (m_cur > m_last)
     m_layer = nullptr;
   else
-    m_layer = m_layer->getNext();
+    m_layer = m_layer->getNextInWholeHierarchy();
 
   return *this;
 }

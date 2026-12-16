@@ -82,6 +82,8 @@ private:
   // True if the image was discarded (e.g. when a "Cut" command was
   // used to remove the dragged image).
   bool m_discarded;
+  bool m_rightClickPendingPopup;
+  gfx::Point m_rightClickPressPos;
 
   base::ScopedConnection m_ctxConn;
   base::ScopedConnection m_opaqueConn;

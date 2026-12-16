@@ -112,9 +112,17 @@ public:
   // When a part of the sprite will be exposed.
   virtual void onExposeSpritePixels(const gfx::Region& rgn) {}
 
+  // Called if mouse capture is revoked externally (e.g. a popup menu or dialog opens mid-drag).
+  virtual void onCaptureLost(Editor* editor) {}
+
   // Returns true if the this state requires the brush-preview as
   // drawing cursor.
   virtual bool requireBrushPreview() { return false; }
+
+  // Returns true if this state requires every intermediate mouse/pointer
+  // sample during a drag (e.g. freehand brush curves), rather than coalescing
+  // consecutive motion events within a frame.
+  [[nodiscard]] virtual bool requireEveryMouseMove() const { return false; }
 
   // Returns true if this state accept the given quicktool.
   virtual bool acceptQuickTool(tools::Tool* tool) { return true; }

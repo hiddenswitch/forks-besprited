@@ -18,8 +18,11 @@
 #include "doc/object.h"
 #include "doc/pixel_format.h"
 #include "doc/sprite_position.h"
+#include "doc/slice.h"
 #include "gfx/rect.h"
 
+#include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace doc
@@ -97,6 +100,15 @@ public:
   LayerIndex layerToIndex(const Layer* layer) const;
 
   void getLayersList(std::vector<Layer*>& layers) const;
+  void allLayers(std::vector<Layer*>& layers) const;
+  void allImageLayers(std::vector<Layer*>& layers) const;
+  void allVisibleImageLayers(std::vector<Layer*>& layers) const;
+  void allBrowsableLayers(std::vector<Layer*>& layers) const;
+  Layer* findLayerByPath(std::string_view pathOrName) const;
+
+  uint32_t aseHeaderFlags() const { return m_aseHeaderFlags; }
+  void setAseHeaderFlags(uint32_t flags) { m_aseHeaderFlags = flags; }
+  bool hasGroupOpacityFlag() const { return (m_aseHeaderFlags & 2u) != 0; }
 
   ////////////////////////////////////////
   // Palettes
@@ -128,6 +140,12 @@ public:
   void setFrameDuration(frame_t frame, int msecs);
   void setFrameRangeDuration(frame_t from, frame_t to, int msecs);
   void setDurationForAllFrames(int msecs);
+
+  std::vector<uint8_t>& colorProfileBytes() { return m_colorProfileBytes; }
+  const std::vector<uint8_t>& colorProfileBytes() const { return m_colorProfileBytes; }
+
+  std::vector<Slice>& slices() { return m_slices; }
+  const std::vector<Slice>& slices() const { return m_slices; }
 
   const FrameTags& frameTags() const { return m_frameTags; }
   FrameTags& frameTags() { return m_frameTags; }
@@ -171,7 +189,10 @@ private:
   // Transparent color used in indexed images
   color_t m_transparentColor;
 
+  std::vector<Slice> m_slices;
+  std::vector<uint8_t> m_colorProfileBytes;
   FrameTags m_frameTags;
+  uint32_t m_aseHeaderFlags = 1u;
 
   // Disable default constructor and copying
   Sprite();

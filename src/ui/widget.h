@@ -181,6 +181,8 @@ public:
   void setTheme(Theme* theme);
   void initTheme();
 
+  [[nodiscard]] virtual bool requireEveryMouseMove() const { return false; }
+
   // ===============================================================
   // PARENTS & CHILDREN
   // ===============================================================

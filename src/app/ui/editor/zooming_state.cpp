@@ -104,4 +104,9 @@ bool ZoomingState::onUpdateStatusBar(Editor* editor)
   return false;
 }
 
+void ZoomingState::onCaptureLost(Editor* editor)
+{
+  editor->backToPreviousState();
+}
+
 } // namespace app

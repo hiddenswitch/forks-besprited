@@ -149,7 +149,7 @@ public:
   void updateEditor();
 
   // Draws the sprite taking care of the whole clipping region.
-  void drawSpriteClipped(const gfx::Region& updateRegion);
+  void drawSpriteClipped(const gfx::Region& updateRegion, bool onlyChangedPixels = false);
   void drawSpriteUnclippedRect(ui::Graphics* g, const gfx::Rect& rc);
 
   void flashCurrentLayer();
@@ -229,6 +229,7 @@ public:
 
   // IColorSource
   app::Color getColorByPosition(const gfx::Point& pos) override;
+  [[nodiscard]] bool requireEveryMouseMove() const override { return m_state && m_state->requireEveryMouseMove(); }
 
 protected:
   bool onProcessMessage(ui::Message* msg) override;

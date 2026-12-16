@@ -18,6 +18,7 @@
 #include "app/context.h"
 #include "app/context_access.h"
 #include "app/document_api.h"
+#include "app/cmd/set_sprite_size.h"
 #include "app/ini_file.h"
 #include "app/job.h"
 #include "app/modules/gui.h"
@@ -154,7 +155,7 @@ protected:
     }
 
     // resize sprite
-    api.setSpriteSize(m_sprite, m_new_width, m_new_height);
+    transaction.execute(new cmd::SetSpriteSize(m_sprite, m_new_width, m_new_height, cmd::SetSpriteSize::Slices::Scale));
 
     // commit changes
     transaction.commit();
