@@ -155,6 +155,9 @@ Manager::~Manager()
 void Manager::setDisplay(she::Display* display)
 {
   m_display = display;
+#ifdef __EMSCRIPTEN__
+  m_trackCapture = false;
+#endif
   m_eventQueue = she::instance()->eventQueue();
 
   onNewDisplayConfiguration();
@@ -194,6 +197,20 @@ void Manager::flipDisplay()
     const gfx::Region canvas(gfx::Rect(0, 0, ui::display_w(), ui::display_h()));
     m_dirtyRegion &= canvas;
 #ifdef __EMSCRIPTEN__
+    if (m_trackCapture)
+    {
+      m_captureChanges |= m_dirtyRegion;
+      if (!m_scrollSource.isEmpty())
+      {
+        auto destination = m_scrollSource;
+        destination.offset(m_scrollDelta);
+        m_captureChanges |= gfx::Region(destination);
+      }
+      // A full copy is cheaper than accumulating a long series of
+      // disjoint changes when nobody requests another screenshot.
+      if (m_captureChanges.size() > 128)
+        m_trackCapture = false;
+    }
     if (!m_scrollSource.isEmpty())
     {
       if (m_display->flipScroll(m_scrollSource, m_scrollDelta, m_dirtyRegion))
@@ -1010,6 +1027,19 @@ bool Manager::isFocusMovementKey(Message* msg)
 }
 
 #ifdef __EMSCRIPTEN__
+gfx::Region Manager::takeCaptureChanges(const gfx::Rect& screen)
+{
+  gfx::Region changed(screen);
+  if (m_trackCapture && m_scrollSource.isEmpty())
+  {
+    m_captureChanges |= m_dirtyRegion;
+    changed &= m_captureChanges;
+  }
+  m_captureChanges.clear();
+  m_trackCapture = true;
+  return changed;
+}
+
 void Manager::dirtyScroll(const gfx::Rect& source, const gfx::Point& delta)
 {
   // The screen pixels have already moved. Carry a single large translation

@@ -104,6 +104,7 @@ public:
   void dirtyRect(const gfx::Rect& bounds);
 #ifdef __EMSCRIPTEN__
   void dirtyScroll(const gfx::Rect& source, const gfx::Point& delta);
+  gfx::Region takeCaptureChanges(const gfx::Rect& screen);
 #endif
 
   void _openWindow(Window* window);
@@ -149,6 +150,8 @@ private:
 #ifdef __EMSCRIPTEN__
   gfx::Rect m_scrollSource;
   gfx::Point m_scrollDelta;
+  gfx::Region m_captureChanges;
+  bool m_trackCapture = false;
 #endif
 
   WidgetsList m_messageListeners;

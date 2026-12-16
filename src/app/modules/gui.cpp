@@ -512,32 +512,35 @@ static void emitWorkshopFrameAsync(bool waitPresent)
   const int outW = std::max(1, w / step);
   const int outH = std::max(1, h / step);
 
-  static std::vector<uint32_t> captureRing[4];
-  static size_t ringSlot = 0;
-  auto& captureRgba = captureRing[ringSlot];
-  ringSlot = (ringSlot + 1) & 3;
-
-  captureRgba.resize(size_t(outW) * size_t(outH));
+  // The bridge admits one operation until its PNG worker has consumed
+  // the pixels. Keep that output and sample only changes since the previous
+  // request. The first capture, resize and fragmented updates copy fully.
+  static std::vector<uint32_t> captureRgba;
+  static int lastWidth = 0, lastHeight = 0, lastStep = 0;
+  const gfx::Rect screen(0, 0, w, h);
+  auto changed = manager->takeCaptureChanges(screen);
+  if (lastWidth != w || lastHeight != h || lastStep != step)
+  {
+    captureRgba.resize(size_t(outW) * outH);
+    changed = screen;
+    lastWidth = w;
+    lastHeight = h;
+    lastStep = step;
+  }
   const ptrdiff_t strideBytes = surface->getData(0, 1) - surface->getData(0, 0);
   const uint8_t* srcBase = surface->getData(0, 0);
-  if (step == 1)
+  for (const auto& rc : changed)
   {
-    for (int y = 0; y < outH; ++y)
-    {
-      const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y) * strideBytes);
-      uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(outW);
-      for (int x = 0; x < outW; ++x)
-        dstRow[x] = srcRow[x] | 0xFF000000u;
-    }
-  }
-  else
-  {
-    for (int y = 0; y < outH; ++y)
+    const int x0 = (rc.x + step - 1) / step;
+    const int y0 = (rc.y + step - 1) / step;
+    const int x1 = std::min(outW, (rc.x + rc.w + step - 1) / step);
+    const int y1 = std::min(outH, (rc.y + rc.h + step - 1) / step);
+    for (int y = y0; y < y1; ++y)
     {
       const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y * step) * strideBytes);
-      uint32_t* dstRow = captureRgba.data() + size_t(y) * size_t(outW);
-      for (int x = 0; x < outW; ++x)
-        dstRow[x] = srcRow[x * step] | 0xFF000000u;
+      auto* dstRow = captureRgba.data() + size_t(y) * outW;
+      for (int x = x0; x < x1; ++x)
+        dstRow[x] = srcRow[x * step] | 0xff000000u;
     }
   }
   MAIN_THREAD_ASYNC_EM_ASM(
