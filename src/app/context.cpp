@@ -16,6 +16,7 @@
 #include "app/commands/commands.h"
 #include "app/console.h"
 #include "app/document.h"
+#include "app/document_peer.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -59,6 +60,28 @@ void Context::executeCommand(Command* command, const Params& params)
   Console console;
 
   ASSERT(command != nullptr);
+#ifdef __EMSCRIPTEN__
+  if (sharedProject && activeDocument())
+  {
+    const auto& id = command->id();
+    if (id == "Undo" || id == "Redo" || id == "SaveFile")
+    {
+      sendDocumentIntent(id == "Undo"   ? R"({"action":"undo"})"
+                         : id == "Redo" ? R"({"action":"redo"})"
+                                        : R"({"action":"save"})");
+      return;
+    }
+    // Allow navigation and local tools, but never let a menu action replace a replica.
+    if (!id.starts_with("Goto") && !id.starts_with("Show") && !id.starts_with("Scroll") && id != "Zoom" &&
+        id != "FitScreen" && id != "ChangeBrush" && id != "ChangeColor" && id != "Eyedropper" && id != "SwitchColors" &&
+        id != "Cancel" && id != "Timeline" && id != "DeselectMask" && id != "Copy" && id != "CopyMerged" &&
+        id != "PixelPerfectMode" && id != "PlayAnimation" && id != "SnapToGrid")
+    {
+      sendDocumentIntent(R"({"action":"unsupported"})");
+      return;
+    }
+  }
+#endif
 
   LOG("Context: Executing command '%s'...\n", command->id().c_str());
   try

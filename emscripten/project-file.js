@@ -1,6 +1,8 @@
 // Loaded as Emscripten --pre-js. File permissions and revision commits belong to the host.
 if (typeof window !== 'undefined' && window.parent !== window) {
   let connection;
+  let shared = false;
+  Module.documentIntent = json => connection.postMessage({type:'document-intent', intent:JSON.parse(json)});
   const file = '/tmp/project.aseprite';
   const pending = new Map();
   let serial = 0;
@@ -158,7 +160,17 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
+  let paintDeadline = 0;
   Module.workshopFailed = message => {
+    // A tool loop owns the shared scratch buffers until pointer release.
+    // Retry only a pre-transaction refusal, never a failed save or a timeout.
+    if (message === 'Document busy' && operation && performance.now() < paintDeadline) {
+      const id = operation;
+      setTimeout(() => {
+        if (operation === id) dispatch('/tmp/workshop-paint');
+      }, 16);
+      return;
+    }
     Module._recordBespritedEvent?.('bridge-failed', { id: operation, message });
     Module._workshopAsyncSave = false;
     Module._pendingWorkshopSave = undefined;
@@ -288,11 +300,16 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       try { copyOnly = needsConvertedCopy(data.bytes); }
       catch (error) { connection.postMessage({type: 'open-failed', message: error.message}); return; }
       if (copyOnly) connection.postMessage({type: 'conversion-required'});
+      if (data.shared) {
+        shared = true;
+        Module._enableSharedDocument();
+      }
       FS.writeFile(file, new Uint8Array(data.bytes));
       opened = true;
       dispatch(file);
     } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
       operation = data.id;
+      paintDeadline = data.action === 'paint' ? performance.now() + 2000 : 0;
       Module._pendingWorkshopSave = undefined;
       Module._workshopAsyncSave = (
         data.action === 'paint' ||
@@ -302,7 +319,12 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         data.action === 'set-layer-visibility'
       );
       try {
-        if (data.action === 'capture') dispatch('/tmp/workshop-capture');
+        if (shared && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
+          throw new Error('Use the document service for shared edits');
+        if (shared && data.action === 'apply-commit') {
+          FS.writeFile('/tmp/workshop-paint', data.body);
+          dispatch('/tmp/workshop-paint');
+        } else if (data.action === 'capture') dispatch('/tmp/workshop-capture');
         else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
         else if (data.action === 'inspect-document') {
           const queryJson = JSON.stringify(data.query ?? {});
@@ -377,13 +399,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     connection.onmessage = handleHostMessage;
     if (ready) {
       publishWatchdogSharedMemory();
-      connection.postMessage({ type: 'ready' });
+      connection.postMessage({ type: 'ready', documentProtocol: 1 });
     }
   });
   Module.projectFileReady = () => {
     ready = true;
     publishWatchdogSharedMemory();
-    connection?.postMessage({ type: 'ready' });
+    connection?.postMessage({ type: 'ready', documentProtocol: 1 });
   };
   function sendSaveBufferToHost(bytes) {
     const id = ++serial;

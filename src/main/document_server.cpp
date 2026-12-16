@@ -1,0 +1,165 @@
+// Copyright (C) 2026 Veritaware
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "app/app.h"
+#include "app/context.h"
+#include "app/document.h"
+#include "app/document_engine.h"
+#include "app/file/file.h"
+#include "doc/layer.h"
+#include "doc/site.h"
+#include "doc/sprite.h"
+#include "render/render.h"
+#include <iostream>
+#include <algorithm>
+#include "doc/image.h"
+#include "doc/cel.h"
+#include "doc/palette.h"
+#include "doc/primitives.h"
+#include <sstream>
+#include <memory>
+
+namespace
+{
+class WorkerContext final : public app::Context
+{
+  void onGetActiveSite(doc::Site* site) const override
+  {
+    if (documents().empty())
+      return;
+    auto* d = documents().back();
+    site->document(d);
+    site->sprite(d->sprite());
+    site->frame(0);
+    site->layer(d->sprite()->folder()->getFirstLayer());
+  }
+};
+
+bool equivalent(doc::Sprite* a, doc::Sprite* b)
+{
+  if (a->pixelFormat() != b->pixelFormat() || a->transparentColor() != b->transparentColor() ||
+      app::DocumentEngine::layers(a, nullptr, 0) != app::DocumentEngine::layers(b, nullptr, 0))
+    return false;
+  std::vector<doc::Layer*> layers;
+  a->getLayersList(layers);
+  for (int frame = 0; frame < a->totalFrames(); ++frame)
+  {
+    if (a->frameDuration(frame) != b->frameDuration(frame) ||
+        (a->pixelFormat() == doc::IMAGE_INDEXED && !(*a->palette(frame) == *b->palette(frame))))
+      return false;
+    for (auto* layer : layers)
+    {
+      if (!layer->isImage())
+        continue;
+      auto first = layer->cel(frame);
+      auto other = b->indexToLayer(a->layerToIndex(layer))->cel(frame);
+      if (bool(first) != bool(other))
+        return false;
+      if (first &&
+          (first->bounds() != other->bounds() || first->opacity() != other->opacity() ||
+           first->links() != other->links() || doc::count_diff_between_images(first->image(), other->image()) != 0))
+        return false;
+    }
+  }
+  return true;
+}
+} // namespace
+
+// Private stdio protocol. The supervisor owns paths, access, ordering and journal.
+int app_main(int argc, char** argv)
+{
+  if (argc != 3)
+    return 2;
+  app::App runtime;
+  runtime.initializeCoreModulesForTesting();
+  WorkerContext ctx;
+  std::unique_ptr<app::Document> doc(app::load_document(&ctx, argv[1]));
+  if (!doc)
+    return 3;
+  app::DocumentEngine engine(ctx);
+  auto* sprite = doc->sprite();
+  std::string line;
+  while (std::getline(std::cin, line))
+  {
+    try
+    {
+      std::istringstream in(line);
+      std::string op;
+      in >> op;
+      std::ostringstream out;
+      if (op == "layers")
+        out << engine.layers(sprite, nullptr, 0);
+      else if (op == "save")
+      {
+        doc->setFilename(argv[2]);
+        if (app::save_document(&ctx, doc.get()))
+          throw std::runtime_error("Checkpoint failed");
+        WorkerContext check;
+        std::unique_ptr<app::Document> copy(app::load_document(&check, argv[2]));
+        if (!copy)
+          throw std::runtime_error("Cannot reopen checkpoint");
+        const bool same = equivalent(sprite, copy->sprite());
+        copy->close();
+        if (!same)
+          throw std::runtime_error("Layer, palette or pixel mismatch after export");
+        out << "true";
+      }
+      else if (op == "paint")
+      {
+        std::string body;
+        std::getline(in, body);
+        std::replace(body.begin(), body.end(), '|', '\n');
+        std::istringstream stream(body);
+        auto result = engine.paint(app::readPaintRequest(stream), true);
+        out << "[";
+        bool first = true;
+        for (auto& batch : result.before)
+          for (auto p : batch.pixels)
+          {
+            if (!first)
+              out << ",";
+            first = false;
+            out << "[" << batch.layerIndex << "," << p.x << "," << p.y << "," << p.color << "]";
+          }
+        out << "]";
+      }
+      else if (op == "inspect")
+      {
+        std::string scope;
+        in >> scope;
+        const auto [data, bytes] = engine.inspect(sprite, nullptr, 0, in, scope);
+        constexpr char hex[] = "0123456789abcdef";
+        out << R"({"data":)" << data << R"(,"bytes":")";
+        for (const auto byte : bytes)
+          out << hex[byte >> 4] << hex[byte & 15];
+        out << "\"}";
+      }
+      else if (op == "render")
+      {
+        int frame;
+        if (!(in >> frame) || frame < 0 || frame >= sprite->totalFrames())
+          throw std::runtime_error("Invalid frame");
+        std::unique_ptr<doc::Image> image(doc::Image::create(doc::IMAGE_RGB, sprite->width(), sprite->height()));
+        image->clear(0);
+        render::Render().renderSprite(image.get(), sprite, frame, gfx::Clip(sprite->bounds()), render::Zoom(1, 1));
+        constexpr char digits[] = "0123456789abcdef";
+        out << '"';
+        for (int y = 0; y < image->height(); ++y)
+        {
+          const auto* bytes = reinterpret_cast<const unsigned char*>(image->getPixelAddress(0, y));
+          for (int i = 0; i < image->width() * 4; ++i)
+            out << digits[bytes[i] >> 4] << digits[bytes[i] & 15];
+        }
+        out << '"';
+      }
+      else
+        throw std::runtime_error("Unknown operation");
+      std::cout << "{\"result\":" << out.str() << "}" << std::endl;
+    }
+    catch (const std::exception& e)
+    {
+      std::cout << "{\"error\":\"" << app::escapeWorkshopJsonString(e.what()) << "\"}" << std::endl;
+    }
+  }
+  doc->close();
+  return 0;
+}

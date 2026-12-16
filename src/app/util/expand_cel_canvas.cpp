@@ -12,6 +12,8 @@
 #include "app/util/expand_cel_canvas.h"
 
 #include "app/app.h"
+#include "app/document_peer.h"
+#include <sstream>
 #include "app/cmd/add_cel.h"
 #include "app/cmd/clear_cel.h"
 #include "app/cmd/copy_region.h"
@@ -142,6 +144,43 @@ ExpandCelCanvas::~ExpandCelCanvas()
     // Do nothing
   }
 }
+
+bool ExpandCelCanvas::busy()
+{
+  return singleton != nullptr;
+}
+
+#ifdef __EMSCRIPTEN__
+void ExpandCelCanvas::submitPreview()
+{
+  std::ostringstream out;
+  out << R"({"action":"paint","native":true,"frame":)" << m_frame << R"(,"pixels":[)";
+  size_t count = 0;
+  const auto layer = int(m_sprite->layerToIndex(m_layer));
+  for (const auto& r : m_validDstRegion)
+    for (int y = r.y; y < r.y + r.h; ++y)
+      for (int x = r.x; x < r.x + r.w; ++x)
+      {
+        const int px = x + m_bounds.x, py = y + m_bounds.y;
+        if (!m_sprite->bounds().contains(gfx::Point(px, py)))
+          continue;
+        const int ox = px - m_origCelPos.x, oy = py - m_origCelPos.y;
+        const auto before = m_celImage && m_celImage->bounds().contains(gfx::Point(ox, oy))
+                                ? m_celImage->getPixel(ox, oy)
+                                : m_sprite->transparentColor();
+        const auto after = m_dstImage->getPixel(x, y);
+        if (before == after)
+          continue;
+        if (count++)
+          out << ',';
+        out << '[' << layer << ',' << px << ',' << py << ',' << after << ']';
+      }
+  out << "]}";
+  rollback();
+  if (count)
+    sendDocumentIntent(out.str());
+}
+#endif
 
 void ExpandCelCanvas::commit()
 {

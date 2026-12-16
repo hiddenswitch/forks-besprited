@@ -317,6 +317,8 @@ add_library(app-lib
   context.cpp
   context_flags.cpp
   document.cpp
+  document_engine.cpp
+  document_inspection.cpp
   document_api.cpp
   document_exporter.cpp
   document_range_ops.cpp

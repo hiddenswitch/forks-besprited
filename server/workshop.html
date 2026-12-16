@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Riviera · Shared Workshop</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#202022;color:#fcebd4;font:14px system-ui;display:flex;flex-direction:column;height:100dvh}
+header,form{display:flex;align-items:center;gap:.7em;flex-wrap:wrap;padding:.6em}header{background:#302f36}
+button,input{font:inherit;padding:.5em .8em;color:inherit;background:#45424b;border:1px solid #65636e;border-radius:4px}
+button:enabled{cursor:pointer}button:disabled{opacity:.6}button[aria-pressed=true]{color:#252428;background:#ffda93}
+output{margin-left:auto}main{flex:1;position:relative}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+[hidden]{display:none}aside{padding:.65em;background:#62382b}a{color:inherit;margin-left:1em}
+</style>
+<form id="login">
+  <label>Workshop access token <input id="key" type="password" required minlength="32" autocomplete="off"></label>
+  <button>Open shared workspace</button>
+</form>
+<header hidden>
+  <button data-doc="kitchen">Riviera Board.aseprite</button>
+  <button data-doc="components">Italian-components.aseprite</button>
+  <button id="save" disabled>Save to project</button>
+  <output aria-live="polite"></output>
+</header>
+<aside hidden role="alert"></aside>
+<main></main>
+<script>var exports = {};</script>
+<script src="bridge.js"></script>
+<script>
+const main=document.querySelector("main"),notice=document.querySelector("output"),alertBox=document.querySelector("aside");
+const tabs=[...document.querySelectorAll("[data-doc]")],sessions=new Map();
+const form=document.querySelector("form"),save=document.querySelector("#save");
+let token,active;
+function error(name,err,draft){
+  alertBox.hidden=false;
+  const line=document.createElement("div");
+  line.textContent=name+" · "+err.message;
+  alertBox.append(line);
+  if(draft?.action==="paint"){
+    const link=document.createElement("a");
+    link.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));
+    link.download=name+"-unsent.json";
+    link.textContent="Download unsent stroke";
+    line.append(link);
+  }
+}
+async function select(tab){
+  const name=tab.dataset.doc;
+  active=name;
+  save.disabled=true;
+  notice.textContent="Connecting…";
+  for(const other of tabs)other.setAttribute("aria-pressed",String(other===tab));
+  if(!sessions.has(name)){
+    const frame=document.createElement("iframe");
+    frame.title=tab.textContent;
+    const loaded=new Promise(resolve=>frame.onload=resolve);
+    frame.src="besprited.html";
+    main.append(frame);
+    const url=new URL("documents",location.href);
+    url.protocol=location.protocol==="https:"?"wss:":"ws:";
+    const ready=loaded.then(()=>exports.connectSharedIframe(frame,{url:String(url),document:name,token},
+      (err,draft)=>error(name,err,draft)));
+    sessions.set(name,{frame,ready});
+  }
+  for(const [id,{frame}] of sessions)frame.hidden=id!==name;
+  const {frame,ready}=sessions.get(name);
+  try{
+    const session=await ready;
+    if(active!==name)return;
+    frame.contentWindow.focus();
+    notice.textContent="Shared · brush and eraser";
+    save.disabled=false;
+    save.onclick=async()=>{
+      save.disabled=true;
+      try{
+        const result=await session.submit({action:"save"});
+        if(active===name)notice.textContent="Saved revision "+result.saved;
+      }catch(err){error(name,err)}finally{if(active===name)save.disabled=false}
+    };
+  }catch(err){
+    error(name,err);
+    frame.remove();
+    sessions.delete(name);
+    if(!sessions.size)form.hidden=false;
+  }
+}
+for(const tab of tabs)tab.onclick=()=>select(tab);
+form.onsubmit=e=>{
+  e.preventDefault();
+  token=form.querySelector("input").value;
+  form.reset();
+  form.hidden=true;
+  document.querySelector("header").hidden=false;
+  select(tabs[0]);
+};
+</script>
+</html>

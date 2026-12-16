@@ -25,7 +25,7 @@ const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 
-const MCP_DIST = path.resolve(__dirname, "../../../besprited-mcp/dist");
+const MCP_DIST = process.env.BESPRITED_MCP_DIR ? path.resolve(process.env.BESPRITED_MCP_DIR, "dist") : path.resolve(__dirname, "../../../besprited-mcp/dist");
 const {
   launchBespritedPlaywrightHost,
   callBespritedUnixSocket,

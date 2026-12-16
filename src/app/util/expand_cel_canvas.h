@@ -55,6 +55,10 @@ public:
   // information in the undo history so the user can undo the
   // modifications in the canvas.
   void commit();
+#ifdef __EMSCRIPTEN__
+  void submitPreview();
+#endif
+  static bool busy();
 
   // Restore the cel as its original state as when ExpandCelCanvas()
   // was created.

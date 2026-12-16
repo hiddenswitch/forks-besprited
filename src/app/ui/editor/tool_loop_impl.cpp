@@ -20,6 +20,7 @@
 #include "app/context.h"
 #include "app/context_access.h"
 #include "app/document_undo.h"
+#include "app/document_peer.h"
 #include "app/modules/gui.h"
 #include "app/modules/palettes.h"
 #include "app/pref/preferences.h"
@@ -387,6 +388,14 @@ public:
         {
           ContextReader reader(m_context, 500);
           ContextWriter writer(reader, 500);
+#ifdef __EMSCRIPTEN__
+          if (sharedProject)
+          {
+            m_expandCelCanvas->submitPreview();
+            m_document->notifySpritePixelsModified(m_sprite, m_dirtyArea, m_frame);
+            return;
+          }
+#endif
           m_expandCelCanvas->commit();
         }
         catch (const LockedDocumentException& ex)

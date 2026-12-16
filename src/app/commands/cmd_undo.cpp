@@ -10,6 +10,7 @@
 #include "config.h"
 #endif
 
+#include "app/document_peer.h"
 #include "app/app.h"
 #include "app/commands/command.h"
 #include "app/context_access.h"
@@ -56,6 +57,10 @@ UndoCommand::UndoCommand(Type type)
 
 bool UndoCommand::onEnabled(Context* context)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedProject)
+    return true; // Eligibility is determined by the author history.
+#endif
   ContextWriter writer(context);
   Document* document(writer.document());
   return document != nullptr &&

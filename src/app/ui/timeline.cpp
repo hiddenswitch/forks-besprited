@@ -9,6 +9,7 @@
 #include "config.h"
 #endif
 
+#include "app/document_peer.h"
 #include "app/commands/param_names.h"
 #include "app/ui/timeline.h"
 
@@ -604,6 +605,17 @@ bool Timeline::onProcessMessage(Message* msg)
 
       setHot(hitTest(msg, mouseMsg->position() - bounds().origin()));
 
+#ifdef __EMSCRIPTEN__
+      if (sharedProject && (m_hot.part == PART_HEADER_EYE || m_hot.part == PART_HEADER_PADLOCK ||
+                            m_hot.part == PART_HEADER_CONTINUOUS || m_hot.part == PART_LAYER_EYE_ICON ||
+                            m_hot.part == PART_LAYER_PADLOCK_ICON || m_hot.part == PART_LAYER_CONTINUOUS_ICON))
+      {
+        sendDocumentIntent(R"({"action":"unsupported"})");
+        m_state = STATE_STANDBY;
+        invalidate();
+        return true;
+      }
+#endif
       switch (m_hot.part)
       {
 

@@ -10,6 +10,7 @@
 #include "config.h"
 #endif
 
+#include "app/document_peer.h"
 #include "app/commands/param_names.h"
 #include "app/ui/editor/standby_state.h"
 
@@ -162,6 +163,13 @@ bool StandbyState::onMouseDown(Editor* editor, MouseMessage* msg)
   if (checkForScroll(editor, msg) || checkForZoom(editor, msg))
     return true;
 
+#ifdef __EMSCRIPTEN__
+  if (sharedProject && (clickedInk->isCelMovement() || clickedInk->isSlice()))
+  {
+    sendDocumentIntent(R"({"action":"unsupported"})");
+    return true;
+  }
+#endif
   // Move cel X,Y coordinates
   if (clickedInk->isCelMovement())
     return tryStartCelMovement(editor, msg, site, layer);

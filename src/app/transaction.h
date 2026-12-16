@@ -54,12 +54,15 @@ public:
   // (if the sprite's undo was enabled when the Transaction was
   // created).
   void commit();
+  // Replication has its own journal. Do not retain a second local undo stack.
+  void commitReplica();
 
   void execute(Cmd* cmd);
 
 private:
   void rollback();
 
+  bool m_modifying;
   Context* m_ctx;
   DocumentUndo* m_undo;
   CmdTransaction* m_cmds;
