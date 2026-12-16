@@ -354,7 +354,10 @@ EM_JS(void, setup_touch_and_typing, (), {
   const types = {pointerdown : 0, pointermove : 1, pointerup : 2, pointercancel : 3};
   const listener = event =>
   {
-    const moves = event.type == 'pointermove' ? event.getCoalescedEvents?.() : null;
+    // SDL receives the final position directly. Middle-only drags pan by
+    // screen displacement, so replaying intermediate samples wastes scroll blits.
+    const pan = event.pointerType == 'mouse' && event.buttons == 4;
+    const moves = event.type == 'pointermove' && !pan ? event.getCoalescedEvents?.() : null;
     if (event.pointerType == 'mouse')
     {
       mouse(0, 0);

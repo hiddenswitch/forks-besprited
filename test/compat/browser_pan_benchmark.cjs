@@ -332,6 +332,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
           })
         );
       };
+      const dispatchTimes = [];
       const dispatchCoalescedPointerMove = (samples, buttons = 4) => {
         const make = (pt) =>
           new PointerEvent("pointermove", {
@@ -350,7 +351,9 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         Object.defineProperty(ev, "getCoalescedEvents", {
           value: () => samples.map(make),
         });
+        const start = performance.now();
         canvas.dispatchEvent(ev);
+        if (samples.length > 1) dispatchTimes.push(performance.now() - start);
       };
 
       // Position mouse in editor center & start middle-button drag pan
@@ -468,6 +471,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         presentedFrames: st.presents.length,
         pixelShifts: st.pixelShifts,
         effectivePresentedFps: Number(((st.pixelShifts * 1000) / totalElapsedMs).toFixed(2)),
+        dispatchTimes,
         presentDeltas,
         rafDeltas,
         inputLatencies: st.inputLatencies,
@@ -582,6 +586,7 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
       pixelShifts: raw.pixelShifts,
       totalElapsedMs: raw.totalElapsedMs,
       effectivePresentedFps: raw.effectivePresentedFps,
+      batchDispatchMs: stats(raw.dispatchTimes),
       presentFrameTimeMs: stats(raw.presentDeltas),
       rafIntervalMs: stats(raw.rafDeltas),
       inputToPresentLatencyMs: stats(raw.inputLatencies),
