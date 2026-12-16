@@ -1006,7 +1006,13 @@ void Manager::_openWindow(Window* window)
   // Free all widgets of special states.
   if (window->isWantFocus())
   {
+    Widget* prevCapture = capture_widget;
     freeCapture();
+    if (prevCapture && prevCapture != window)
+    {
+      Message loseMsg(kMouseCaptureLostMessage);
+      prevCapture->sendMessage(&loseMsg);
+    }
     freeMouse();
     freeFocus();
   }

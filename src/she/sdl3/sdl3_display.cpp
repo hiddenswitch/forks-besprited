@@ -202,6 +202,11 @@ float SDL3Display::pixelDensity() const
   return density > 0.0f ? density : 1.0f;
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void bespritedWatchdogBumpPresent();
+extern "C" void bespritedWatchdogBumpWorkerFlip();
+#endif
+
 void SDL3Display::recreateSurface()
 {
   if (!m_scale)
@@ -218,19 +223,23 @@ void SDL3Display::recreateSurface()
   she::sdl::screen = newSurface;
 
 #ifdef __EMSCRIPTEN__
+  auto* newDoublebuffer = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
+  SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newDoublebuffer->nativeHandle()), SDL_BLENDMODE_NONE);
+  Surface* oldDoublebuffer = nullptr;
   {
     std::lock_guard<std::mutex> lock(m_presentMutex);
-    newSurface = new SDL3Surface(width() / m_scale, height() / m_scale, SDL3Surface::DeleteAndDestroy);
-    SDL_SetSurfaceBlendMode(static_cast<SDL_Surface*>(newSurface->nativeHandle()), SDL_BLENDMODE_NONE);
     if (m_doublebuffer)
     {
-      m_doublebuffer->blitTo(newSurface, 0, 0, 0, 0, width(), height());
-      m_doublebuffer->dispose();
+      m_doublebuffer->blitTo(newDoublebuffer, 0, 0, 0, 0, width(), height());
+      oldDoublebuffer = m_doublebuffer;
     }
-    m_doublebuffer = newSurface;
+    m_doublebuffer = newDoublebuffer;
     m_dirty = true;
-    m_dirtyRegion = gfx::Rect(0, 0, newSurface->width(), newSurface->height());
+    m_dirtyRegion = gfx::Rect(0, 0, newDoublebuffer->width(), newDoublebuffer->height());
+    m_hasPendingPresent.store(true, std::memory_order_release);
   }
+  if (oldDoublebuffer)
+    oldDoublebuffer->dispose();
 #endif
 }
 
@@ -239,71 +248,78 @@ Surface* SDL3Display::getSurface()
   return m_surface;
 }
 
-void SDL3Display::present()
-{
-  if (!m_surface)
-    return;
 #ifdef __EMSCRIPTEN__
-  if (!she::instance()->isGfxThread())
+bool SDL3Display::tryPresentMainThread()
+{
+  if (!m_surface || !she::instance()->isGfxThread())
+    return false;
+
+  static bool s_inMainThreadPresent = false;
+  if (s_inMainThreadPresent)
+    return false;
+  struct ReentrancyGuard
   {
-    bool hasDirty = false;
-    {
-      std::lock_guard<std::mutex> lock(m_presentMutex);
-      hasDirty = m_dirty || m_repaintRequested;
-    }
-    if (hasDirty && !m_immediatePresentScheduled.exchange(true, std::memory_order_acq_rel))
-    {
-      MAIN_THREAD_ASYNC_EM_ASM({ Module._scheduleImmediatePresent?.(); });
-    }
-    return;
-  }
+    ReentrancyGuard() { s_inMainThreadPresent = true; }
+    ~ReentrancyGuard() { s_inMainThreadPresent = false; }
+  } guard;
+
+  // Never block ChromeMain in emscripten_futex_wait on m_presentMutex: if the UI worker
+  // pthread is mid-blit in flip(), return false so MessageChannel retries on the next turn.
+  std::unique_lock<std::mutex> lock(m_presentMutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return false;
 
   m_immediatePresentScheduled.store(false, std::memory_order_release);
-  SDL_Texture* texture = nullptr;
+  if (!m_doublebuffer)
   {
-    std::lock_guard<std::mutex> lock(m_presentMutex);
-    if (!m_doublebuffer)
-      return;
-    if (m_repaintRequested)
-    {
-      m_dirty = true;
-      m_dirtyRegion = gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
-      m_repaintRequested = false;
-    }
-    if (!m_dirty)
-      return;
-    m_dirty = false;
+    m_hasPendingPresent.store(false, std::memory_order_release);
+    return false;
+  }
+  if (m_repaintRequested)
+  {
+    m_dirty = true;
+    m_dirtyRegion = gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
+    m_repaintRequested = false;
+  }
+  if (!m_dirty)
+  {
+    m_hasPendingPresent.store(false, std::memory_order_release);
+    return false;
+  }
+  m_dirty = false;
+  m_hasPendingPresent.store(false, std::memory_order_release);
 
-    if (m_renderer)
+  SDL_Texture* texture = nullptr;
+  gfx::Region oldDirtyToFreeOutsideLock;
+  if (m_renderer)
+  {
+    int64_t sumArea = 0;
+    for (const auto& rect : m_dirtyRegion)
+      sumArea += int64_t(rect.w) * int64_t(rect.h);
+    const gfx::Rect u = m_dirtyRegion.bounds();
+    const int64_t unionArea = int64_t(u.w) * int64_t(u.h);
+    if (m_dirtyRegion.size() > 4 && unionArea <= sumArea + 32768)
     {
-      // Coalesce fragmented scanline bands only when they cluster locally (within
-      // +32K px of bounding-box slack) so separated dirty widgets on 5K displays
-      // (e.g. Brush + StatusBar + PreviewEditor) never union into a 33-53 MB upload.
-      int64_t sumArea = 0;
+      const SDL_Rect dirty{u.x, u.y, u.w, u.h};
+      texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
+    }
+    else
+    {
       for (const auto& rect : m_dirtyRegion)
-        sumArea += int64_t(rect.w) * int64_t(rect.h);
-      const gfx::Rect u = m_dirtyRegion.bounds();
-      const int64_t unionArea = int64_t(u.w) * int64_t(u.h);
-      if (m_dirtyRegion.size() > 4 && unionArea <= sumArea + 32768)
       {
-        const SDL_Rect dirty{u.x, u.y, u.w, u.h};
+        const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
         texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
       }
-      else
-      {
-        for (const auto& rect : m_dirtyRegion)
-        {
-          const SDL_Rect dirty{rect.x, rect.y, rect.w, rect.h};
-          texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
-        }
-      }
-      m_dirtyRegion.clear();
     }
+    std::swap(oldDirtyToFreeOutsideLock, m_dirtyRegion);
   }
+  lock.unlock();
+  oldDirtyToFreeOutsideLock.clear();
+
   if (m_renderer)
   {
     if (!texture)
-      return;
+      return false;
     SDL_RenderTexture(m_renderer, texture, nullptr, nullptr);
     SDL_RenderPresent(m_renderer);
   }
@@ -311,6 +327,26 @@ void SDL3Display::present()
   {
     SDL_UpdateWindowSurface(m_window);
   }
+  bespritedWatchdogBumpPresent();
+  return true;
+}
+#endif
+
+void SDL3Display::present()
+{
+  if (!m_surface)
+    return;
+#ifdef __EMSCRIPTEN__
+  if (!she::instance()->isGfxThread())
+  {
+    if (m_hasPendingPresent.load(std::memory_order_acquire) &&
+        !m_immediatePresentScheduled.exchange(true, std::memory_order_acq_rel))
+    {
+      MAIN_THREAD_ASYNC_EM_ASM({ Module._scheduleImmediatePresent?.(); });
+    }
+    return;
+  }
+  (void)tryPresentMainThread();
 #else
   if (!she::instance()->isGfxThread())
     return;
@@ -337,14 +373,18 @@ void SDL3Display::flip(const gfx::Rect& bounds)
     const SDL_Rect rect{.x = bounds.x, .y = bounds.y, .w = bounds.w, .h = bounds.h};
     SDL_Rect dst{.x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h};
 #ifdef __EMSCRIPTEN__
-    std::lock_guard<std::mutex> lock(m_presentMutex);
-    if (!m_doublebuffer)
-      return;
-    m_dirty = true;
-    m_dirtyRegion |=
-        gfx::Region(bounds.createIntersection(gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height())));
-    SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
-                    static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst);
+    {
+      std::lock_guard<std::mutex> lock(m_presentMutex);
+      if (!m_doublebuffer)
+        return;
+      m_dirty = true;
+      m_dirtyRegion |=
+          gfx::Region(bounds.createIntersection(gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height())));
+      SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
+                      static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst);
+      m_hasPendingPresent.store(true, std::memory_order_release);
+    }
+    bespritedWatchdogBumpWorkerFlip();
 #else
     m_dirty = true;
     SDL_BlitSurfaceScaled(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,

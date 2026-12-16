@@ -50,6 +50,7 @@ namespace app
 
 #ifdef __EMSCRIPTEN__
 bool g_workshopAsyncSaveActive = false;
+bool g_workshopAsyncSaveQueued = false;
 #endif
 
 class SaveAsCopyDelegate : public FileSelectorDelegate
@@ -191,6 +192,7 @@ static bool save_document_in_background(const Context* context, const Document* 
         const_cast<Document*>(document)->impossibleToBackToSavedState();
         return false;
       }
+      g_workshopAsyncSaveQueued = true;
       MAIN_THREAD_ASYNC_EM_ASM(
           {
             Module._pendingWorkshopSave = Promise.resolve(Module.persistProjectBytes($0, $1));

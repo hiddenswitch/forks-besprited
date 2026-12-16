@@ -272,15 +272,46 @@ if (typeof window !== 'undefined') {
     }
   };
 
+  const recentEvents = (window.__bespritedRecentEvents = window.__bespritedRecentEvents || []);
+  const recordInputEvent = (kind, detail) => {
+    recentEvents.push({
+      t: Math.round(performance.now() * 100) / 100,
+      kind,
+      ...(detail || {}),
+    });
+    if (recentEvents.length > 96) recentEvents.splice(0, recentEvents.length - 96);
+  };
+  Module._recordBespritedEvent = recordInputEvent;
+
+  let wasmMainBusy = false;
+  const safePresentPending = () => {
+    if (wasmMainBusy || !Module._presentPendingDisplay) return 0;
+    wasmMainBusy = true;
+    try {
+      return Module._presentPendingDisplay() | 0;
+    } finally {
+      wasmMainBusy = false;
+    }
+  };
+
+  const safePumpInput = () => {
+    if (wasmMainBusy || !Module._pumpBrowserInput) return false;
+    wasmMainBusy = true;
+    try {
+      Module._pumpBrowserInput();
+      return true;
+    } finally {
+      wasmMainBusy = false;
+    }
+  };
+
   const scheduleChaseTimer = (windowMs) => {
     const target = performance.now() + windowMs;
     if (target > chaseDeadlineMs) chaseDeadlineMs = target;
     if (!chaseTimerId) {
       chaseTimerId = setTimeout(function chaseTick() {
         chaseTimerId = 0;
-        if (Module._presentPendingDisplay) {
-          Module._presentPendingDisplay();
-        }
+        safePresentPending();
         if (performance.now() < chaseDeadlineMs) {
           chaseTimerId = setTimeout(chaseTick, 2);
         }
@@ -290,7 +321,7 @@ if (typeof window !== 'undefined') {
 
   presentChannel.port1.onmessage = () => {
     presentScheduled = false;
-    const presented = Module._presentPendingDisplay ? Module._presentPendingDisplay() : 0;
+    const presented = safePresentPending();
     if (!presented && pendingHops > 0) {
       pendingHops--;
       presentScheduled = true;
@@ -312,19 +343,111 @@ if (typeof window !== 'undefined') {
   };
 
   Module._scheduleImmediatePresent = () => {
-    // Present synchronously on the main thread right inside the worker notification
-    // instead of waiting for an extra macrotask or 60 Hz requestAnimationFrame.
-    const presented = Module._presentPendingDisplay ? Module._presentPendingDisplay() : 0;
-    if (!presented) requestFastPresent(2);
+    // CRITICAL: Never invoke WASM exports synchronously here! MAIN_THREAD_ASYNC_EM_ASM
+    // callbacks can execute inside emscripten_futex_wait -> emscripten_main_thread_process_queued_calls()
+    // while ChromeMain already holds a non-recursive mutex (such as m_presentMutex).
+    // Schedule via MessageChannel so presentation always runs on a clean top-level macrotask turn.
+    requestFastPresent(3);
   };
 
   const pumpNow = () => {
-    if (Module._pumpBrowserInput) Module._pumpBrowserInput();
+    if (!safePumpInput()) {
+      requestFastPresent(4);
+      return;
+    }
     requestFastPresent(4);
     scheduleChaseTimer(80);
   };
 
+  const capturedPointers = new Set();
+  const bindCanvasPointerCapture = () => {
+    const canvas = Module.canvas;
+    if (!canvas || canvas._bespritedCaptureBound) return;
+    canvas._bespritedCaptureBound = true;
+    canvas.addEventListener('pointerdown', e => {
+      recordInputEvent('pointerdown', {
+        x: Math.round(e.clientX),
+        y: Math.round(e.clientY),
+        button: e.button,
+        buttons: e.buttons,
+        ctrl: e.ctrlKey,
+        shift: e.shiftKey,
+        alt: e.altKey,
+      });
+      if (e.target === canvas && typeof canvas.setPointerCapture === 'function') {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+          capturedPointers.add(e.pointerId);
+        } catch {}
+      }
+    }, {capture: true, passive: true});
+
+    const releaseCaptureForEvent = (e, kind) => {
+      recordInputEvent(kind, {
+        x: Math.round(e.clientX),
+        y: Math.round(e.clientY),
+        button: e.button,
+        buttons: e.buttons,
+      });
+      if (capturedPointers.has(e.pointerId)) {
+        capturedPointers.delete(e.pointerId);
+        try {
+          if (canvas.hasPointerCapture?.(e.pointerId)) {
+            canvas.releasePointerCapture(e.pointerId);
+          }
+        } catch {}
+      }
+    };
+    canvas.addEventListener('pointerup', e => releaseCaptureForEvent(e, 'pointerup'), {capture: true, passive: true});
+    canvas.addEventListener('pointercancel', e => releaseCaptureForEvent(e, 'pointercancel'), {capture: true, passive: true});
+    canvas.addEventListener('lostpointercapture', e => {
+      capturedPointers.delete(e.pointerId);
+      recordInputEvent('lostpointercapture', { pointerId: e.pointerId, buttons: e.buttons });
+    }, {capture: true, passive: true});
+  };
+
+  const handleWindowFocusLoss = (reason) => {
+    recordInputEvent('focus-lost', { reason });
+    const canvas = Module.canvas;
+    if (canvas && capturedPointers.size > 0) {
+      for (const pid of Array.from(capturedPointers)) {
+        capturedPointers.delete(pid);
+        try {
+          if (canvas.hasPointerCapture?.(pid)) canvas.releasePointerCapture(pid);
+        } catch {}
+      }
+    }
+    if (!wasmMainBusy && Module._notifyBrowserFocusLost) {
+      wasmMainBusy = true;
+      try {
+        Module._notifyBrowserFocusLost();
+      } finally {
+        wasmMainBusy = false;
+      }
+    } else if (Module._notifyBrowserFocusLost) {
+      setTimeout(() => {
+        if (!wasmMainBusy && Module._notifyBrowserFocusLost) {
+          wasmMainBusy = true;
+          try {
+            Module._notifyBrowserFocusLost();
+          } finally {
+            wasmMainBusy = false;
+          }
+        }
+        pumpNow();
+      }, 0);
+      return;
+    }
+    pumpNow();
+  };
+
+  window.addEventListener('blur', () => handleWindowFocusLoss('window-blur'), {capture: false, passive: true});
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) handleWindowFocusLoss('document-hidden');
+  }, {capture: false, passive: true});
+
   window.addEventListener('pointerrawupdate', e => {
+    bindCanvasPointerCapture();
     if (e.pointerType !== 'mouse') return;
     pointerInside = true;
     if (e.clientX === lastMouseX && e.clientY === lastMouseY && e.buttons === 0) return;
@@ -350,11 +473,28 @@ if (typeof window !== 'undefined') {
   }, {capture: false, passive: true});
 
   window.addEventListener('pointermove', e => {
+    bindCanvasPointerCapture();
     if (e.pointerType === 'mouse') {
       pointerInside = true;
       lastMouseX = e.clientX;
       lastMouseY = e.clientY;
       syncCursorOverlayPosition(e.clientX, e.clientY);
+      const canvas = Module.canvas;
+      // Forward outside-canvas drag moves when DOM pointer capture wasn't active (e.g. synthetic events)
+      // so near/outside-edge strokes preserve exact negative or >width/height canvas coordinates.
+      if (e.buttons !== 0 && canvas && e.target !== canvas && canvas.sdlEventHandlerPointerGeneric) {
+        canvas.sdlEventHandlerPointerGeneric({
+          pointerType: 'mouse',
+          pointerId: e.pointerId || 1,
+          button: -1,
+          buttons: e.buttons,
+          type: 'pointermove',
+          movementX: e.movementX || 0,
+          movementY: e.movementY || 0,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+      }
     }
     pumpNow();
   }, {capture: false, passive: true});
@@ -365,6 +505,13 @@ if (typeof window !== 'undefined') {
   }, {capture: false, passive: true});
 
   window.addEventListener('wheel', e => {
+    bindCanvasPointerCapture();
+    recordInputEvent('wheel', {
+      x: Math.round(e.clientX),
+      y: Math.round(e.clientY),
+      dy: Math.round(e.deltaY * 10) / 10,
+      ctrl: e.ctrlKey,
+    });
     const canvas = Module.canvas;
     if (canvas && (e.clientX !== lastMouseX || e.clientY !== lastMouseY)) {
       pointerInside = true;
@@ -390,8 +537,19 @@ if (typeof window !== 'undefined') {
     pumpNow();
   }, {capture: false, passive: true});
 
+  window.addEventListener('keydown', e => {
+    recordInputEvent('keydown', { key: e.key, code: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
+  }, {capture: true, passive: true});
+
+  window.addEventListener('keyup', e => {
+    recordInputEvent('keyup', { key: e.key, code: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey });
+  }, {capture: true, passive: true});
+
   for (const event of ['mousedown', 'mousemove', 'mouseup', 'pointerdown',
                        'pointerup', 'pointercancel', 'keydown', 'keyup', 'readFile']) {
-    window.addEventListener(event, pumpNow, {capture: false, passive: true});
+    window.addEventListener(event, () => {
+      bindCanvasPointerCapture();
+      pumpNow();
+    }, {capture: false, passive: true});
   }
 }

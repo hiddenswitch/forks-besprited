@@ -1298,6 +1298,17 @@ bool Editor::onProcessMessage(Message* msg)
     onFocusLeaveMessage();
     break;
 
+  case kMouseCaptureLostMessage:
+  {
+    EditorStatePtr holdState(m_state);
+    m_state->onCaptureLost(this);
+    App::instance()->activeToolManager()->releaseButtons();
+    m_secondaryButton = false;
+    updateToolLoopModifiersIndicators();
+    updateQuicktool();
+    break;
+  }
+
   case kMouseWheelMessage:
     if (m_sprite && hasMouse() && onMouseWheelMessage(static_cast<MouseMessage*>(msg)))
       return true;

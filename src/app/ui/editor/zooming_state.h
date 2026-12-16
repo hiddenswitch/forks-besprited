@@ -27,6 +27,7 @@ public:
   virtual bool onKeyDown(Editor* editor, ui::KeyMessage* msg) override;
   virtual bool onKeyUp(Editor* editor, ui::KeyMessage* msg) override;
   virtual bool onUpdateStatusBar(Editor* editor) override;
+  virtual void onCaptureLost(Editor* editor) override;
 
 private:
   gfx::Point m_startPos;

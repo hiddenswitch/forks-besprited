@@ -165,7 +165,7 @@ if(EMSCRIPTEN)
     --preload-file "${CMAKE_BINARY_DIR}/bin/data@/data"
     "SHELL:-s PTHREAD_POOL_SIZE=4" "SHELL:-s ALLOW_MEMORY_GROWTH=1"
     "-sMAX_WEBGL_VERSION=2" "-sEXPORTED_RUNTIME_METHODS=cwrap"
-    "-sEXPORTED_FUNCTIONS=_main,_onPointerEvent,_onTouchPointer,_onTypedText,_onTypedKey,_pumpBrowserInput,_presentPendingDisplay"
+    "-sEXPORTED_FUNCTIONS=_main,_onPointerEvent,_onTouchPointer,_onTypedText,_onTypedKey,_pumpBrowserInput,_presentPendingDisplay,_getBespritedWatchdogPtr,_notifyBrowserFocusLost,_injectBespritedWorkerStallForTest"
     "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=\$stringToNewUTF8")
   set_target_properties(besprited PROPERTIES
     SUFFIX ".html"

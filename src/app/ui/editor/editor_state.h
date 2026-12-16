@@ -112,6 +112,9 @@ public:
   // When a part of the sprite will be exposed.
   virtual void onExposeSpritePixels(const gfx::Region& rgn) {}
 
+  // Called if mouse capture is revoked externally (e.g. a popup menu or dialog opens mid-drag).
+  virtual void onCaptureLost(Editor* editor) {}
+
   // Returns true if the this state requires the brush-preview as
   // drawing cursor.
   virtual bool requireBrushPreview() { return false; }

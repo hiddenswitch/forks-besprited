@@ -30,6 +30,7 @@ public:
   virtual bool onKeyUp(Editor* editor, ui::KeyMessage* msg) override;
   virtual bool onUpdateStatusBar(Editor* editor) override;
   virtual void onExposeSpritePixels(const gfx::Region& rgn) override;
+  virtual void onCaptureLost(Editor* editor) override;
 
   // Drawing state doesn't require the brush-preview because we are
   // already drawing (viewing the real trace).

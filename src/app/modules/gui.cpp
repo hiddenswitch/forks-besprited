@@ -416,13 +416,36 @@ void defer_invalid_rect(const gfx::Rect& rc)
 }
 
 #ifdef __EMSCRIPTEN__
+extern "C" void bespritedWatchdogSetWorkshopOp(uint32_t opCode);
+extern "C" void bespritedWatchdogRecordBreadcrumb(uint16_t code);
+
 extern bool g_workshopAsyncSaveActive;
+extern bool g_workshopAsyncSaveQueued;
 
 struct ScopedWorkshopAsyncSave
 {
   bool prev;
-  ScopedWorkshopAsyncSave() : prev(g_workshopAsyncSaveActive) { g_workshopAsyncSaveActive = true; }
+  ScopedWorkshopAsyncSave() : prev(g_workshopAsyncSaveActive)
+  {
+    g_workshopAsyncSaveActive = true;
+    g_workshopAsyncSaveQueued = false;
+  }
   ~ScopedWorkshopAsyncSave() { g_workshopAsyncSaveActive = prev; }
+  [[nodiscard]] bool queued() const { return g_workshopAsyncSaveQueued; }
+};
+
+struct ScopedWorkshopWatchdogOp
+{
+  explicit ScopedWorkshopWatchdogOp(uint32_t opCode)
+  {
+    bespritedWatchdogSetWorkshopOp(opCode);
+    bespritedWatchdogRecordBreadcrumb(uint16_t(0x100u | (opCode & 0xFFu)));
+  }
+  ~ScopedWorkshopWatchdogOp()
+  {
+    bespritedWatchdogRecordBreadcrumb(0x1FFu);
+    bespritedWatchdogSetWorkshopOp(0);
+  }
 };
 
 static void emitWorkshopFailedAsync(const std::string& msg)
@@ -631,6 +654,7 @@ static doc::Layer* resolveWorkshopTargetLayer(doc::Sprite* sprite, doc::Layer* a
 // Enter through the normal UI event queue so paints share the editor's undo history.
 static void handleWorkshopEdit(UIContext* ctx, bool capture)
 {
+  ScopedWorkshopWatchdogOp opScope(capture ? 1u : 2u);
   try
   {
     auto* document = ctx->activeDocument();
@@ -776,11 +800,13 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
           editor->setLayer(resolved.back().layer);
       }
     }
+    bool didQueueSave = false;
     {
       ScopedWorkshopAsyncSave asyncSave;
       ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+      didQueueSave = asyncSave.queued();
     }
-    if (document->isModified())
+    if (!didQueueSave || document->isModified())
       throw std::runtime_error("Could not save the edited document.");
     manager->flushRedraw();
     manager->dispatchMessages();
@@ -831,6 +857,7 @@ struct WorkshopUiThreadReadAccess
 
 static void handleWorkshopLayers(UIContext* ctx)
 {
+  ScopedWorkshopWatchdogOp opScope(3u);
   try
   {
     auto* document = ctx->activeDocument();
@@ -881,6 +908,7 @@ static void handleWorkshopLayers(UIContext* ctx)
 
 static void handleWorkshopLayerProps(UIContext* ctx)
 {
+  ScopedWorkshopWatchdogOp opScope(5u);
   try
   {
     auto* document = ctx->activeDocument();
@@ -937,6 +965,8 @@ static void handleWorkshopLayerProps(UIContext* ctx)
     {
       ScopedWorkshopAsyncSave asyncSave;
       ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+      if (!asyncSave.queued() || document->isModified())
+        throw std::runtime_error("Could not save the edited document.");
     }
     manager->invalidate();
     manager->flushRedraw();
@@ -952,6 +982,7 @@ static void handleWorkshopLayerProps(UIContext* ctx)
 
 static void handleWorkshopCommand(UIContext* ctx)
 {
+  ScopedWorkshopWatchdogOp opScope(6u);
   try
   {
     auto* document = ctx->activeDocument();
@@ -974,12 +1005,22 @@ static void handleWorkshopCommand(UIContext* ctx)
     {
       throw std::runtime_error("Unknown editor command.");
     }
+    bool didQueueSave = false;
     {
       ScopedWorkshopAsyncSave asyncSave;
       ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
+      didQueueSave = asyncSave.queued();
     }
-    if (document->isModified())
+    if (!didQueueSave || document->isModified())
+    {
+      auto* editor = ctx->activeEditor();
+      if (editor && editor->document() == document && dynamic_cast<DrawingState*>(editor->getState().get()) != nullptr)
+      {
+        throw std::runtime_error(
+            "Cannot save while an interactive brush stroke is in progress; retry after pointer release.");
+      }
       throw std::runtime_error("Could not save the edited document.");
+    }
     if (mutatesView)
     {
       manager->invalidate();
@@ -1309,6 +1350,7 @@ static std::unordered_map<std::string, WorkshopDocumentSnapshot> g_workshopSnaps
 
 static void handleWorkshopInspect(UIContext* ctx)
 {
+  ScopedWorkshopWatchdogOp opScope(4u);
   try
   {
     auto* document = ctx->activeDocument();

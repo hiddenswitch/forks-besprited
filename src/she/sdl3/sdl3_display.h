@@ -66,15 +66,16 @@ public:
 
   void present() override;
 #ifdef __EMSCRIPTEN__
+  bool tryPresentMainThread();
   void requestRepaint()
   {
     std::lock_guard<std::mutex> lock(m_presentMutex);
     m_repaintRequested = true;
+    m_hasPendingPresent.store(true, std::memory_order_release);
   }
   [[nodiscard]] bool hasPendingPresent() const
   {
-    std::lock_guard<std::mutex> lock(m_presentMutex);
-    return m_dirty || m_repaintRequested;
+    return m_hasPendingPresent.load(std::memory_order_acquire);
   }
 #endif
   SDL_Renderer* renderer() { return m_renderer; }
@@ -98,6 +99,7 @@ private:
   bool m_dirty = true;
 #ifdef __EMSCRIPTEN__
   mutable std::mutex m_presentMutex;
+  std::atomic<bool> m_hasPendingPresent{true};
   std::atomic<bool> m_immediatePresentScheduled{false};
   gfx::Region m_dirtyRegion;
   bool m_repaintRequested = false;

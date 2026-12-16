@@ -22,12 +22,13 @@ static std::string s_cfgdata;
 
 static void cfgwrite()
 {
-  she::instance()->gfx([&] {
+  const std::string snapshot = s_cfgdata;
+  she::instance()->gfx([snapshot] {
     EM_ASM((
       self.storage.data = JSON.parse(UTF8ToString($0));
       self.storage.dirty = true;
       self.storage.commit();
-    ), s_cfgdata.c_str());
+    ), snapshot.c_str());
   });
 }
 

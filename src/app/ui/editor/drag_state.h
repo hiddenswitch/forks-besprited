@@ -48,6 +48,12 @@ public:
     return true;
   }
 
+  void onCaptureLost(Editor* editor) override
+  {
+    onDragEnd(editor);
+    editor->backToPreviousState();
+  }
+
   bool onMouseMove(Editor* editor, ui::MouseMessage* msg) override
   {
     if (skipDrag(editor, msg))

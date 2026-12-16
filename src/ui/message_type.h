@@ -38,6 +38,7 @@ enum MessageType
   kMouseMoveMessage,   // User moves the mouse on some widget.
   kSetCursorMessage,   // A widget needs to setup the mouse cursor.
   kMouseWheelMessage,  // User moves the wheel.
+  kMouseCaptureLostMessage, // Mouse capture was revoked (e.g. popup window opened).
 
   // Touch related messages.
   kTouchMagnifyMessage,
@@ -96,6 +97,8 @@ inline const char* to_string(MessageType type)
     return "SetCursor";
   case kMouseWheelMessage:
     return "MouseWheel";
+  case kMouseCaptureLostMessage:
+    return "MouseCaptureLost";
   case kTouchMagnifyMessage:
     return "TouchMagnify";
   case kFirstRegisteredMessage:

@@ -155,9 +155,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
   }
 
   const dispatch = path => {
+    Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
   Module.workshopFailed = message => {
+    Module._recordBespritedEvent?.('bridge-failed', { id: operation, message });
     Module._workshopAsyncSave = false;
     Module._pendingWorkshopSave = undefined;
     if (!operation) return;
@@ -174,6 +176,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     const id = operation;
     operation = undefined;
     pendingData = undefined;
+    Module._recordBespritedEvent?.('bridge-result', { id });
     try {
       const data = JSON.parse(jsonStr);
       connection.postMessage({type:'operation-result', id, data});
@@ -356,15 +359,30 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     }
   }
 
+  function publishWatchdogSharedMemory() {
+    try {
+      if (!connection || !ready || typeof Module._getBespritedWatchdogPtr !== 'function') return;
+      const ptr = Module._getBespritedWatchdogPtr() >>> 0;
+      const buf = liveHeapU8().buffer;
+      if (ptr && typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+        connection.postMessage({ type: 'watchdog-memory', sharedBuffer: buf, byteOffset: ptr });
+      }
+    } catch {}
+  }
+
   window.addEventListener('message', (event) => {
     if (connection || event.origin !== location.origin || event.source !== parent ||
         event.data?.type !== 'besprited:connect' || event.ports.length !== 1) return;
     connection = event.ports[0];
     connection.onmessage = handleHostMessage;
-    if (ready) connection.postMessage({ type: 'ready' });
+    if (ready) {
+      publishWatchdogSharedMemory();
+      connection.postMessage({ type: 'ready' });
+    }
   });
   Module.projectFileReady = () => {
     ready = true;
+    publishWatchdogSharedMemory();
     connection?.postMessage({ type: 'ready' });
   };
   function sendSaveBufferToHost(bytes) {

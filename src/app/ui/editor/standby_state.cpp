@@ -221,11 +221,11 @@ bool StandbyState::tryStartCelMovement(Editor* editor, MouseMessage* msg, const 
     {
       StatusBar::instance()->showTip(1000, "The background layer cannot be moved");
     }
-    else if (!layer->isVisible())
+    else if (!layer->isVisibleHierarchy())
     {
       StatusBar::instance()->showTip(1000, "Layer '%s' is hidden", layer->name().c_str());
     }
-    else if (!layer->isMovable() || !layer->isEditable())
+    else if (!layer->isMovableHierarchy() || !layer->isEditableHierarchy())
     {
       StatusBar::instance()->showTip(1000, "Layer '%s' is locked", layer->name().c_str());
     }

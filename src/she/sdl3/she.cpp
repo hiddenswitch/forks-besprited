@@ -60,8 +60,50 @@ float get_pen_pressure()
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+namespace she
+{
+// Lock-free SharedArrayBuffer watchdog telemetry readable from JS/WebWorkers even if ChromeMain
+// or the C++ UI worker pthread stalls:
+//   [0] mainLoopTick
+//   [1] presentTick
+//   [2] inputPumpTick
+//   [3] uiWorkerTick
+//   [4] uiWorkerInputConsumedTick
+//   [5] uiWorkerFlipTick
+//   [6] uiWorkerPhase (0=running, 1=parked_sleep, 2=workshop_op, 99=injected_test_stall)
+//   [7] activeWorkshopOpCode (0=none, 1=capture, 2=paint, 3=layers, 4=inspect, 5=layer_props, 6=cmd)
+//   [8] pressedButtonsMask (bit0=L, bit1=M, bit2=R)
+//   [9] breadcrumbWriteCursor
+//   [10..25] 16-slot circular breadcrumb ring ((workerTick & 0xFFFF) << 16 | code)
+//   [26] injectedWorkerStallMs (test-only hook)
+alignas(64) static std::atomic<uint32_t> g_bespritedWatchdogState[32]{};
+} // namespace she
+
 extern "C"
 {
+  void bespritedWatchdogRecordBreadcrumb(uint16_t code)
+  {
+    const uint32_t tick = she::g_bespritedWatchdogState[3].load(std::memory_order_relaxed) & 0xFFFFu;
+    const uint32_t slot = she::g_bespritedWatchdogState[9].fetch_add(1u, std::memory_order_relaxed) & 15u;
+    she::g_bespritedWatchdogState[10 + slot].store((tick << 16) | uint32_t(code), std::memory_order_relaxed);
+  }
+
+  void bespritedWatchdogBumpPresent()
+  {
+    she::g_bespritedWatchdogState[1].fetch_add(1u, std::memory_order_relaxed);
+  }
+
+  void bespritedWatchdogBumpWorkerFlip()
+  {
+    she::g_bespritedWatchdogState[5].fetch_add(1u, std::memory_order_relaxed);
+  }
+
+  void bespritedWatchdogSetWorkshopOp(uint32_t opCode)
+  {
+    she::g_bespritedWatchdogState[7].store(opCode, std::memory_order_relaxed);
+    she::g_bespritedWatchdogState[6].store(opCode ? 2u : 0u, std::memory_order_relaxed);
+  }
+
   void onPointerEvent(int isPen, float pressure)
   {
     if (isPen)
@@ -72,6 +114,17 @@ extern "C"
     {
       penPressure = 0;
     }
+  }
+
+  EMSCRIPTEN_KEEPALIVE uintptr_t getBespritedWatchdogPtr()
+  {
+    return reinterpret_cast<uintptr_t>(&she::g_bespritedWatchdogState[0]);
+  }
+
+  EMSCRIPTEN_KEEPALIVE void injectBespritedWorkerStallForTest(int durationMs)
+  {
+    if (durationMs > 0)
+      she::g_bespritedWatchdogState[26].store(static_cast<uint32_t>(durationMs), std::memory_order_release);
   }
 }
 extern bool cfginit();
@@ -547,7 +600,8 @@ void post(she::Event::Type type, double x, double y, she::PointerType pointer = 
   }
   she::Event ev;
   ev.setType(type);
-  ev.setPosition(gfx::Point(int(x) / displayScale(), int(y) / displayScale()));
+  const double s = double(std::max(1, displayScale()));
+  ev.setPosition(gfx::Point(int(std::floor(x / s)), int(std::floor(y / s))));
   ev.setModifiers(she::kKeyNoneModifier);
   ev.setPointerType(pointer);
   ev.setPressure(pressure);
@@ -937,6 +991,94 @@ public:
   std::chrono::steady_clock::time_point lastUpTime = std::chrono::steady_clock::now();
   uint8_t lastUpButton = 0;
   gfx::Point lastUpPos{-9999, -9999};
+  gfx::Point lastKnownSurfacePos{0, 0};
+  uint32_t pressedButtonsMask = 0;
+
+  static uint32_t buttonBit(Event::MouseButton btn)
+  {
+    switch (btn)
+    {
+    case Event::LeftButton:
+      return 1u;
+    case Event::MiddleButton:
+      return 2u;
+    case Event::RightButton:
+      return 4u;
+    default:
+      return 0u;
+    }
+  }
+
+  void trackQueuedEvent(const Event& ev)
+  {
+    if (ev.type() == Event::MouseMove || ev.type() == Event::MouseDown || ev.type() == Event::MouseDoubleClick ||
+        ev.type() == Event::MouseUp)
+    {
+      lastKnownSurfacePos = ev.position();
+    }
+    if (ev.type() == Event::MouseDown || ev.type() == Event::MouseDoubleClick)
+    {
+      pressedButtonsMask |= buttonBit(ev.button());
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[8].store(pressedButtonsMask, std::memory_order_relaxed);
+#endif
+    }
+    else if (ev.type() == Event::MouseUp)
+    {
+      pressedButtonsMask &= ~buttonBit(ev.button());
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[8].store(pressedButtonsMask, std::memory_order_relaxed);
+#endif
+    }
+  }
+
+  void releaseAllInputsOnFocusLoss()
+  {
+#ifdef __EMSCRIPTEN__
+    fingers.clear();
+    penDown = false;
+    g.reset();
+    bespritedWatchdogRecordBreadcrumb(0x2F0u);
+#endif
+    for (auto& entry : modifiers)
+      entry.second.isPressed = false;
+    for (auto& entry : keyCodeMapping)
+    {
+      if (entry.second.isPressed)
+      {
+        entry.second.isPressed = false;
+        const auto sc = static_cast<she::KeyScancode>(entry.second.sheModifier);
+        if (sc != she::kKeyNil)
+        {
+          Event kev;
+          kev.setType(Event::KeyUp);
+          kev.setScancode(sc);
+          kev.setModifiers(she::kKeyNoneModifier);
+          m_events.push(kev);
+        }
+      }
+    }
+    const Event::MouseButton btns[3] = {Event::LeftButton, Event::MiddleButton, Event::RightButton};
+    for (Event::MouseButton btn : btns)
+    {
+      const uint32_t bit = buttonBit(btn);
+      if (pressedButtonsMask & bit)
+      {
+        pressedButtonsMask &= ~bit;
+        Event uev;
+        uev.setType(Event::MouseUp);
+        uev.setPosition(lastKnownSurfacePos);
+        uev.setButton(btn);
+        uev.setModifiers(she::kKeyNoneModifier);
+        uev.setPointerType(PointerType::Mouse);
+        uev.setPressure(0.0f);
+        m_events.push(uev);
+      }
+    }
+#ifdef __EMSCRIPTEN__
+    g_bespritedWatchdogState[8].store(0u, std::memory_order_relaxed);
+#endif
+  }
 
   SDL3EventQueue()
   {
@@ -977,15 +1119,34 @@ public:
       {
         return;
       }
+      trackQueuedEvent(event);
       m_events.push(event);
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[2].fetch_add(1u, std::memory_order_relaxed);
+#endif
     }
   }
 
   void getEvent(Event& event, bool) override
   {
+#ifdef __EMSCRIPTEN__
+    g_bespritedWatchdogState[3].fetch_add(1u, std::memory_order_relaxed);
+    const uint32_t injectedMs = g_bespritedWatchdogState[26].exchange(0u, std::memory_order_acq_rel);
+    if (injectedMs > 0 && !she::instance()->isGfxThread())
+    {
+      g_bespritedWatchdogState[6].store(99u, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(injectedMs));
+      g_bespritedWatchdogState[6].store(0u, std::memory_order_release);
+    }
+#endif
     event.setType(Event::None);
     if (m_events.try_pop(event))
+    {
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[4].fetch_add(1u, std::memory_order_relaxed);
+#endif
       return;
+    }
     if (she::instance()->isGfxThread())
       getEventInternal(event, false);
   }
@@ -1061,10 +1222,11 @@ public:
         continue;
 
       case SDL_EVENT_WINDOW_FOCUS_LOST:
-        // Alt-Tabbing away from the window doesn't deliver the matching
-        // key-up, so without this the modifier gets stuck "pressed".
-        for (auto& entry : modifiers)
-          entry.second.isPressed = false;
+        // Alt-Tabbing away or losing window focus drops pending key-up and
+        // mouse-up events; release all held modifiers, keys, and mouse buttons
+        // so transient drag states (MovingCelState, DrawingState, ScrollingState)
+        // never stay wedged holding document locks or capture.
+        releaseAllInputsOnFocusLoss();
         continue;
 
       // Silence 'Unknown event' console spam for common/frequent SDL3
@@ -1446,7 +1608,14 @@ public:
     }
   }
 
-  void queueEvent(const Event& event) override { m_events.push(event); }
+  void queueEvent(const Event& event) override
+  {
+    trackQueuedEvent(event);
+    m_events.push(event);
+#ifdef __EMSCRIPTEN__
+    g_bespritedWatchdogState[2].fetch_add(1u, std::memory_order_relaxed);
+#endif
+  }
   [[nodiscard]] bool hasQueuedEvents() const { return !m_events.empty(); }
 
 private:
@@ -1485,6 +1654,7 @@ public:
   std::mutex gfxMutex;
   std::vector<std::function<void()>> gfxQueue;
   std::atomic<bool> sleeping{false};
+  std::atomic<bool> workerParked{false};
 
   bool isGfxThread() override { return std::this_thread::get_id() == gfxThreadId; }
 
@@ -1531,9 +1701,18 @@ public:
     }
     else if (isMainThread())
     {
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[3].fetch_add(1u, std::memory_order_relaxed);
+      g_bespritedWatchdogState[6].store(1u, std::memory_order_relaxed);
+#endif
+      workerParked.store(true, std::memory_order_release);
       sleeping.store(true, std::memory_order_release);
       if (!shutdown.load(std::memory_order_acquire))
         sleeping.wait(true);
+      workerParked.store(false, std::memory_order_release);
+#ifdef __EMSCRIPTEN__
+      g_bespritedWatchdogState[6].store(0u, std::memory_order_relaxed);
+#endif
     }
   }
 
@@ -1580,18 +1759,19 @@ public:
                                           sys->m_func();
                                         }};
           emscripten_cancel_main_loop();
-          emscripten_set_main_loop(
-              []
-              {
-                static double s_lastLoopMs = 0.0;
-                const double nowMs = emscripten_get_now();
-                if (nowMs - s_lastLoopMs < 4.0)
-                  return;
-                s_lastLoopMs = nowMs;
-                patchEventListeners();
-                static_cast<SDL3System*>(g_instance)->refresh();
-              },
-              0, true);
+            emscripten_set_main_loop(
+                []
+                {
+                  g_bespritedWatchdogState[0].fetch_add(1u, std::memory_order_relaxed);
+                  static double s_lastLoopMs = 0.0;
+                  const double nowMs = emscripten_get_now();
+                  if (nowMs - s_lastLoopMs < 4.0)
+                    return;
+                  s_lastLoopMs = nowMs;
+                  patchEventListeners();
+                  static_cast<SDL3System*>(g_instance)->refresh();
+                },
+                0, true);
         },
         0, true);
     return 0;
@@ -1601,7 +1781,7 @@ public:
   void refresh(bool presentFrame = true)
   {
     static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
-    if (!sleeping.load(std::memory_order_acquire))
+    if (!sleeping.load(std::memory_order_acquire) || !workerParked.load(std::memory_order_acquire))
     {
       if (presentFrame)
       {
@@ -1870,12 +2050,23 @@ extern "C" EMSCRIPTEN_KEEPALIVE int presentPendingDisplay()
     {
       if (entry.second->hasPendingPresent())
       {
-        entry.second->present();
-        presented = 1;
+        if (entry.second->tryPresentMainThread())
+          presented = 1;
       }
     }
   }
   return presented;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void notifyBrowserFocusLost()
+{
+  if (auto* q = static_cast<SDL3EventQueue*>(EventQueue::instance()))
+    q->releaseAllInputsOnFocusLoss();
+  if (auto* sys = static_cast<SDL3System*>(g_instance))
+  {
+    sys->sleeping.store(false, std::memory_order_seq_cst);
+    sys->sleeping.notify_one();
+  }
 }
 #endif
 

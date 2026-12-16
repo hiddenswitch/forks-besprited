@@ -250,6 +250,14 @@ void DrawingState::onExposeSpritePixels(const gfx::Region& rgn)
     m_toolLoop->validateDstImage(rgn);
 }
 
+void DrawingState::onCaptureLost(Editor* editor)
+{
+  if (m_toolLoop && m_toolLoopManager && !m_toolLoopManager->isCanceled())
+    m_toolLoop->cancel();
+  destroyLoop(editor);
+  editor->backToPreviousState();
+}
+
 void DrawingState::destroyLoopIfCanceled(Editor* editor)
 {
   // Cancel drawing loop

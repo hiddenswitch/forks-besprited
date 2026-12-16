@@ -2600,7 +2600,7 @@ void Timeline::showCel(LayerIndex layer, frame_t frame)
 
 void Timeline::showCurrentCel()
 {
-  LayerIndex layer = getLayerIndex(m_layer);
+  LayerIndex layer = findNearestRowIndex(m_layer);
   if (layer >= firstLayer())
     showCel(layer, m_frame);
 }
@@ -2762,7 +2762,7 @@ Timeline::Range Timeline::toRowRange(const Range& spriteRange) const
 
 bool Timeline::isLayerActive(LayerIndex layerIndex) const
 {
-  if (layerIndex == getLayerIndex(m_layer))
+  if (layerIndex == findNearestRowIndex(m_layer))
     return true;
   else
     return m_range.inRange(layerIndex);
