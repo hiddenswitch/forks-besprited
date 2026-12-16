@@ -72,7 +72,7 @@ int app_main(int argc, char** argv)
   app::App runtime;
   runtime.initializeCoreModulesForTesting();
   WorkerContext ctx;
-  std::unique_ptr<app::Document> doc(app::load_document(&ctx, argv[1]));
+  std::unique_ptr<app::Document> doc(app::load_document(&ctx, argv[1], true));
   if (!doc)
     return 3;
   app::DocumentEngine engine(ctx);
@@ -86,7 +86,9 @@ int app_main(int argc, char** argv)
       std::string op;
       in >> op;
       std::ostringstream out;
-      if (op == "layers")
+      if (op == "ping")
+        out << "true";
+      else if (op == "layers")
         out << engine.layers(sprite, nullptr, 0);
       else if (op == "S1")
       {
@@ -99,7 +101,7 @@ int app_main(int argc, char** argv)
         if (app::save_document(&ctx, doc.get()))
           throw std::runtime_error("Checkpoint failed");
         WorkerContext check;
-        std::unique_ptr<app::Document> copy(app::load_document(&check, argv[2]));
+        std::unique_ptr<app::Document> copy(app::load_document(&check, argv[2], true));
         if (!copy)
           throw std::runtime_error("Cannot reopen checkpoint");
         const bool same = equivalent(sprite, copy->sprite());

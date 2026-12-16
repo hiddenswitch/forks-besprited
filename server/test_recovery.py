@@ -4,12 +4,14 @@ import asyncio
 import errno
 import os
 import shutil
+import signal
+import struct
 import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from documents import Document
+from documents import Document, NativeWorker
 
 RIGHTS = ["read", "edit", "export"]
 
@@ -60,6 +62,29 @@ async def check(worker, source):
         target = Path(root) / "private.aseprite"
         shutil.copyfile(source, target)
         original = target.read_bytes()
+        # Add one future chunk to the first frame. A tolerant import is fine
+        # for manual conversion, but an authority may never overwrite it.
+        for kind in (0x7FFF, 0x2017):
+            invalid = bytearray(original)
+            first_size = struct.unpack_from("<I", invalid, 128)[0]
+            count = (
+                struct.unpack_from("<I", invalid, 140)[0]
+                or struct.unpack_from("<H", invalid, 134)[0]
+            )
+            invalid[128 + first_size : 128 + first_size] = struct.pack("<IH", 6, kind)
+            struct.pack_into("<I", invalid, 0, len(invalid))
+            struct.pack_into("<I", invalid, 128, first_size + 6)
+            struct.pack_into("<H", invalid, 134, min(count + 1, 65535))
+            struct.pack_into("<I", invalid, 140, count + 1)
+            rejected = NativeWorker(worker, Path(root) / f"unknown-{kind}", invalid)
+            try:
+                await rejected.launch()
+            except (RuntimeError, BrokenPipeError, ConnectionResetError):
+                assert await rejected.proc.wait() == 3
+            else:
+                raise AssertionError("Lossy import accepted for shared export")
+            finally:
+                await rejected.close()
 
         async def crash(stage):
             proc = await asyncio.create_subprocess_exec(
@@ -86,13 +111,26 @@ async def check(worker, source):
         await doc.proc.wait()
         await doc.start()
         assert first == await doc.rpc("render 0")
-        with patch("os.replace", side_effect=OSError(errno.ENOSPC, "No space")):
-            try:
-                await checkpoint(doc)
-            except OSError as exc:
-                assert exc.errno == errno.ENOSPC
-            else:
-                raise AssertionError("Failed save was acknowledged")
+        # Also exercise a frozen native process, including a full input pipe.
+        doc.proc.send_signal(signal.SIGSTOP)
+        try:
+            await asyncio.wait_for(doc.rpc("ping" + " " * 2000000), 0.15)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("Stopped worker returned success")
+        await asyncio.wait_for(doc.start(), 6)
+        assert await doc.rpc("render 0") == first
+        for point in ("os.fsync", "os.replace"):
+            original_files = set(target.parent.iterdir())
+            with patch(point, side_effect=OSError(errno.ENOSPC, "No space")):
+                try:
+                    await checkpoint(doc)
+                except OSError as exc:
+                    assert exc.errno == errno.ENOSPC
+                else:
+                    raise AssertionError("Failed save was acknowledged")
+            assert set(target.parent.iterdir()) == original_files
         assert doc.saved == 0 and target.read_bytes() == original
         await shutdown(doc)
         await crash("before")

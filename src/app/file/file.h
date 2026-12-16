@@ -80,6 +80,8 @@ public:
                                              const char* fn_format);
 
   ~FileOp();
+  // A document authority must never publish a lossy import over the source.
+  bool rejectLossyImport = false;
 #ifdef __EMSCRIPTEN__
   // Optional caller-owned ASE output. Valid for the duration of operate().
   struct AseSnapshot* aseOutput = nullptr;
@@ -203,7 +205,7 @@ std::string get_writable_extensions();
 
 // High-level routines to load/save documents.
 
-app::Document* load_document(Context* context, const char* filename);
+app::Document* load_document(Context* context, const char* filename, bool rejectLossyImport = false);
 int save_document(Context* context, doc::Document* document);
 
 } // namespace app

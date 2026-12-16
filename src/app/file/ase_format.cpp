@@ -329,6 +329,11 @@ bool AseFormat::onLoad(FileOp* fop)
         AseReader reader(f, chunk_size - 6);
         try
         {
+          if (fop->rejectLossyImport &&
+              (chunk_type == ASE_FILE_CHUNK_SLICES || chunk_type == ASE_FILE_CHUNK_CEL_EXTRA ||
+               chunk_type == ASE_FILE_CHUNK_EXTERNAL_FILE || chunk_type == ASE_FILE_CHUNK_TILESET ||
+               chunk_type == ASE_FILE_CHUNK_MASK || chunk_type == ASE_FILE_CHUNK_PATH))
+            throw base::Exception("Shared files cannot discard unsupported ASE chunks");
           if (chunk_type != ASE_FILE_CHUNK_USER_DATA)
             lastSlice = nullptr;
           switch (chunk_type)
@@ -417,6 +422,8 @@ bool AseFormat::onLoad(FileOp* fop)
             }
             UserData userData;
             ase_file_read_user_data_chunk(reader, &userData);
+            if (fop->rejectLossyImport && (reader.remaining() || !last_object_with_user_data))
+              throw base::Exception("Shared files cannot discard ASE properties");
             if (last_object_with_user_data)
               last_object_with_user_data->setUserData(userData);
             break;

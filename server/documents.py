@@ -14,8 +14,10 @@ import tempfile
 import time
 import zlib
 from collections import defaultdict
+from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
@@ -74,6 +76,8 @@ class NativeWorker:
         self.initial = initial
         self.proc = None
         self.cursor = 0
+        self.last_response = None
+        self.started_rpc = None
 
     async def launch(self):
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -124,18 +128,46 @@ class NativeWorker:
             layer["id"] = self.layer_ids[layer["index"]]
 
     async def close(self):
-        if self.proc and self.proc.returncode is None:
-            self.proc.terminate()
-            await self.proc.wait()
-        self.proc = None
+        proc, self.proc = self.proc, None
+        if not proc:
+            return
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+        # A stopped worker cannot process SIGTERM. Drain stdout as well as
+        # reaping it, even when a render filled the pipe before timing out.
+        try:
+            await asyncio.wait_for(proc.communicate(), 1)
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.wait_for(proc.communicate(), 3)
 
     async def rpc(self, line):
-        self.proc.stdin.write((line + "\n").encode())
-        await self.proc.stdin.drain()
+        self.started_rpc = time.monotonic()
+        try:
+            return await self.exchange(line)
+        finally:
+            self.started_rpc = None
+
+    def health(self):
+        now = time.monotonic()
+        return {
+            "running": bool(self.proc and self.proc.returncode is None),
+            "responseAgeMs": int((now - self.last_response) * 1000)
+            if self.last_response
+            else None,
+            "busyMs": int((now - self.started_rpc) * 1000) if self.started_rpc else 0,
+        }
+
+    async def exchange(self, line):
         async with asyncio.timeout(15):
+            self.proc.stdin.write((line + "\n").encode())
+            await self.proc.stdin.drain()
             while raw := await self.proc.stdout.readline():
                 if raw.startswith((b'{"result":', b'{"error":')):
                     msg = json.loads(raw)
+                    self.last_response = time.monotonic()
                     if "error" in msg:
                         raise ValueError(msg["error"])
                     return msg["result"]
@@ -197,7 +229,7 @@ class Document(NativeWorker):
         if source != str(self.path):
             raise ValueError("Journal belongs to another document")
         self.recover_export()
-        self.proc = None
+        super().__init__(worker, state, self.initial)
         self.reader = NativeWorker(worker, state / "reader", self.initial)
         self.read_lock = asyncio.Lock()
 
@@ -211,6 +243,7 @@ class Document(NativeWorker):
             raise ValueError("File edited outside service. Reconcile before exporting")
         self.saved = row[0]
         self.disk_hash = current
+        self.exported_at = self.path.stat().st_mtime
         with self.db:
             self.db.execute("UPDATE exports SET pending=0 WHERE hash=?", (current,))
             self.db.execute(
@@ -351,9 +384,11 @@ class Document(NativeWorker):
             self.undo[author].append(event)
 
     async def start(self):
+        self.restored = False
         await self.close()
         try:
             await self.restore()
+            self.restored = True
         except BaseException:
             await self.close()
             raise
@@ -384,12 +419,13 @@ class Document(NativeWorker):
         ):
             raise ValueError("Invalid checkpoint")
         new_hash = digest(data)
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
-            tmp.write(data)
-            tmp.flush()
-            os.fchmod(tmp.fileno(), self.path.stat().st_mode & 0o777)
-            os.fsync(tmp.fileno())
+        tmp = None
         try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), self.path.stat().st_mode & 0o777)
+                os.fsync(tmp.fileno())
             if (
                 self.path.is_symlink()
                 or digest(self.path.read_bytes()) != self.disk_hash
@@ -408,7 +444,8 @@ class Document(NativeWorker):
                 os.close(fd)
             self.recover_export()
         finally:
-            Path(tmp.name).unlink(missing_ok=True)
+            if tmp is not None:
+                Path(tmp.name).unlink(missing_ok=True)
 
     def prepare(self, user, r):
         action = r["action"]
@@ -493,7 +530,7 @@ class Document(NativeWorker):
             "chain": e["chain"],
         }
 
-    async def read(self, worker, meta, rev, user, r):
+    async def read(self, worker, meta, rev, user, r, authorized=None):
         action = r["action"]
         if action == "inspect":
             query = r["query"]
@@ -525,6 +562,8 @@ class Document(NativeWorker):
                 raise ValueError("External edit detected")
             if rev != self.saved:
                 await worker.rpc("save")
+                if authorized and not await authorized():
+                    raise ValueError("Access revoked")
                 self.publish(rev, worker.output)
             return {"revision": rev, "saved": self.saved}
 
@@ -546,7 +585,7 @@ class Document(NativeWorker):
                 await self.reader.follow(history, rev)
                 if not await authorized():
                     raise ValueError("Access revoked")
-                return await self.read(self.reader, meta, rev, user, r)
+                return await self.read(self.reader, meta, rev, user, r, authorized)
             except BaseException:
                 await self.reader.close()
                 raise
@@ -576,6 +615,8 @@ class Document(NativeWorker):
                     self.history[cursor - 1]["chain"] if cursor else self.initial_hash
                 ):
                     raise ValueError("Invalid resume digest")
+            elif r.get("headless"):
+                cursor = rev
             elif r.get("verified") and self.saved and not self.structure_revision:
                 # A compact raster prefix needs no native structural undo commands.
                 candidate = self.path.read_bytes()
@@ -583,6 +624,7 @@ class Document(NativeWorker):
                     cursor = self.saved
                     source = candidate
                     source_hash = self.disk_hash
+            snapshot = b"" if resume or r.get("headless") else source
             return {
                 "snapshotRevision": cursor,
                 "snapshotHash": source_hash,
@@ -594,7 +636,9 @@ class Document(NativeWorker):
                 "revision": rev,
                 "saved": self.saved,
                 "meta": self.meta,
-                "bytes": "" if resume else base64.b64encode(source).decode(),
+                "bytes": snapshot
+                if r.get("binary")
+                else base64.b64encode(snapshot).decode(),
                 "changes": [self.change(e) for e in self.history[cursor:]],
             }
         if r.get("generation") != self.generation:
@@ -612,6 +656,10 @@ class Document(NativeWorker):
                 "generation": self.generation,
                 "head": self.history[-1]["chain"] if rev else self.initial_hash,
                 "exportHash": self.disk_hash,
+                "exportAgeMs": max(0, int((time.time() - self.exported_at) * 1000)),
+                "writer": self.health(),
+                "reader": self.reader.health(),
+                "readerRevision": self.reader.cursor,
             }
         if action in ("render", "inspect", "layers", "save"):
             self.validate_read(r, rights, rev)
@@ -659,6 +707,20 @@ class Document(NativeWorker):
 
 def static_routes(config):
     files = {}
+    sockets = []
+    for origin in config["origins"]:
+        u = urlsplit(origin)
+        if (
+            u.scheme not in ("http", "https")
+            or not u.hostname
+            or u.path
+            or u.query
+            or u.fragment
+            or u.username
+            or any(c in origin for c in ";' \r\n")
+        ):
+            raise ValueError("Invalid workshop origin")
+        sockets.append(("wss://" if u.scheme == "https" else "ws://") + u.netloc)
     if "bundle" in config:
         bundle = Path(config["bundle"])
         files["/"] = ("text/html", Path(__file__).with_name("workshop.html"))
@@ -689,7 +751,7 @@ def static_routes(config):
                 ("X-Content-Type-Options", "nosniff"),
                 (
                     "Content-Security-Policy",
-                    "default-src 'self'; connect-src 'self' ws://127.0.0.1:* wss:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+                    f"default-src 'self'; connect-src 'self' {' '.join(sockets)}; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
                 ),
             ],
             await asyncio.to_thread(file.read_bytes),
@@ -752,6 +814,19 @@ async def run(config, worker, state, port, config_path=None):
         for key, path in config["documents"].items()
     }
 
+    async def probe(doc):
+        while True:
+            await asyncio.sleep(5)
+            if not doc.clients or doc.lock.locked() or not doc.proc:
+                continue
+            async with doc.lock:
+                if doc.proc and doc.proc.returncode is None:
+                    try:
+                        async with asyncio.timeout(3):
+                            await doc.rpc("ping")
+                    except (OSError, RuntimeError, TimeoutError, ValueError):
+                        await doc.close()
+
     async def client(ws):
         queue = asyncio.Queue(64)
 
@@ -767,7 +842,16 @@ async def run(config, worker, state, port, config_path=None):
                     await ws.close(1013, "Resync required")
                     return
                 if item:
-                    await ws.send(json.dumps(item, separators=(",", ":")))
+                    # Binary joins transfer the checkpoint on the authenticated
+                    # channel without base64, a second URL or a race with edits.
+                    if isinstance(item.get("bytes"), bytes):
+                        checkpoint = item.pop("bytes")
+                        header = json.dumps(item, separators=(",", ":")).encode()
+                        await ws.send(
+                            [struct.pack(">I", len(header)), header, checkpoint]
+                        )
+                    else:
+                        await ws.send(json.dumps(item, separators=(",", ":")))
 
         doc = None
         task = None
@@ -809,6 +893,7 @@ async def run(config, worker, state, port, config_path=None):
                 queue.put_nowait(
                     dict(
                         type="joined",
+                        rights=rights,
                         **await doc.request(
                             None,
                             rights,
@@ -816,6 +901,9 @@ async def run(config, worker, state, port, config_path=None):
                                 "action": "join",
                                 "resume": first.get("resume"),
                                 "verified": first.get("verified") is True,
+                                "binary": ws.subprotocol == "besprited.v1",
+                                "headless": ws.subprotocol == "besprited.v1"
+                                and first.get("headless") is True,
                             },
                         ),
                     )
@@ -837,11 +925,34 @@ async def run(config, worker, state, port, config_path=None):
                     or r.get("action") == "join"
                 ):
                     return
+                if (
+                    r.get("action") == "status"
+                    and doc.proc
+                    and doc.proc.returncode is None
+                    and r.get("generation") == doc.generation
+                ):
+                    # Status can report a busy writer. During recovery the
+                    # partial history is private until replay completes.
+                    if not await authorized():
+                        return
+                    if doc.restored:
+                        queue.put_nowait(
+                            dict(
+                                type="reply",
+                                id=r["id"],
+                                **await doc.request(user, rights, r),
+                            )
+                        )
+                        continue
                 if r.get("action") in ("save", "render", "inspect"):
                     try:
                         result = await doc.query(user, rights, r, authorized)
                     except (ValueError, KeyError, TypeError) as error:
                         result = {"error": str(error)}
+                    except (TimeoutError, OSError, sqlite3.Error, RuntimeError):
+                        result = {
+                            "error": "Cannot complete document read or export. Check storage and retry."
+                        }
                     queue.put_nowait(dict(type="reply", id=r["id"], **result))
                     continue
                 async with doc.lock:
@@ -873,6 +984,7 @@ async def run(config, worker, state, port, config_path=None):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    probes = [asyncio.create_task(probe(doc)) for doc in docs.values()]
     try:
         async with serve(
             client,
@@ -881,10 +993,15 @@ async def run(config, worker, state, port, config_path=None):
             origins=[None, *config["origins"]],
             max_size=2**21,
             max_queue=8,
+            subprotocols=["besprited.v1"],
+            compression=None,
             process_request=static_routes(config),
         ):
             await asyncio.Future()
     finally:
+        for task in probes:
+            task.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
         for doc in docs.values():
             await doc.reader.close()
             await doc.close()
