@@ -71,7 +71,27 @@ async def check(worker, source):
             await doc.start()
             assert await doc.rpc("render 0") == before
             assert (await edit("a", "a1", 0, 1))["duplicate"]
-            await edit("a", "a4", 4, 1, "save")
+            # Keep the export pinned to revision 4 while the writer advances.
+            exporting, release = asyncio.Event(), asyncio.Event()
+            rpc = doc.reader.rpc
+
+            async def hold(line):
+                if line == "save":
+                    exporting.set()
+                    await release.wait()
+                return await rpc(line)
+
+            async def authorized():
+                return True
+
+            doc.reader.rpc = hold
+            request = {"action": "save", "generation": doc.generation}
+            save = asyncio.create_task(doc.query("a", ["export"], request, authorized))
+            await asyncio.wait_for(exporting.wait(), 5)
+            async with asyncio.timeout(2), doc.lock:
+                assert (await edit("a", "parallel", 4, 3))["revision"] == 5
+            release.set()
+            assert (await save)["saved"] == 4
             assert doc.saved == 4
             reopened = Document(worker, target, Path(root) / "second")
             try:
@@ -79,6 +99,9 @@ async def check(worker, source):
                 assert await reopened.rpc("render 0") == before
             finally:
                 await reopened.close()
+            doc.reader.proc.kill()
+            await doc.reader.proc.wait()
+            assert (await doc.query("a", ["export"], request, authorized))["saved"] == 5
             await doc.close()
             target.write_bytes(b"external change")
             await denied(edit("a", "a5", 4, 1, "save"), "External edit detected")
@@ -95,6 +118,7 @@ async def check(worker, source):
                 "Native paint, overlap rejection, disjoint merge, undo/redo, dedup, restart and export passed"
             )
         finally:
+            await doc.reader.close()
             await doc.close()
 
 

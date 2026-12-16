@@ -80,6 +80,10 @@ public:
                                              const char* fn_format);
 
   ~FileOp();
+#ifdef __EMSCRIPTEN__
+  // Optional caller-owned ASE output. Valid for the duration of operate().
+  struct AseSnapshot* aseOutput = nullptr;
+#endif
 
   bool isSequence() const { return !m_seq.filename_list.empty(); }
   bool isOneFrame() const { return m_oneframe; }

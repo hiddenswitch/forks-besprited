@@ -80,6 +80,15 @@ void Transaction::commitReplica()
   m_cmds = nullptr;
 }
 
+CmdTransaction* Transaction::takeReplicaCommands()
+{
+  ASSERT(m_cmds && !m_modifying);
+  m_cmds->commit();
+  auto* result = m_cmds;
+  m_cmds = nullptr;
+  return result;
+}
+
 void Transaction::rollback()
 {
   ASSERT(m_cmds);

@@ -610,7 +610,18 @@ bool Timeline::onProcessMessage(Message* msg)
                             m_hot.part == PART_HEADER_CONTINUOUS || m_hot.part == PART_LAYER_EYE_ICON ||
                             m_hot.part == PART_LAYER_PADLOCK_ICON || m_hot.part == PART_LAYER_CONTINUOUS_ICON))
       {
-        sendDocumentIntent(R"({"action":"unsupported"})");
+        if ((m_hot.part == PART_LAYER_EYE_ICON || m_hot.part == PART_LAYER_PADLOCK_ICON) &&
+            m_hot.layer == m_clk.layer && validLayer(m_hot.layer))
+        {
+          const auto* layer = m_layers[m_hot.layer];
+          const bool eye = m_hot.part == PART_LAYER_EYE_ICON;
+          sendDocumentIntent(std::string(R"({"action":"structure","kind":"flags","index":)") +
+                             std::to_string(int(m_sprite->layerToIndex(layer))) +
+                             (eye ? R"(,"visible":)" : R"(,"editable":)") +
+                             ((eye ? layer->isVisible() : layer->isEditable()) ? "false}" : "true}"));
+        }
+        else
+          sendDocumentIntent(R"({"action":"unsupported"})");
         m_state = STATE_STANDBY;
         invalidate();
         return true;
@@ -1256,7 +1267,10 @@ void Timeline::onAddLayer(doc::DocumentEvent& ev)
 {
   ASSERT(ev.layer() != nullptr);
 
-  setLayer(ev.layer());
+#ifdef __EMSCRIPTEN__
+  if (!sharedProject || !getLayer())
+#endif
+    setLayer(ev.layer());
 
   regenerateLayers();
   showCurrentCel();
@@ -1296,7 +1310,10 @@ void Timeline::onAfterRemoveLayer(doc::DocumentEvent& ev)
 
 void Timeline::onAddFrame(doc::DocumentEvent& ev)
 {
-  setFrame(ev.frame(), false);
+#ifdef __EMSCRIPTEN__
+  if (!sharedProject)
+#endif
+    setFrame(ev.frame(), false);
 
   showCurrentCel();
   clearClipboardRange();

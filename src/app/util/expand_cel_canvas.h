@@ -57,6 +57,14 @@ public:
   void commit();
 #ifdef __EMSCRIPTEN__
   void submitPreview();
+  class CommittedView
+  {
+    ExpandCelCanvas* m_preview = nullptr;
+
+  public:
+    explicit CommittedView(const app::Document* doc);
+    ~CommittedView();
+  };
 #endif
   static bool busy();
 

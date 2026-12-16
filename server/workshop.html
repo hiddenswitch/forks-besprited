@@ -6,7 +6,8 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#202022;color:#fcebd4;font:14px system-ui;display:flex;flex-direction:column;height:100dvh}
 header,form{display:flex;align-items:center;gap:.7em;flex-wrap:wrap;padding:.6em}header{background:#302f36}
-button,input{font:inherit;padding:.5em .8em;color:inherit;background:#45424b;border:1px solid #65636e;border-radius:4px}
+dialog{background:#302f36;color:inherit;border:1px solid #65636e;border-radius:8px}dialog form{display:grid;min-width:18em}dialog label{display:grid;gap:.3em}dialog::backdrop{background:#0009}
+button,input,select{font:inherit;padding:.5em .8em;color:inherit;background:#45424b;border:1px solid #65636e;border-radius:4px}
 button:enabled{cursor:pointer}button:disabled{opacity:.6}button[aria-pressed=true]{color:#252428;background:#ffda93}
 output{margin-left:auto}main{flex:1;position:relative}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
 [hidden]{display:none}aside{padding:.65em;background:#62382b}a{color:inherit;margin-left:1em}
@@ -18,11 +19,27 @@ output{margin-left:auto}main{flex:1;position:relative}iframe{position:absolute;i
 <header hidden>
   <button data-doc="kitchen">Riviera Board.aseprite</button>
   <button data-doc="components">Italian-components.aseprite</button>
+  <button id="structure" disabled>Layers and frames</button>
   <button id="save" disabled>Save to project</button>
   <output aria-live="polite"></output>
 </header>
 <aside hidden role="alert"></aside>
 <main></main>
+<dialog aria-label="Edit layers and frames">
+  <form>
+    <label>Operation<select name="kind">
+      <option value="add-layer">Add layer</option><option value="add-group">Add group</option>
+      <option value="rename-layer">Rename layer or group</option><option value="move-layer">Move layer or group</option>
+      <option value="delete-layer">Delete layer or group</option><option value="insert-frame">Insert frame before</option>
+      <option value="move-frame">Move frame</option><option value="delete-frame">Delete frame</option>
+    </select></label>
+    <label>Target<select name="target"></select></label>
+    <label>Group<select name="parentLayer"></select></label>
+    <label><span>Above</span><select name="after"></select></label>
+    <label>Name<input name="titleText" maxlength="255"></label>
+    <button>Apply change</button><button type="button">Cancel</button>
+  </form>
+</dialog>
 <script>var exports = {};</script>
 <script src="bridge.js"></script>
 <script>
@@ -30,6 +47,59 @@ const main=document.querySelector("main"),notice=document.querySelector("output"
 const tabs=[...document.querySelectorAll("[data-doc]")],sessions=new Map();
 const form=document.querySelector("form"),save=document.querySelector("#save");
 let token,active;
+const structure=document.querySelector("#structure"),dialog=document.querySelector("dialog"),controls=dialog.querySelector("form");
+const {kind,target,parentLayer,after,titleText}=controls.elements;
+structure.onclick=async()=>{
+  const id=active;
+  try{
+    const session=await sessions.get(id).ready;
+    const {data,revision}=await session.submit({action:"layers"});
+    if(active!==id)return;
+    const layerOption=l=>new Option(l.path,l.index);
+    const frameOptions=()=>data.frameIds.map((_,i)=>new Option("Frame "+(i+1),i));
+    const updateAfter=()=>{
+      const moving=kind.value==="move-layer";
+      after.replaceChildren(new Option("Bottom",-1),...data.layers.filter(l=>
+        l.parentIndex===Number(parentLayer.value)&&(!moving||l.index!==Number(target.value))).map(layerOption));
+      after.selectedIndex=after.length-1;
+    };
+    const update=()=>{
+      const op=kind.value,frames=op.endsWith("-frame"),create=op.startsWith("add-");
+      const stack=create||op==="move-layer";
+      target.parentElement.hidden=create;
+      target.replaceChildren(...(frames?frameOptions():data.layers.map(layerOption)));
+      if(op==="insert-frame")target.add(new Option("End",data.totalFrames));
+      parentLayer.parentElement.hidden=!stack;
+      parentLayer.replaceChildren(new Option("Root",-1),...data.layers.filter(l=>l.kind==="group").map(layerOption));
+      after.parentElement.hidden=!stack&&op!=="move-frame";
+      after.previousElementSibling.textContent=frames?"Destination":"Above";
+      if(frames)after.replaceChildren(...frameOptions());
+      else updateAfter();
+      titleText.parentElement.hidden=!(titleText.required=create||op==="rename-layer");
+      titleText.value="";
+    };
+    kind.onchange=update;
+    parentLayer.onchange=updateAfter;
+    target.onchange=()=>{if(kind.value==="move-layer")updateAfter()};
+    update();
+    controls.onsubmit=async event=>{
+      event.preventDefault();
+      const edit={action:"structure",kind:kind.value,expectedRevision:revision};
+      if(!target.parentElement.hidden)edit.index=Number(target.value);
+      if(!parentLayer.parentElement.hidden)edit.parent=Number(parentLayer.value);
+      if(!after.parentElement.hidden)edit.after=Number(after.value);
+      if(titleText.required)edit.name=titleText.value;
+      dialog.close();
+      try{
+        const result=await session.submit(edit);
+        if(id===active)notice.textContent="Edited revision "+result.revision;
+      }catch{} // The session displays rejected operations.
+    };
+    dialog.showModal();
+  }catch(err){error(id,err)}
+};
+dialog.querySelector("[type=button]").onclick=()=>dialog.close();
+
 function error(name,err,draft){
   alertBox.hidden=false;
   const line=document.createElement("div");
@@ -46,7 +116,7 @@ function error(name,err,draft){
 async function select(tab){
   const name=tab.dataset.doc;
   active=name;
-  save.disabled=true;
+  structure.disabled=save.disabled=true;
   notice.textContent="Connecting…";
   for(const other of tabs)other.setAttribute("aria-pressed",String(other===tab));
   if(!sessions.has(name)){
@@ -57,7 +127,32 @@ async function select(tab){
     main.append(frame);
     const url=new URL("documents",location.href);
     url.protocol=location.protocol==="https:"?"wss:":"ws:";
-    const ready=loaded.then(()=>exports.connectSharedIframe(frame,{url:String(url),document:name,token},
+    const ready=loaded.then(()=>exports.connectSharedIframe(frame,{url:String(url),document:name,token,
+      onDraft:(draft,discard)=>{
+        const item=document.createElement("div"),download=document.createElement("a"),clear=document.createElement("button");
+        item.textContent=name+" · Unsent stroke from revision "+draft.base;
+        download.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));
+        download.download=name+"-"+draft.id+".json";
+        download.textContent="Download stroke";
+        clear.textContent="Discard draft";
+        clear.onclick=async()=>{
+          await discard();
+          URL.revokeObjectURL(download.href);
+          item.remove();
+          alertBox.hidden=!alertBox.children.length;
+        };
+        item.append(download,clear);
+        alertBox.append(item);
+        alertBox.hidden=false;
+      },
+      onConnection:state=>{
+        const tab=sessions.get(name);
+        if(!tab)return;
+        tab.offline=state==="offline";
+        if(active!==name||!tab.opened)return;
+        structure.disabled=save.disabled=tab.offline;
+        notice.textContent=state==="offline"?"Offline · reconnecting…":"Connected";
+      }},
       (err,draft)=>error(name,err,draft)));
     sessions.set(name,{frame,ready});
   }
@@ -65,16 +160,18 @@ async function select(tab){
   const {frame,ready}=sessions.get(name);
   try{
     const session=await ready;
+    const current=sessions.get(name);
+    current.opened=true;
     if(active!==name)return;
     frame.contentWindow.focus();
-    notice.textContent="Shared · brush and eraser";
-    save.disabled=false;
+    notice.textContent=current.offline?"Offline · reconnecting…":"Shared · brush and eraser";
+    structure.disabled=save.disabled=!!current.offline;
     save.onclick=async()=>{
       save.disabled=true;
       try{
         const result=await session.submit({action:"save"});
         if(active===name)notice.textContent="Saved revision "+result.saved;
-      }catch(err){error(name,err)}finally{if(active===name)save.disabled=false}
+      }catch(err){error(name,err)}finally{if(active===name)save.disabled=!!current.offline}
     };
   }catch(err){
     error(name,err);

@@ -56,6 +56,7 @@ public:
   void commit();
   // Replication has its own journal. Do not retain a second local undo stack.
   void commitReplica();
+  CmdTransaction* takeReplicaCommands();
 
   void execute(Cmd* cmd);
 

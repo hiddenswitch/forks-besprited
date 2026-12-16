@@ -4,6 +4,8 @@
 
 #include "doc/color.h"
 #include <istream>
+#include <memory>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,7 @@ class Sprite;
 namespace app
 {
 class Context;
+class CmdTransaction;
 struct PaintPixel
 {
   int x, y;
@@ -45,6 +48,7 @@ public:
     : m_ctx(ctx)
   {
   }
+  std::string structure(std::istream& input, bool journaled = true, int* localFrame = nullptr);
   PaintResult paint(const PaintRequest& request, bool recordBefore = false);
   static std::pair<std::string, std::vector<uint8_t>> inspect(const doc::Sprite*, const doc::Layer*, int, std::istream&,
                                                               const std::string& scope = {});
@@ -52,6 +56,8 @@ public:
 
 private:
   Context& m_ctx;
+  std::unordered_map<int, std::pair<int, int>> m_frameMoves;
+  std::unordered_map<int, std::shared_ptr<CmdTransaction>> m_structures;
 };
 PaintRequest readPaintRequest(std::istream& input);
 std::string escapeWorkshopJsonString(const std::string&);

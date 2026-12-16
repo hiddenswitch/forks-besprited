@@ -151,6 +151,31 @@ bool ExpandCelCanvas::busy()
 }
 
 #ifdef __EMSCRIPTEN__
+// The tool loop borrows the cel position and may attach a temporary cel.
+// A synchronous checkpoint must see the last complete stroke, never that preview.
+ExpandCelCanvas::CommittedView::CommittedView(const app::Document* doc)
+{
+  auto* p = singleton;
+  if (!p || p->m_document != doc || p->m_committed || p->m_closed || !p->m_layer || !p->m_layer->isImage())
+    return;
+  m_preview = p;
+  if (p->m_celCreated)
+    static_cast<LayerImage*>(p->m_layer)->removeCel(p->m_cel);
+  else
+    p->m_cel->setPosition(p->m_origCelPos);
+}
+
+ExpandCelCanvas::CommittedView::~CommittedView()
+{
+  if (auto* p = m_preview)
+  {
+    if (p->m_celCreated)
+      static_cast<LayerImage*>(p->m_layer)->addCel(p->m_cel);
+    else
+      p->m_cel->setPosition(p->m_bounds.origin());
+  }
+}
+
 void ExpandCelCanvas::submitPreview()
 {
   std::ostringstream out;

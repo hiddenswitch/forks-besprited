@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import struct
 import tempfile
+import time
 import zlib
 from collections import defaultdict
 from http import HTTPStatus
@@ -66,7 +67,99 @@ def require_int(n, limit):
     return n
 
 
-class Document:
+class NativeWorker:
+    def __init__(self, worker, state, initial):
+        self.worker = worker
+        self.state = state
+        self.initial = initial
+        self.proc = None
+        self.cursor = 0
+
+    async def launch(self):
+        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.cursor = 0
+        source = self.state / "initial.aseprite"
+        source.write_bytes(self.initial)
+        self.output = self.state / "export.aseprite"
+        self.proc = await asyncio.create_subprocess_exec(
+            self.worker,
+            str(source),
+            str(self.output),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            env={
+                **os.environ,
+                "SDL_VIDEO_DRIVER": "dummy",
+                "HOME": str(self.state),
+                "XDG_CONFIG_HOME": str(self.state),
+            },
+            limit=64 * 1024 * 1024,
+        )
+
+        self.meta = await self.rpc("layers")
+        self.initial_hash = digest(self.initial)
+        self.structure_revision = 0
+        self.image_ids = {}
+        self.layer_ids = [f"original-layer-{i}" for i in range(self.meta["layerCount"])]
+        self.frame_ids = [
+            f"original-frame-{i}" for i in range(self.meta["totalFrames"])
+        ]
+        self.index_links()
+
+    def index_links(self):
+        # ASE links point to the earliest frame. Keep the image key even when
+        # a frame move changes that frame, or deletion leaves just one link.
+        for layer, frame, root in self.meta.get("links", []):
+            key = (self.layer_ids[layer], self.frame_ids[frame])
+            first = (self.layer_ids[layer], self.frame_ids[root])
+            image = self.image_ids.get(first, self.image_ids.get(key, first[1]))
+            self.image_ids[first] = self.image_ids[key] = image
+        self.meta["linkedImages"] = [
+            [layer, frame, self.image_ids[layer, frame]]
+            for layer, frame in sorted(self.image_ids)
+            if layer in self.layer_ids and frame in self.frame_ids
+        ]
+        self.meta["frameIds"] = self.frame_ids
+        for layer in self.meta["layers"]:
+            layer["id"] = self.layer_ids[layer["index"]]
+
+    async def close(self):
+        if self.proc and self.proc.returncode is None:
+            self.proc.terminate()
+            await self.proc.wait()
+        self.proc = None
+
+    async def rpc(self, line):
+        self.proc.stdin.write((line + "\n").encode())
+        await self.proc.stdin.drain()
+        async with asyncio.timeout(15):
+            while raw := await self.proc.stdout.readline():
+                if raw.startswith((b'{"result":', b'{"error":')):
+                    msg = json.loads(raw)
+                    if "error" in msg:
+                        raise ValueError(msg["error"])
+                    return msg["result"]
+        raise RuntimeError("Document worker exited")
+
+    async def follow(self, events, rev):
+        if not self.proc or self.proc.returncode is not None:
+            await self.launch()
+        for e in events[self.cursor : rev]:
+            if "structure" in e:
+                await self.rpc(e["structure"])
+                self.meta = await self.rpc("layers")
+                self.layer_ids = e["afterLayers"]
+                self.frame_ids = e["afterFrames"]
+                self.index_links()
+                actual = digest(json.dumps(self.meta, sort_keys=True).encode())
+            else:
+                actual = await self.rpc("paint " + encode(e).replace("\n", "|"))
+            if actual != e["before"]:
+                raise RuntimeError("Read replica diverged")
+            self.cursor += 1
+
+
+class Document(NativeWorker):
     def __init__(self, worker, path, state):
         self.path = Path(path).absolute()
         if (
@@ -105,6 +198,8 @@ class Document:
             raise ValueError("Journal belongs to another document")
         self.recover_export()
         self.proc = None
+        self.reader = NativeWorker(worker, state / "reader", self.initial)
+        self.read_lock = asyncio.Lock()
 
     def recover_export(self):
         current = digest(self.path.read_bytes())
@@ -122,31 +217,128 @@ class Document:
                 "DELETE FROM exports WHERE pending=1 OR revision<?", (self.saved,)
             )
 
-    async def close(self):
-        if self.proc and self.proc.returncode is None:
-            self.proc.terminate()
-            await self.proc.wait()
-        self.proc = None
+    def pixel_key(self, frame, layer, x, y):
+        target = self.layer_ids[layer]
+        fid = self.frame_ids[frame]
+        return (self.image_ids.get((target, fid), fid), target, x, y)
 
-    async def rpc(self, line):
-        self.proc.stdin.write((line + "\n").encode())
-        await self.proc.stdin.drain()
-        async with asyncio.timeout(15):
-            while raw := await self.proc.stdout.readline():
-                if raw.startswith((b'{"result":', b'{"error":')):
-                    msg = json.loads(raw)
-                    if "error" in msg:
-                        raise ValueError(msg["error"])
-                    return msg["result"]
-        raise RuntimeError("Document worker exited")
+    def structure(self, user, r, revision, target=None):
+        action = r["action"]
+        if r["base"] != revision:
+            raise ValueError("Refresh before changing structure")
+        if target:
+            original = target["source"]
+            if any(e["author"] != user for e in self.history[target["revision"] :]):
+                raise ValueError("Conflict with a later author's edit")
+            if (
+                self.layer_ids != target["afterLayers"]
+                or self.frame_ids != target["afterFrames"]
+            ):
+                raise ValueError("Structure has changed")
+            command = f"S1 {revision + 1} {action} {original} -1 -1 -1 -1 -1 "
+        else:
+            original = revision + 1
+            op = r["kind"]
+            if op not in (
+                "add-layer",
+                "add-group",
+                "rename-layer",
+                "delete-layer",
+                "move-layer",
+                "flags",
+                "insert-frame",
+                "delete-frame",
+                "move-frame",
+            ):
+                raise ValueError("Invalid structural operation")
+
+            def index(key):
+                value = r.get(key, -1)
+                if type(value) is not int:
+                    raise ValueError("Invalid index")
+                return require_int(value + 1, 65536) - 1
+
+            def flag(key):
+                if key not in r:
+                    return -1
+                if type(r[key]) is not bool:
+                    raise ValueError("Invalid flag")
+                return int(r[key])
+
+            name = r.get("name", "")
+            if (
+                not isinstance(name, str)
+                or len(name.encode()) > 255
+                or any(ord(c) < 32 for c in name)
+            ):
+                raise ValueError("Invalid name")
+            command = f"S1 {original} {op} {index('index')} {index('parent')} {index('after')} {flag('visible')} {flag('editable')} {flag('collapsed')} {name}"
+        event = {
+            "author": user,
+            "op": r["id"],
+            "action": action,
+            "revision": revision + 1,
+            "source": original,
+            "structure": command,
+            "beforeLayers": self.layer_ids.copy(),
+            "beforeFrames": self.frame_ids.copy(),
+            "pixels": [],
+        }
+        if target:
+            event["afterLayers"] = target["beforeLayers"]
+            event["afterFrames"] = target["beforeFrames"]
+        return event
+
+    async def apply_structure(self, event):
+        if (
+            self.layer_ids != event["beforeLayers"]
+            or self.frame_ids != event["beforeFrames"]
+        ):
+            raise ValueError("Identity replay mismatch")
+        permutation = await self.rpc(event["structure"])
+        meta = await self.rpc("layers")
+        if "afterLayers" not in event:
+            revision = event["revision"]
+            event["afterLayers"] = [
+                self.layer_ids[i] if i >= 0 else f"layer-{revision}-{j}"
+                for j, i in enumerate(permutation)
+            ]
+            frames = self.frame_ids.copy()
+            _, _, op, index, _, after, *_ = event["structure"].split()
+            if op == "insert-frame":
+                frames.insert(int(index), f"frame-{revision}")
+            elif op == "delete-frame":
+                frames.pop(int(index))
+            elif op == "move-frame":
+                frames.insert(int(after), frames.pop(int(index)))
+            event["afterFrames"] = frames
+        if (
+            len(event["afterLayers"]) != meta["layerCount"]
+            or len(event["afterFrames"]) != meta["totalFrames"]
+        ):
+            raise ValueError("Unexpected topology")
+        self.layer_ids = event["afterLayers"]
+        self.frame_ids = event["afterFrames"]
+        self.meta = meta
+        self.index_links()
+        self.structure_revision = event["revision"]
+        return digest(json.dumps(meta, sort_keys=True).encode())
 
     async def apply(self, edit):
+        if "structure" in edit:
+            return await self.apply_structure(edit)
         return await self.rpc("paint " + encode(edit).replace("\n", "|"))
 
     def record(self, event):
+        previous = self.history[-1]["chain"] if self.history else self.initial_hash
+        event["chain"] = digest(
+            (previous + "\n" + (event.get("structure") or encode(event))).encode()
+        )
         self.history.append(event)
         for layer, x, y, _ in event["pixels"]:
-            self.touched[event["frame"], layer, x, y] = event["revision"]
+            key = self.pixel_key(event["frame"], layer, x, y)
+            self.touched[key] = event["revision"]
+            self.writers[key][event["author"]] = event["revision"]
         author = event["author"]
         if event["action"] == "undo":
             self.undo[author].pop()
@@ -167,24 +359,8 @@ class Document:
             raise
 
     async def restore(self):
-        source = self.state / "initial.aseprite"
-        source.write_bytes(self.initial)
-        self.output = self.state / "export.aseprite"
-        self.proc = await asyncio.create_subprocess_exec(
-            self.worker,
-            str(source),
-            str(self.output),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            env={
-                **os.environ,
-                "SDL_VIDEO_DRIVER": "dummy",
-                "HOME": str(self.state),
-                "XDG_CONFIG_HOME": str(self.state),
-            },
-            limit=64 * 1024 * 1024,
-        )
-        self.meta = await self.rpc("layers")
+        await self.launch()
+        self.writers = defaultdict(dict)
         self.history = []
         self.touched = {}
         self.undo, self.redo = defaultdict(list), defaultdict(list)
@@ -192,10 +368,15 @@ class Document:
             event = json.loads(raw)
             if await self.apply(event) != event["before"]:
                 raise RuntimeError("Journal replay mismatch")
+            if "structure" not in event and "frameId" not in event:
+                event["frameId"] = self.frame_ids[event["frame"]]
+                event["layerIds"] = {
+                    str(p[0]): self.layer_ids[p[0]] for p in event["pixels"]
+                }
             self.record(event)
 
-    def publish(self, revision):
-        data = self.output.read_bytes()
+    def publish(self, revision, output):
+        data = output.read_bytes()
         if (
             len(data) < 128
             or data[4:6] != b"\xe0\xa5"
@@ -233,7 +414,9 @@ class Document:
         action = r["action"]
         revision = len(self.history)
         base = require_int(r["base"], revision)
-        if "expectedRevision" in r and r["expectedRevision"] != revision:
+        if "expectedRevision" in r and (
+            type(r["expectedRevision"]) is not int or r["expectedRevision"] != revision
+        ):
             raise ValueError("Stale revision")
         if action in ("undo", "redo"):
             stack = (self.undo if action == "undo" else self.redo)[user]
@@ -242,9 +425,20 @@ class Document:
             target = stack[-1]
             if base != revision:
                 raise ValueError("Refresh before undo or redo")
-            frame, pixels, native = target["frame"], target["before"], True
+            if "structure" in target:
+                return self.structure(user, r, revision, target)
+            frame = self.frame_ids.index(target["frameId"])
+            pixels = [
+                [self.layer_ids.index(target["layerIds"][str(layer)]), x, y, color]
+                for layer, x, y, color in target["before"]
+            ]
+            native = True
             base = target["revision"]
+        elif action == "structure":
+            return self.structure(user, r, revision)
         elif action == "paint":
+            if base < self.structure_revision:
+                raise ValueError("Structure changed. Refresh the target")
             frame = require_int(r["frame"], self.meta["totalFrames"] - 1)
             pixels, native = r["pixels"], r.get("native") is True
         else:
@@ -260,7 +454,7 @@ class Document:
             require_int(x, self.meta["width"] - 1)
             require_int(y, self.meta["height"] - 1)
             require_int(color, 0xFFFFFFFF)
-            key = (frame, layer, x, y)
+            key = self.pixel_key(frame, layer, x, y)
             if key in seen:
                 raise ValueError("Duplicate pixel")
             seen.add(key)
@@ -271,10 +465,8 @@ class Document:
                 action in ("undo", "redo")
                 and last > base
                 and all(
-                    e["author"] == user
-                    or e["frame"] != frame
-                    or not any(p[:3] == point[:3] for p in e["pixels"])
-                    for e in self.history[base:last]
+                    author == user or touched <= base
+                    for author, touched in self.writers[key].items()
                 )
             ):
                 continue
@@ -285,6 +477,8 @@ class Document:
             "author": user,
             "frame": frame,
             "pixels": pixels,
+            "frameId": self.frame_ids[frame],
+            "layerIds": {str(p[0]): self.layer_ids[p[0]] for p in pixels},
             "native": native,
             "revision": revision + 1,
             "op": r["id"],
@@ -295,39 +489,18 @@ class Document:
             "type": "commit",
             "revision": e["revision"],
             "op": e["op"],
-            "body": encode(e),
+            "body": e.get("structure") or encode(e),
+            "chain": e["chain"],
         }
 
-    async def request(self, user, rights, r):
-        rev = len(self.history)
+    async def read(self, worker, meta, rev, user, r):
         action = r["action"]
-        if action == "join":
-            resume = r.get("resume")
-            cursor = 0
-            if resume:
-                if resume["generation"] != self.generation:
-                    raise ValueError("Document replaced")
-                cursor = require_int(resume["revision"], rev)
-            return {
-                "generation": self.generation,
-                "revision": rev,
-                "saved": self.saved,
-                "meta": self.meta,
-                "bytes": "" if resume else base64.b64encode(self.initial).decode(),
-                "changes": [self.change(e) for e in self.history[cursor:]],
-            }
-        if r.get("generation") != self.generation:
-            raise ValueError("Wrong generation")
-        if action == "status":
-            return {"revision": rev, "saved": self.saved}
-        if action == "layers":
-            return {"revision": rev, "data": await self.rpc("layers")}
         if action == "inspect":
             query = r["query"]
             if not isinstance(query, dict):
                 raise ValueError("Invalid query")
             scope = digest(user.encode())
-            result = await self.rpc(
+            result = await worker.rpc(
                 "inspect " + scope + " " + json.dumps(query, allow_nan=False)
             )
             return {
@@ -336,26 +509,118 @@ class Document:
                 "rawBase64": base64.b64encode(bytes.fromhex(result["bytes"])).decode(),
             }
         if action == "render":
-            frame = require_int(r.get("frame", 0), self.meta["totalFrames"] - 1)
-            rgba = bytes.fromhex(await self.rpc(f"render {frame}"))
+            frame = require_int(r.get("frame", 0), meta["totalFrames"] - 1)
+            rgba = bytes.fromhex(await worker.rpc(f"render {frame}"))
             return {
                 "revision": rev,
                 "png": await asyncio.to_thread(
-                    png, self.meta["width"], self.meta["height"], rgba
+                    png, meta["width"], meta["height"], rgba
                 ),
             }
         if action == "save":
-            if "export" not in rights:
-                raise ValueError("Export denied")
             if (
                 self.path.is_symlink()
                 or digest(self.path.read_bytes()) != self.disk_hash
             ):
                 raise ValueError("External edit detected")
             if rev != self.saved:
-                await self.rpc("save")
-                self.publish(rev)
+                await worker.rpc("save")
+                self.publish(rev, worker.output)
             return {"revision": rev, "saved": self.saved}
+
+    async def query(self, user, rights, r, authorized):
+        # Take an immutable prefix under the writer lock, then let writes
+        # continue while a single ordered reader renders or exports that prefix.
+        async with self.read_lock:
+            async with self.lock:
+                if not await authorized():
+                    raise ValueError("Access revoked")
+                if not self.proc or self.proc.returncode is not None:
+                    await self.start()
+                rev = len(self.history)
+                self.validate_read(r, rights, rev)
+                meta = self.meta
+                # The captured list is append-only. A restart allocates a new one.
+                history = self.history
+            try:
+                await self.reader.follow(history, rev)
+                if not await authorized():
+                    raise ValueError("Access revoked")
+                return await self.read(self.reader, meta, rev, user, r)
+            except BaseException:
+                await self.reader.close()
+                raise
+
+    def validate_read(self, r, rights, rev):
+        if r.get("generation") != self.generation:
+            raise ValueError("Wrong generation")
+        if r["action"] == "save" and "export" not in rights:
+            raise ValueError("Export denied")
+        if "expectedRevision" in r and require_int(r["expectedRevision"], rev) != rev:
+            raise ValueError("Stale revision")
+        require_int(r.get("minimumRevision", 0), rev)
+
+    async def request(self, user, rights, r):
+        rev = len(self.history)
+        action = r["action"]
+        if action == "join":
+            resume = r.get("resume")
+            cursor = 0
+            source = self.initial
+            source_hash = self.initial_hash
+            if resume:
+                if resume["generation"] != self.generation:
+                    raise ValueError("Document replaced")
+                cursor = require_int(resume["revision"], rev)
+                if r.get("verified") and resume.get("chain") != (
+                    self.history[cursor - 1]["chain"] if cursor else self.initial_hash
+                ):
+                    raise ValueError("Invalid resume digest")
+            elif r.get("verified") and self.saved and not self.structure_revision:
+                # A compact raster prefix needs no native structural undo commands.
+                candidate = self.path.read_bytes()
+                if digest(candidate) == self.disk_hash:
+                    cursor = self.saved
+                    source = candidate
+                    source_hash = self.disk_hash
+            return {
+                "snapshotRevision": cursor,
+                "snapshotHash": source_hash,
+                "chain": self.history[cursor - 1]["chain"]
+                if cursor
+                else self.initial_hash,
+                "head": self.history[-1]["chain"] if rev else self.initial_hash,
+                "generation": self.generation,
+                "revision": rev,
+                "saved": self.saved,
+                "meta": self.meta,
+                "bytes": "" if resume else base64.b64encode(source).decode(),
+                "changes": [self.change(e) for e in self.history[cursor:]],
+            }
+        if r.get("generation") != self.generation:
+            raise ValueError("Wrong generation")
+        if action == "receipt":
+            row = self.db.execute(
+                "SELECT rev FROM edits WHERE author=? AND op=?", (user, r["op"])
+            ).fetchone()
+            return {"revision": row[0] if row else rev, "duplicate": bool(row)}
+        if action == "status":
+            return {
+                "revision": rev,
+                "saved": self.saved,
+                "pending": rev - self.saved,
+                "generation": self.generation,
+                "head": self.history[-1]["chain"] if rev else self.initial_hash,
+                "exportHash": self.disk_hash,
+            }
+        if action in ("render", "inspect", "layers", "save"):
+            self.validate_read(r, rights, rev)
+            if action != "layers":
+                return await self.read(self, self.meta, rev, user, r)
+        if action == "layers":
+            self.meta = await self.rpc("layers")
+            self.index_links()
+            return {"revision": rev, "data": self.meta}
         if "edit" not in rights:
             raise ValueError("Edit denied")
         key = digest(json.dumps(r, sort_keys=True).encode())
@@ -433,7 +698,49 @@ def static_routes(config):
     return process
 
 
-async def run(config, worker, state, port):
+class Access:
+    """The manifest is fixed while running. Principal changes take effect live."""
+
+    def __init__(self, config, path):
+        self.config = config
+        self.path = path
+        self.stamp = None
+
+    def lookup(self, credential, document):
+        if self.path:
+            try:
+                info = self.path.stat()
+                stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+                if stamp != self.stamp:
+                    new = json.loads(self.path.read_text())
+                    if new["documents"] != self.config["documents"] or not isinstance(
+                        new["principals"], dict
+                    ):
+                        return None
+                    self.config["principals"] = new["principals"]
+                    self.stamp = stamp
+            except (OSError, ValueError, TypeError, KeyError):
+                return None
+        actor = self.config["principals"].get(credential)
+        if not isinstance(actor, dict) or not isinstance(actor.get("access"), dict):
+            return None
+        name = actor.get("name")
+        expiry = actor.get("expires", float("inf"))
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(expiry, (float, int))
+            or not time.time() < expiry
+        ):
+            return None
+        rights = actor["access"].get(document)
+        if not isinstance(rights, list) or "read" not in rights:
+            return None
+        return name, rights
+
+
+async def run(config, worker, state, port, config_path=None):
+    access = Access(config, config_path)
     files = [Path(path).resolve() for path in config["documents"].values()]
     if len(files) != len(set(files)):
         raise ValueError("Duplicate document file")
@@ -449,35 +756,53 @@ async def run(config, worker, state, port):
         queue = asyncio.Queue(64)
 
         async def sender():
-            while (item := await queue.get()) is not None:
-                await ws.send(json.dumps(item, separators=(",", ":")))
-            await ws.close(1013, "Resync required")
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), 1)
+                except TimeoutError:
+                    item = False
+                if not await authorized():
+                    return
+                if item is None:
+                    await ws.close(1013, "Resync required")
+                    return
+                if item:
+                    await ws.send(json.dumps(item, separators=(",", ":")))
 
         doc = None
-        task = asyncio.create_task(sender())
+        task = None
         try:
             first = json.loads(await asyncio.wait_for(ws.recv(), 10))
             if not isinstance(first, dict) or not isinstance(first.get("token"), str):
                 await ws.close(1008, "Access denied")
                 return
             token = first["token"]
-            principal = (
-                config["principals"].get(digest(token.encode()))
-                if len(token) >= 32
+            name = first["document"]
+            credential = digest(token.encode())
+            actor = (
+                access.lookup(credential, name)
+                if isinstance(name, str) and len(token) >= 32
                 else None
             )
-            name = first["document"]
-            if (
-                not principal
-                or name not in principal["access"]
-                or first.get("version") != 1
-            ):
+            if not actor or name not in docs or first.get("version") != 1:
                 await ws.close(1008, "Access denied")
                 return
+            user, rights = actor
+            expires = time.monotonic() + config.get("sessionSeconds", 900)
+
+            async def authorized():
+                if access.lookup(credential, name) != actor:
+                    await ws.close(1008, "Access revoked")
+                    return False
+                if time.monotonic() >= expires:
+                    await ws.close(1012, "Renew session")
+                    return False
+                return True
+
             doc = docs[name]
-            rights = principal["access"][name]
-            if not isinstance(rights, list) or "read" not in rights:
-                return
+            task = asyncio.create_task(sender())
+            window = time.monotonic()
+            requests = 0
             async with doc.lock:
                 if not doc.proc or doc.proc.returncode is not None:
                     await doc.start()
@@ -487,12 +812,23 @@ async def run(config, worker, state, port):
                         **await doc.request(
                             None,
                             rights,
-                            {"action": "join", "resume": first.get("resume")},
+                            {
+                                "action": "join",
+                                "resume": first.get("resume"),
+                                "verified": first.get("verified") is True,
+                            },
                         ),
                     )
                 )
                 doc.clients.add(queue)
             async for raw in ws:
+                if time.monotonic() - window >= 1:
+                    window = time.monotonic()
+                    requests = 0
+                requests += 1
+                if requests > config.get("requestsPerSecond", 120):
+                    await ws.close(1008, "Rate limit exceeded")
+                    return
                 r = json.loads(raw)
                 if (
                     not isinstance(r, dict)
@@ -501,11 +837,20 @@ async def run(config, worker, state, port):
                     or r.get("action") == "join"
                 ):
                     return
+                if r.get("action") in ("save", "render", "inspect"):
+                    try:
+                        result = await doc.query(user, rights, r, authorized)
+                    except (ValueError, KeyError, TypeError) as error:
+                        result = {"error": str(error)}
+                    queue.put_nowait(dict(type="reply", id=r["id"], **result))
+                    continue
                 async with doc.lock:
+                    if not await authorized():
+                        return
                     try:
                         if not doc.proc or doc.proc.returncode is not None:
                             await doc.start()
-                        result = await doc.request(principal["name"], rights, r)
+                        result = await doc.request(user, rights, r)
                     except (ValueError, KeyError, TypeError) as error:
                         result = {"error": str(error)}
                     except Exception:
@@ -524,8 +869,9 @@ async def run(config, worker, state, port):
         finally:
             if doc:
                 doc.clients.discard(queue)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     try:
         async with serve(
@@ -540,6 +886,7 @@ async def run(config, worker, state, port):
             await asyncio.Future()
     finally:
         for doc in docs.values():
+            await doc.reader.close()
             await doc.close()
 
 
@@ -552,5 +899,11 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=18792)
     args = parser.parse_args()
     asyncio.run(
-        run(json.loads(args.config.read_text()), args.worker, args.state, args.port)
+        run(
+            json.loads(args.config.read_text()),
+            args.worker,
+            args.state,
+            args.port,
+            args.config,
+        )
     )

@@ -42,7 +42,9 @@
 #include <atomic>
 #include <emscripten.h>
 #include <emscripten/threading.h>
-#include <fstream>
+#include "app/util/expand_cel_canvas.h"
+#include "app/file/ase_snapshot.h"
+#include <thread>
 #endif
 
 namespace app
@@ -121,6 +123,18 @@ static bool save_document_in_background(const Context* context, const Document* 
   if (!fop)
     return false;
 
+#ifdef __EMSCRIPTEN__
+  static AseSnapshot checkpoint;
+  if (g_workshopAsyncSaveActive && document->filename() == "/tmp/project.aseprite")
+  {
+    if (checkpoint.result[2].load())
+      return false;
+    fop->aseOutput = &checkpoint;
+    fop->aseOutput->bytes.clear();
+    fop->aseOutput->payloads.clear();
+    fop->aseOutput->result[0].store(0);
+  }
+#endif
   // A script codec must run on the main thread in headless: the reply
   // is pumped by the headless pump, and a Job worker would leave the
   // main thread blocked in waitJob() with nothing to pump the reply
@@ -133,6 +147,9 @@ static bool save_document_in_background(const Context* context, const Document* 
   {
     try
     {
+#ifdef __EMSCRIPTEN__
+      ExpandCelCanvas::CommittedView view(document);
+#endif
       fop->operate(nullptr);
     }
     catch (const std::exception& e)
@@ -170,35 +187,18 @@ static bool save_document_in_background(const Context* context, const Document* 
   {
     if (g_workshopAsyncSaveActive)
     {
-      // Read the saved MEMFS bytes directly in C++ into a 2-slot shared ring buffer
-      // and hand off via MAIN_THREAD_ASYNC_EM_ASM so the 120 Hz UI worker pthread
-      // never stalls in emscripten_futex_wait waiting for main-thread proxy wakeup.
-      static std::vector<uint8_t> s_savedRing[4];
-      static size_t s_savedSlot = 0;
-      auto& savedBuf = s_savedRing[s_savedSlot];
-      s_savedSlot = (s_savedSlot + 1) & 3;
-
-      std::ifstream in(document->filename(), std::ios::binary | std::ios::ate);
-      const auto sz = in ? static_cast<std::streamoff>(in.tellg()) : std::streamoff(-1);
-      if (!in || sz < 128)
-      {
-        const_cast<Document*>(document)->impossibleToBackToSavedState();
+      // An iframe accepts a single operation at a time. The buffer stays
+      // live until the main thread copies it into the host transfer.
+      auto* snapshot = fop->aseOutput;
+      if (snapshot->bytes.size() < 128)
         return false;
-      }
-      savedBuf.resize(static_cast<size_t>(sz));
-      in.seekg(0, std::ios::beg);
-      if (!in.read(reinterpret_cast<char*>(savedBuf.data()), sz))
-      {
-        const_cast<Document*>(document)->impossibleToBackToSavedState();
-        return false;
-      }
+      if (snapshot->payloads.empty())
+        snapshot->finish();
+      else
+        std::thread([snapshot] { snapshot->finish(); }).detach();
+      snapshot->result[2].store(1);
       g_workshopAsyncSaveQueued = true;
-      MAIN_THREAD_ASYNC_EM_ASM(
-          {
-            Module._pendingWorkshopSave = Promise.resolve(Module.persistProjectBytes($0, $1));
-          },
-          savedBuf.data(),
-          static_cast<int>(savedBuf.size()));
+      MAIN_THREAD_ASYNC_EM_ASM({ Module._pendingWorkshopSave = Module.persistCheckpoint($0); }, snapshot->result);
     }
     else
     {
@@ -236,6 +236,10 @@ static bool save_document_in_background(const Context* context, const Document* 
 #endif
     if (!isEphemeralWorkshopFile)
       App::instance()->recentFiles()->addRecentFile(document->filename().c_str());
+#ifdef __EMSCRIPTEN__
+    if (isEphemeralWorkshopFile && ExpandCelCanvas::busy())
+      mark_as_saved = false;
+#endif
     if (mark_as_saved)
       const_cast<Document*>(document)->markAsSaved();
 

@@ -88,6 +88,11 @@ int app_main(int argc, char** argv)
       std::ostringstream out;
       if (op == "layers")
         out << engine.layers(sprite, nullptr, 0);
+      else if (op == "S1")
+      {
+        std::istringstream command(line);
+        out << engine.structure(command);
+      }
       else if (op == "save")
       {
         doc->setFilename(argv[2]);

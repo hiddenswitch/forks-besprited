@@ -15,6 +15,7 @@
 #include "app/context.h"
 #include "app/document.h"
 #include "app/file/file.h"
+#include "app/file/ase_snapshot.h"
 #include "app/file/ase_reader.h"
 #include "app/file/ase_tilemap.h"
 #include "app/file/file_format.h"
@@ -112,6 +113,9 @@ struct ASE_Header
 
 struct ASE_FrameHeader
 {
+#ifdef __EMSCRIPTEN__
+  AseSnapshot* snapshot = nullptr;
+#endif
   uint32_t size;
   uint16_t magic;
   uint32_t chunks;
@@ -185,6 +189,7 @@ public:
     ase_file_write_start_chunk(m_file, frame_header, type, &m_chunk);
   }
 
+  int start() const { return m_chunk.start; }
   ~ChunkWriter() { ase_file_write_close_chunk(m_file, &m_chunk); }
 
 private:
@@ -557,7 +562,22 @@ bool AseFormat::onPostLoad(FileOp* fop)
 bool AseFormat::onSave(FileOp* fop)
 {
   const Sprite* sprite = fop->document()->sprite();
+#ifdef __EMSCRIPTEN__
+  // Chunk lengths are backpatched with a seek per chunk. Keep those seeks
+  // local to this pthread and cross the MEMFS proxy only for the final write.
+  struct MemoryFile
+  {
+    char* bytes = nullptr;
+    size_t size = 0;
+    ~MemoryFile() { std::free(bytes); }
+  } memory;
+  FILE* stream = open_memstream(&memory.bytes, &memory.size);
+  if (!stream)
+    throw base::Exception("Cannot allocate ASE stream");
+  FileHandle handle(stream, fclose);
+#else
   FileHandle handle(open_file_with_exception(fop->filename(), "wb"));
+#endif
   FILE* f = handle.get();
   // Use a 256 KB stdio buffer so multi-layer saves emit a handful of large writes
   // instead of thousands of 1 KB syscall crossings (especially on Emscripten MEMFS).
@@ -590,6 +610,9 @@ bool AseFormat::onSave(FileOp* fop)
     // Prepare the frame header
     ASE_FrameHeader frame_header;
     ase_file_prepare_frame_header(f, &frame_header);
+#ifdef __EMSCRIPTEN__
+    frame_header.snapshot = fop->aseOutput;
+#endif
 
     // Frame duration
     frame_header.duration = sprite->frameDuration(frame);
@@ -674,6 +697,22 @@ bool AseFormat::onSave(FileOp* fop)
 
   // Write the missing field (filesize) of the header.
   ase_file_write_header_filesize(f, &header);
+#ifdef __EMSCRIPTEN__
+  if (fseek(f, 0, SEEK_END) || fflush(f) || ferror(f) || ftell(f) != header.size)
+    throw base::Exception("Error encoding ASE stream");
+  // musl updates the reported size on writes only. The last write patches byte zero.
+  memory.size = header.size;
+  handle.reset();
+  if (fop->aseOutput)
+  {
+    fop->aseOutput->bytes.assign(memory.bytes, memory.bytes + memory.size);
+    return true;
+  }
+  auto output = open_file_with_exception(fop->filename(), "wb");
+  f = output.get();
+  if (memory.size < 128 || fwrite(memory.bytes, 1, memory.size, f) != memory.size || fflush(f))
+    throw base::Exception("Error publishing ASE stream");
+#endif
 
   if (ferror(f))
   {
@@ -1385,16 +1424,16 @@ static std::mutex g_compressedCelCacheMutex;
 static std::deque<CompressedCelCacheEntry> g_compressedCelCache;
 static size_t g_compressedCelCacheBytes = 0;
 
-static void storeCompressedCelCache(const Image* image, std::shared_ptr<std::vector<uint8_t>> encoded)
+static void storeCompressedCelCache(CompressedCelCacheEntry entry, std::shared_ptr<std::vector<uint8_t>> encoded)
 {
-  if (!image || image->id() == doc::NullId || !encoded || encoded->empty() || encoded->size() > (8u * 1024u * 1024u))
+  if (entry.id == doc::NullId || !encoded || encoded->empty() || encoded->size() > (8u * 1024u * 1024u))
     return;
   constexpr size_t kMaxCacheEntries = 128;
   constexpr size_t kMaxCacheBytes = 32u * 1024u * 1024u;
   std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
   for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
   {
-    if (it->id == image->id())
+    if (it->id == entry.id)
     {
       g_compressedCelCacheBytes -= it->payload->size();
       g_compressedCelCache.erase(it);
@@ -1408,10 +1447,66 @@ static void storeCompressedCelCache(const Image* image, std::shared_ptr<std::vec
     g_compressedCelCache.pop_front();
   }
   g_compressedCelCacheBytes += encoded->size();
-  g_compressedCelCache.push_back(CompressedCelCacheEntry{image->id(), image->version(), image->width(),
-                                                         image->height(), int(image->pixelFormat()),
-                                                         std::move(encoded)});
+  entry.payload = std::move(encoded);
+  g_compressedCelCache.push_back(std::move(entry));
 }
+
+static CompressedCelCacheEntry cacheKey(const Image* image)
+{
+  return {image->id(), image->version(), image->width(), image->height(), int(image->pixelFormat()), nullptr};
+}
+
+#ifdef __EMSCRIPTEN__
+void AseSnapshot::finish()
+{
+  try
+  {
+    auto increase = [this](uint32_t offset, uint32_t length)
+    {
+      uint32_t n;
+      std::memcpy(&n, bytes.data() + offset, sizeof(n));
+      n += length;
+      std::memcpy(bytes.data() + offset, &n, sizeof(n));
+    };
+    // Patch lengths in the original offset space, then assemble in order.
+    std::vector<std::vector<uint8_t>> blocks;
+    size_t total = bytes.size();
+    for (auto& p : payloads)
+    {
+      blocks.push_back(p.compress());
+      const auto count = blocks.back().size();
+      total += count;
+      if (total > INT32_MAX)
+        throw base::Exception("Checkpoint too large");
+      increase(0, count);
+      increase(p.frameOffset, count);
+      increase(p.chunkOffset, count);
+    }
+    if (!blocks.empty())
+    {
+      std::vector<uint8_t> output;
+      output.reserve(total);
+      auto cursor = bytes.begin();
+      for (size_t i = 0; i < blocks.size(); ++i)
+      {
+        auto end = bytes.begin() + payloads[i].offset;
+        output.insert(output.end(), cursor, end);
+        output.insert(output.end(), blocks[i].begin(), blocks[i].end());
+        cursor = end;
+      }
+      output.insert(output.end(), cursor, bytes.end());
+      bytes.swap(output);
+      payloads.clear();
+    }
+    result[1].store(int32_t(uintptr_t(bytes.data())), std::memory_order_relaxed);
+    result[0].store(int32_t(bytes.size()), std::memory_order_release);
+  }
+  catch (...)
+  {
+    result[0].store(-1, std::memory_order_release);
+  }
+}
+#endif
 
 template <typename ImageTraits>
 static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_Header* header)
@@ -1495,11 +1590,12 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
   {
     if (stream.avail_in > 0 && rawCompressed->size() >= stream.avail_in)
       rawCompressed->resize(rawCompressed->size() - stream.avail_in);
-    storeCompressedCelCache(image, std::move(rawCompressed));
+    storeCompressedCelCache(cacheKey(image), std::move(rawCompressed));
   }
 }
 
-template <typename ImageTraits> static void write_compressed_image(FILE* f, const Image* image)
+template <typename ImageTraits>
+static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader* frame, const ChunkWriter& chunk)
 {
   const bool canCache = (image->id() != doc::NullId);
   if (canCache)
@@ -1527,6 +1623,29 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
       return;
     }
   }
+
+#ifdef __EMSCRIPTEN__
+  if (frame->snapshot)
+  {
+    // The WASM pixel layouts are already little-endian ASE scanlines.
+    const auto stride = ImageTraits::getRowStrideBytes(image->width());
+    std::vector<uint8_t> pixels(size_t(stride) * image->height());
+    for (int y = 0; y < image->height(); ++y)
+      std::memcpy(pixels.data() + size_t(y) * stride, image->getPixelAddress(0, y), stride);
+    frame->snapshot->payloads.push_back(
+        {frame->size, uint32_t(chunk.start()), uint32_t(ftell(f)), [key = cacheKey(image), pixels = std::move(pixels)]()
+         {
+           uLongf capacity = compressBound(pixels.size());
+           auto block = std::make_shared<std::vector<uint8_t>>(capacity);
+           if (compress2(block->data(), &capacity, pixels.data(), pixels.size(), Z_BEST_SPEED) != Z_OK)
+             throw base::Exception("ASE compression failed");
+           block->resize(capacity);
+           storeCompressedCelCache(key, block);
+           return *block;
+         }});
+    return;
+  }
+#endif
 
   PixelIO<ImageTraits> pixel_io;
   z_stream zstream;
@@ -1585,7 +1704,7 @@ template <typename ImageTraits> static void write_compressed_image(FILE* f, cons
   if (err != Z_OK)
     throw base::Exception("ZLib error %d in deflateEnd().", err);
 
-  storeCompressedCelCache(image, std::move(encoded));
+  storeCompressedCelCache(cacheKey(image), std::move(encoded));
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1833,15 +1952,15 @@ static void ase_file_write_cel_chunk(FILE* f, ASE_FrameHeader* frame_header, con
       {
 
       case IMAGE_RGB:
-        write_compressed_image<RgbTraits>(f, image);
+        write_compressed_image<RgbTraits>(f, image, frame_header, chunk);
         break;
 
       case IMAGE_GRAYSCALE:
-        write_compressed_image<GrayscaleTraits>(f, image);
+        write_compressed_image<GrayscaleTraits>(f, image, frame_header, chunk);
         break;
 
       case IMAGE_INDEXED:
-        write_compressed_image<IndexedTraits>(f, image);
+        write_compressed_image<IndexedTraits>(f, image, frame_header, chunk);
         break;
       }
     }

@@ -562,19 +562,35 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
       return;
     }
     std::ifstream input("/tmp/workshop-paint");
-    auto request = readPaintRequest(input);
     if (ExpandCelCanvas::busy())
       throw std::runtime_error("Document busy");
-    auto result = DocumentEngine(*ctx).paint(request);
+    if (input.peek() == 'S')
+    {
+      static DocumentEngine replica(*ctx);
+      auto* editor = ctx->activeEditor();
+      int frame = editor ? editor->frame() : -1;
+      replica.structure(input, sharedProject, &frame);
+      if (sharedProject && editor && frame >= 0 && editor->frame() != frame)
+        editor->setFrame(frame);
+      manager->invalidate();
+    }
+    else
+    {
+      auto result = DocumentEngine(*ctx).paint(readPaintRequest(input));
+      if (!sharedProject)
+        if (auto* editor = ctx->activeEditor())
+        {
+          editor->setFrame(result.frame);
+          if (editor->layer() != result.lastLayer)
+            editor->setLayer(result.lastLayer);
+        }
+    }
     if (sharedProject)
     {
+      manager->flushRedraw();
+      manager->flipDisplay();
       emitWorkshopResultAsync("{}");
       return;
-    }
-    if (auto* editor = ctx->activeEditor())
-    {
-      editor->setFrame(result.frame);
-      editor->setLayer(result.lastLayer);
     }
     bool didQueueSave = false;
     {
@@ -747,6 +763,8 @@ static void handleWorkshopCommand(UIContext* ctx)
     if (!(input >> action >> steps) || steps < 1 || steps > 32)
       throw std::runtime_error("Invalid editor command.");
     const bool mutatesView = (action == "undo" || action == "redo");
+    if (mutatesView && ExpandCelCanvas::busy())
+      throw std::runtime_error("Finish the active stroke before undo or redo");
     if (mutatesView)
     {
       auto* cmd =
@@ -764,7 +782,7 @@ static void handleWorkshopCommand(UIContext* ctx)
       ctx->executeCommand(CommandsModule::instance()->getCommandByName(CommandId::SaveFile));
       didQueueSave = asyncSave.queued();
     }
-    if (!didQueueSave || document->isModified())
+    if (!didQueueSave || (document->isModified() && !ExpandCelCanvas::busy()))
     {
       auto* editor = ctx->activeEditor();
       if (editor && editor->document() == document && dynamic_cast<DrawingState*>(editor->getState().get()) != nullptr)
@@ -842,6 +860,12 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
     for (const auto& fn : files)
     {
 #ifdef __EMSCRIPTEN__
+      if (fn == "/tmp/workshop-save-failed")
+      {
+        if (auto* document = ctx->activeDocument(); document && document->filename() == "/tmp/project.aseprite")
+          document->impossibleToBackToSavedState();
+        continue;
+      }
       if (fn == "/tmp/workshop-paint" || fn == "/tmp/workshop-capture")
       {
         handleWorkshopEdit(ctx, fn == "/tmp/workshop-capture");

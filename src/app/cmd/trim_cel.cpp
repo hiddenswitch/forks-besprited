@@ -28,6 +28,11 @@ TrimCel::TrimCel(const std::shared_ptr<Cel>& cel)
     newBounds.offset(cel->position());
     m_subCmd = new CropCel(cel, newBounds);
   }
+  else if (cel->links())
+  {
+    // Removing an empty cel would unlink this frame from its siblings.
+    m_subCmd = new CropCel(cel, gfx::Rect(cel->x(), cel->y(), 1, 1));
+  }
   else
   {
     m_subCmd = new RemoveCel(cel);

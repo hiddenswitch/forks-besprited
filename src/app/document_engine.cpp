@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "app/document_engine.h"
 #include "app/document_peer.h"
+#include "app/document_api.h"
+#include "app/cmd_transaction.h"
+#include "app/cmd/copy_region.h"
+#include <algorithm>
+#include "app/cmd/set_layer_name.h"
+#include "app/cmd/set_layer_flags.h"
 #include "app/context_access.h"
 #include "app/document.h"
 #include "app/transaction.h"
@@ -187,6 +193,170 @@ PaintRequest readPaintRequest(std::istream& input)
 
   return req;
 }
+// Structural changes are ordered by the document journal. Retain native inverse
+// commands by journal revision so replay also reconstructs destructive undo.
+std::string DocumentEngine::structure(std::istream& input, bool journaled, int* localFrame)
+{
+  std::string version, op, name;
+  int revision, index, parentIndex, afterIndex, visible, editable, collapsed;
+  if (!(input >> version >> revision >> op >> index >> parentIndex >> afterIndex >> visible >> editable >> collapsed) ||
+      version != "S1" || revision <= 0 || ExpandCelCanvas::busy())
+    throw std::runtime_error("Invalid structural operation");
+  input.get();
+  std::getline(input, name);
+  auto* doc = m_ctx.activeDocument();
+  if (!doc)
+    throw std::runtime_error("No active document");
+  ContextWriter writer(&m_ctx, 0);
+  auto* sprite = writer.sprite();
+  std::vector<doc::Layer*> layers;
+  sprite->getLayersList(layers);
+  std::unordered_map<doc::ObjectId, int> previous;
+  for (auto* layer : layers)
+    previous[layer->id()] = int(sprite->layerToIndex(layer));
+
+  auto resolve = [&](int i) -> doc::Layer*
+  {
+    auto* layer = sprite->indexToLayer(doc::LayerIndex(i));
+    if (!layer)
+      throw std::runtime_error("Missing layer");
+    return layer;
+  };
+  if (op == "undo" || op == "redo")
+  {
+    if (!journaled)
+      throw std::runtime_error("Use local undo history");
+    auto& command = m_structures.at(index);
+    if (op == "undo")
+      command->undo();
+    else
+      command->redo();
+  }
+  else
+  {
+    if (m_structures.contains(revision))
+      throw std::runtime_error("Repeated structure revision");
+    Transaction tx(&m_ctx, "Document structure", journaled ? DoesntModifyDocument : ModifyDocument);
+    DocumentApi api(doc, tx);
+    if (op == "insert-frame" || op == "delete-frame" || op == "move-frame")
+    {
+      const int count = sprite->totalFrames();
+      if (index < 0 || index > count || (index == count && op != "insert-frame"))
+        throw std::runtime_error("Invalid frame");
+      if (op == "insert-frame" && count < 65535)
+        api.addEmptyFrame(sprite, index);
+      else if (op == "delete-frame" && count > 1)
+        api.removeFrame(sprite, index);
+      else if (op == "move-frame" && afterIndex >= 0 && afterIndex < count && index != afterIndex)
+        api.moveFrame(sprite, index, afterIndex + (index < afterIndex));
+      else
+        throw std::runtime_error("Invalid frame change");
+    }
+    else if (op == "add-layer" || op == "add-group" || op == "move-layer")
+    {
+      auto* parent = parentIndex == -1 ? sprite->folder() : dynamic_cast<doc::LayerFolder*>(resolve(parentIndex));
+      auto* after = afterIndex == -1 ? nullptr : resolve(afterIndex);
+      if (!parent || (after && after->parent() != parent) ||
+          (!after && parent == sprite->folder() && sprite->backgroundLayer()))
+        throw std::runtime_error("Invalid stack position");
+      if (op == "move-layer")
+      {
+        auto* layer = resolve(index);
+        if (!layer->isMovable() || layer == parent || layer == after ||
+            (layer->isFolder() && parent->hasAncestor(static_cast<doc::LayerFolder*>(layer))))
+          throw std::runtime_error("Invalid layer move");
+        api.restackLayerAfter(layer, parent, after);
+      }
+      else
+      {
+        if (name.empty() || layers.size() >= 65535)
+          throw std::runtime_error("Invalid new layer");
+        std::unique_ptr<doc::Layer> layer;
+        if (op == "add-group")
+          layer = std::make_unique<doc::LayerFolder>(sprite);
+        else
+          layer = std::make_unique<doc::LayerImage>(sprite);
+        layer->setName(name);
+        api.addLayer(parent, layer.get(), after);
+        layer.release();
+      }
+    }
+    else
+    {
+      auto* layer = resolve(index);
+      if (op == "rename-layer" && !name.empty())
+        tx.execute(new cmd::SetLayerName(layer, name));
+      else if (op == "delete-layer")
+      {
+        bool remaining = false;
+        for (auto* other : layers)
+          if (other->isImage() && other != layer &&
+              (!layer->isFolder() || !other->hasAncestor(static_cast<doc::LayerFolder*>(layer))))
+            remaining = true;
+        if (!remaining)
+          throw std::runtime_error("Cannot remove the last image layer");
+        api.removeLayer(layer);
+      }
+      else if (op == "flags")
+      {
+        int flags = int(layer->flags());
+        auto set = [&](doc::LayerFlags flag, int value)
+        {
+          if (value != -1)
+            flags = value ? flags | int(flag) : flags & ~int(flag);
+        };
+        set(doc::LayerFlags::Visible, visible);
+        set(doc::LayerFlags::Editable, editable);
+        if (layer->isFolder())
+          set(doc::LayerFlags::Collapsed, collapsed);
+        tx.execute(new cmd::SetLayerFlags(layer, doc::LayerFlags(flags)));
+      }
+      else
+        throw std::runtime_error("Unknown layer change");
+    }
+    if (journaled)
+      m_structures.emplace(revision, tx.takeReplicaCommands());
+    else
+      tx.commit();
+  }
+  if (localFrame && journaled)
+  {
+    // A move issues native remove/add notifications. Preserve the peer's
+    // logical frame, including when another author undoes or redoes the move.
+    if (op == "move-frame")
+      m_frameMoves.emplace(revision, std::pair{index, afterIndex});
+    const auto it = m_frameMoves.find(op == "undo" || op == "redo" ? index : revision);
+    if (it != m_frameMoves.end())
+    {
+      auto [from, to] = it->second;
+      if (op == "undo")
+        std::swap(from, to);
+      if (*localFrame == from)
+        *localFrame = to;
+      else if (from < *localFrame && *localFrame <= to)
+        --*localFrame;
+      else if (to <= *localFrame && *localFrame < from)
+        ++*localFrame;
+    }
+    else
+      *localFrame = -1; // Inserts and removals are handled by DocumentView.
+  }
+  doc->notifyGeneralUpdate();
+  layers.clear();
+  sprite->getLayersList(layers);
+  std::ostringstream out;
+  out << "[";
+  for (int i = 0; i < int(layers.size()); ++i)
+  {
+    const auto id = resolve(i)->id();
+    if (i)
+      out << ",";
+    out << (previous.contains(id) ? previous.at(id) : -1);
+  }
+  out << "]";
+  return out.str();
+}
+
 PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore)
 {
   auto* ctx = &m_ctx;
@@ -259,8 +429,6 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     for (const auto& batch : resolved)
     {
       const auto cel = batch.layer->cel(frame);
-      if (cel && cel->links())
-        throw std::runtime_error("Linked cel editing requires structural support");
       PaintBatchSpec inverse;
       inverse.layerIndex = int(sprite->layerToIndex(batch.layer));
       for (auto p : batch.pixels)
@@ -276,6 +444,22 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
   Transaction tx(ctx, "Workshop pixel edit");
   for (const auto& rb : resolved)
   {
+    // Interior overwrites cannot change cel bounds. Avoid an entire
+    // canvas expansion and trim for a tiny patch on a large image.
+    const auto existing = rb.layer->cel(frame);
+    const auto bounds = rb.region.bounds();
+    if (existing && existing->bounds().contains(bounds) && int64_t(bounds.w) * bounds.h <= 262144 &&
+        std::none_of(rb.pixels.begin(), rb.pixels.end(),
+                     [&](const PaintPixel& p) { return p.color == existing->image()->maskColor(); }))
+    {
+      doc::ImageRef patch(doc::Image::create(sprite->pixelFormat(), bounds.w, bounds.h));
+      for (const auto& p : rb.pixels)
+        put_pixel(patch.get(), p.x - bounds.x, p.y - bounds.y, p.color);
+      auto local = rb.region;
+      local.offset(-bounds.origin());
+      tx.execute(new cmd::CopyRegion(existing->image(), patch.get(), local, bounds.origin() - existing->position()));
+      continue;
+    }
     auto site = *writer.site();
     site.layer(rb.layer);
     site.frame(frame);
@@ -294,6 +478,11 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
   else
     tx.commit();
   document->notifySpritePixelsModified(sprite, totalRegion, frame);
+  for (const auto& batch : resolved)
+    if (const auto cel = batch.layer->cel(frame); cel && cel->links())
+      for (int other = 0; other < sprite->totalFrames(); ++other)
+        if (const auto linked = batch.layer->cel(other); other != frame && linked && linked->data() == cel->data())
+          document->notifySpritePixelsModified(sprite, batch.region, other);
 
   return result;
 }
@@ -322,6 +511,25 @@ std::string DocumentEngine::layers(const doc::Sprite* sprite, const doc::Layer* 
       os << ",";
     os << serializeWorkshopLayerJson(sprite, layers[i], activeFrame);
   }
+  os << "],\"links\":[";
+  bool first = true;
+  for (auto* layer : layers)
+    if (layer->isImage() && sprite->totalFrames() > 1)
+    {
+      std::unordered_map<const doc::CelData*, int> origins;
+      for (int f = 0; f < sprite->totalFrames(); ++f)
+        if (auto cel = layer->cel(f))
+        {
+          auto [it, inserted] = origins.emplace(cel->data(), f);
+          if (!inserted)
+          {
+            if (!first)
+              os << ",";
+            first = false;
+            os << "[" << int(sprite->layerToIndex(layer)) << "," << f << "," << it->second << "]";
+          }
+        }
+    }
   os << "]}";
 
   return os.str();

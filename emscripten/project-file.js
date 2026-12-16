@@ -184,6 +184,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     catch { pendingData = undefined; }
   };
   Module.workshopResult = jsonStr => {
+    if (shared) Module._scheduleImmediatePresent?.();
     if (!operation) return;
     const id = operation;
     operation = undefined;
@@ -309,20 +310,29 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       dispatch(file);
     } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
       operation = data.id;
-      paintDeadline = data.action === 'paint' ? performance.now() + 2000 : 0;
+      paintDeadline = ['paint','structure'].includes(data.action) ? performance.now() + 2000 : 0;
       Module._pendingWorkshopSave = undefined;
       Module._workshopAsyncSave = (
-        data.action === 'paint' ||
+        data.action === 'paint' || data.action === 'structure' ||
         data.action === 'undo' ||
         data.action === 'redo' ||
         data.action === 'save' ||
         data.action === 'set-layer-visibility'
       );
       try {
-        if (shared && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
+        const selectionOnly = data.action === 'set-layer-visibility' && data.select === true &&
+          !data.save && data.visible === undefined && data.editable === undefined && data.collapsed === undefined;
+        if (shared && !selectionOnly && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
           throw new Error('Use the document service for shared edits');
         if (shared && data.action === 'apply-commit') {
           FS.writeFile('/tmp/workshop-paint', data.body);
+          dispatch('/tmp/workshop-paint');
+        } else if (data.action === 'structure') {
+          const allowed = ['add-layer','add-group','rename-layer','delete-layer','move-layer','insert-frame','delete-frame','move-frame'];
+          if (!allowed.includes(data.kind) || /[\x00-\x1f]/.test(data.name ?? '')) throw Error('Invalid structure command');
+          const args = [data.index ?? -1, data.parent ?? -1, data.after ?? -1];
+          if (!args.every(n => Number.isInteger(n) && n >= -1 && n <= 65535)) throw Error('Invalid index');
+          FS.writeFile('/tmp/workshop-paint', ['S1',1,data.kind,...args,-1,-1,-1,data.name ?? ''].join(' '));
           dispatch('/tmp/workshop-paint');
         } else if (data.action === 'capture') dispatch('/tmp/workshop-capture');
         else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
@@ -421,6 +431,25 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       catch { finish(false); }
     });
   }
+  Module.persistCheckpoint = async slot => {
+    // The renderer keeps pumping input while a background pthread compresses.
+    let saved = false;
+    try {
+      for (;;) {
+        const heap = new Int32Array(liveHeapU8().buffer);
+        const size = Atomics.load(heap, slot >>> 2);
+        if (size < 0) return false;
+        if (size > 0) {
+          saved = await Module.persistProjectBytes(Atomics.load(heap, (slot >>> 2) + 1) >>> 0, size);
+          return saved;
+        }
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+    } finally {
+      Atomics.store(new Int32Array(liveHeapU8().buffer), (slot >>> 2) + 2, 0);
+      if (!saved) dispatch('/tmp/workshop-save-failed');
+    }
+  };
   Module.persistProjectBytes = (ptr, byteLength) => {
     try {
       if (!connection || !opened || !ptr || byteLength < 128) return Promise.resolve(false);
