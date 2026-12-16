@@ -116,6 +116,12 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         'self.onmessage = async ({ data }) => {',
         '  const { seq, width, height, buffer, sharedBuffer, byteOffset } = data;',
         '  try {',
+        '    if (data.checkpointSize) {',
+        '      const bytes = new Uint8Array(data.checkpointSize);',
+        '      bytes.set(new Uint8Array(sharedBuffer, byteOffset, data.checkpointSize));',
+        '      self.postMessage({ seq, bytes: bytes.buffer }, [bytes.buffer]);',
+        '      return;',
+        '    }',
         '    const src = sharedBuffer ? new Uint8Array(sharedBuffer, byteOffset, width * height * 4) : new Uint8Array(buffer);',
         '    let pngBytes;',
         '    if (typeof CompressionStream !== "undefined") {',
@@ -131,7 +137,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         '      const blob = await canvas.convertToBlob({ type: "image/png" });',
         '      pngBytes = await blob.arrayBuffer();',
         '    }',
-        '    self.postMessage({ seq, pngBytes }, [pngBytes]);',
+        '    self.postMessage({ seq, bytes: pngBytes }, [pngBytes]);',
         '  } catch (err) {',
         '    self.postMessage({ seq, error: err && err.message ? err.message : String(err) });',
         '  }',
@@ -144,7 +150,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (!cb) return;
         pngWorkerCallbacks.delete(data.seq);
         if (data.error) cb.reject(new Error(data.error));
-        else cb.resolve(data.pngBytes);
+        else cb.resolve(data.bytes);
       };
       pngWorker.onerror = (err) => {
         for (const [, cb] of pngWorkerCallbacks) {
@@ -157,6 +163,19 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       pngWorker = null;
     }
     return pngWorker;
+  }
+
+  function runBufferTask(worker, request, transfer = []) {
+    const seq = ++pngWorkerSeq;
+    return new Promise((resolve, reject) => {
+      pngWorkerCallbacks.set(seq, { resolve, reject });
+      try {
+        worker.postMessage({ seq, ...request }, transfer);
+      } catch (error) {
+        pngWorkerCallbacks.delete(seq);
+        reject(error);
+      }
+    });
   }
 
   const dispatch = path => {
@@ -249,16 +268,9 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         }
         let bytes;
         if (worker) {
-          const seq = ++pngWorkerSeq;
-          const curBuf = liveHeapU8().buffer;
-          bytes = await new Promise((resolve, reject) => {
-            pngWorkerCallbacks.set(seq, { resolve, reject });
-            if (canShareDirectly) {
-              worker.postMessage({ seq, width: w, height: h, sharedBuffer: curBuf, byteOffset: ptr });
-            } else {
-              worker.postMessage({ seq, width: w, height: h, buffer: fallbackPixels.buffer }, [fallbackPixels.buffer]);
-            }
-          });
+          bytes = canShareDirectly
+            ? await runBufferTask(worker, { width: w, height: h, sharedBuffer: liveHeapU8().buffer, byteOffset: ptr })
+            : await runBufferTask(worker, { width: w, height: h, buffer: fallbackPixels.buffer }, [fallbackPixels.buffer]);
         } else {
           if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
             captureCanvas = typeof OffscreenCanvas !== 'undefined'
@@ -453,11 +465,22 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       if (!saved) dispatch('/tmp/workshop-save-failed');
     }
   };
-  Module.persistProjectBytes = (ptr, byteLength) => {
+  Module.persistProjectBytes = async (ptr, byteLength) => {
     try {
       if (!connection || !opened || !ptr || byteLength < 128) return Promise.resolve(false);
+      const heap = liveHeapU8();
+      // The checkpoint remains pinned until the host replies. Copy large
+      // documents to transferable storage without blocking pointer events.
+      const worker = byteLength >= 262144 && typeof SharedArrayBuffer !== 'undefined' &&
+        heap.buffer instanceof SharedArrayBuffer && getPngWorker();
+      if (worker) {
+        const buffer = await runBufferTask(worker, {
+          checkpointSize: byteLength, sharedBuffer: heap.buffer, byteOffset: ptr,
+        });
+        return sendSaveBufferToHost(buffer);
+      }
       const bytes = new Uint8Array(byteLength);
-      bytes.set(liveHeapU8().subarray(ptr, ptr + byteLength));
+      bytes.set(heap.subarray(ptr, ptr + byteLength));
       return sendSaveBufferToHost(bytes.buffer);
     } catch {
       return Promise.resolve(false);

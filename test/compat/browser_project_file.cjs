@@ -18,7 +18,7 @@ function frameWith(chunkType) {
   return data;
 }
 
-function editor() {
+function editor(overrides = {}) {
   const events = [];
   const files = new Map();
   const parent = {};
@@ -27,7 +27,7 @@ function editor() {
   const window = { parent, addEventListener: (_, fn) => { connect = fn; } };
   const port = { postMessage: m => events.push(m) };
   const Module = { canvas: { dispatchEvent: e => events.push(e) } };
-  const context = { parent, window, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
+  const context = { parent, window, performance, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
     requestAnimationFrame: fn => fn(),
     ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
     document: {
@@ -39,6 +39,7 @@ function editor() {
       }),
     },
     HEAPU8: new Uint8Array(64),
+    ...overrides,
     CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
     FS: { writeFile: (path,data) => files.set(path, data), readFile: path => files.get(path) } };
   vm.runInNewContext(fs.readFileSync(resolve(__dirname, "../../emscripten/project-file.js"), "utf8"), context);
@@ -194,4 +195,45 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     await new Promise(r => setTimeout(r, 10));
     assert.equal(e.events.pop().id, id);
   }
+});
+
+test("Large checkpoints transfer only the pinned range and wait for the host", async () => {
+  const ptr = 1024;
+  const size = 2 * 1024 * 1024;
+  const heap = new Uint8Array(new SharedArrayBuffer(ptr + size + 64));
+  const slot = new Int32Array(heap.buffer, 4, 3);
+  const document = frameWith(0x2007);
+  heap.set(new Uint8Array(document), ptr);
+  heap[ptr + size - 1] = 42;
+  slot.set([size, ptr, 1]);
+  let copies = 0;
+  class Worker {
+    constructor(code) {
+      this.scope = { postMessage: data => this.onmessage({ data }) };
+      vm.runInNewContext(code, { self: this.scope, Uint8Array });
+    }
+    postMessage(data) {
+      copies++;
+      queueMicrotask(() => this.scope.onmessage({ data }));
+    }
+  }
+  const e = editor({
+    HEAPU8: heap, Worker, CompressionStream, SharedArrayBuffer,
+    Blob: class { constructor(parts) { this.code = parts.join(""); } },
+    URL: { createObjectURL: blob => blob.code },
+  });
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  e.port.onmessage({ data: { type: "open", bytes: document } });
+  const saving = e.Module.persistCheckpoint(slot.byteOffset);
+  await new Promise(resolve => setImmediate(resolve));
+  const message = e.events.pop();
+  assert.equal(copies, 1);
+  assert.equal(message.type, "save");
+  assert.equal(message.bytes.byteLength, size);
+  assert.deepEqual(new Uint8Array(message.bytes), heap.subarray(ptr, ptr + size));
+  assert.equal(slot[2], 1);
+  e.port.onmessage({ data: { type: "saved", id: message.id } });
+  assert.equal(await saving, true);
+  assert.equal(slot[2], 0);
 });
