@@ -349,7 +349,9 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   g1->setName("G1");
   g1->setCollapsed(true);
   g1->setRawAseOpacity(0); // Riviera pattern: op=0 when header flag 0x2 is unset
-  g1->userData().setText("group-note");
+  doc::UserData note;
+  note.setText("group-note");
+  g1->setUserData(note);
   doc::Layer::Uuid expectedUuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
   g1->setUuid(expectedUuid);
   addImageLayer(sprite, g1, "A", doc::rgba(20, 20, 20, 255));
@@ -377,7 +379,7 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   ASSERT_EQ(3, loadedRoot->getLayersCount());
   EXPECT_EQ(doc::LayerIndex(7), loadedSpr->countLayers());
   EXPECT_FALSE(loadedSpr->hasGroupOpacityFlag());
-  EXPECT_TRUE(loadedSpr->hasLayerUuidFlag());
+  EXPECT_NE(0, loadedSpr->aseHeaderFlags() & 4);
 
   std::vector<doc::Layer*> rootChildren(loadedRoot->getLayerBegin(), loadedRoot->getLayerEnd());
   ASSERT_TRUE(rootChildren[0]->isImage());
@@ -391,8 +393,8 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   EXPECT_EQ(255, loadedG1->opacity());
   EXPECT_EQ(0, loadedG1->rawAseOpacity());
   EXPECT_EQ("group-note", loadedG1->userData().text());
-  EXPECT_TRUE(loadedG1->hasUuid());
-  EXPECT_EQ(expectedUuid, loadedG1->uuid());
+  ASSERT_TRUE(loadedG1->uuid().has_value());
+  EXPECT_EQ(expectedUuid, *loadedG1->uuid());
 
   std::vector<doc::Layer*> g1Children(loadedG1->getLayerBegin(), loadedG1->getLayerEnd());
   ASSERT_EQ(3u, g1Children.size());

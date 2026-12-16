@@ -80,11 +80,15 @@ TEST(DocumentApi, GroupUngroupAndCrossParentMoveLayer)
   LayerImage* l2 = nullptr;
   LayerFolder* group = nullptr;
   {
-    Transaction tx(&ctx, "Add layers and group");
+    Transaction tx(&ctx, "Add layers");
     DocumentApi api = doc->getApi(tx);
     l1 = api.newLayer(sprite, "A");
     l2 = api.newLayer(sprite, "B");
-    group = api.groupLayers(sprite, {l1, l2}, root, base, "Outlines");
+    tx.commit();
+  }
+  {
+    Transaction tx(&ctx, "Group layers");
+    group = doc->getApi(tx).groupLayers(sprite, {l1, l2}, "Outlines");
     tx.commit();
   }
 
