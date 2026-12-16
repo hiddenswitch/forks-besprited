@@ -585,11 +585,13 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     const renderer = await frame.evaluate(() => {
       const canvas = document.querySelector("canvas");
       const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+      if (!gl) throw Error("No WebGL context. Check BENCH_GL and the active display.");
       const info = gl.getExtension("WEBGL_debug_renderer_info");
       return gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
     });
     console.log("Renderer", renderer);
-    if (process.env.BENCH_GL === "vulkan") assert.doesNotMatch(renderer, /swiftshader|llvmpipe/i);
+    if (["native", "vulkan"].includes(process.env.BENCH_GL))
+      assert.doesNotMatch(renderer, /swiftshader|llvmpipe/i);
     const refresh = display ? await require("./shared_benchmark.cjs").measureDisplay(page) : null;
     await canvas.focus();
 
@@ -891,15 +893,17 @@ async function main() {
     console.log(`[bench:${label}] Fixture size: ${fixtureBytes.length} bytes; serving ${webDir}`);
 
     serverInfo = await startServer(fixtureBytes);
-    const hardware = process.env.BENCH_GL === "vulkan";
+    const native = process.env.BENCH_GL === "native";
+    const hardware = native || process.env.BENCH_GL === "vulkan";
     browser = await chromium.launch({
       executablePath: chromeExecutable,
       headless: !hardware && !display,
       args: [
-        "--use-gl=angle",
-        ...(hardware
-          ? ["--use-angle=vulkan", "--enable-features=Vulkan", "--enable-gpu-rasterization"]
-          : ["--use-angle=swiftshader"]),
+        ...(native
+          ? ["--enable-gpu-rasterization"]
+          : hardware
+            ? ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan", "--enable-gpu-rasterization"]
+            : ["--use-gl=angle", "--use-angle=swiftshader"]),
         "--enable-webgl",
         ...(process.env.PAN_5K
           ? [
