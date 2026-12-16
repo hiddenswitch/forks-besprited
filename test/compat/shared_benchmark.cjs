@@ -85,14 +85,24 @@ exports.start = async function (dir, source, origin) {
 // Measure browser scheduling separately from actual changes to the canvas.
 exports.measureDisplay = async function (page) {
   return page.evaluate(async () => {
-    const next = () => new Promise((resolve) => requestAnimationFrame(resolve));
-    let last = await next();
     const intervals = [];
-    for (let i = 0; i < 120; i++) {
-      const now = await next();
-      intervals.push(now - last);
-      last = now;
-    }
+    const complete = await new Promise((resolve) => {
+      let last, frame;
+      const timeout = setTimeout(() => {
+        cancelAnimationFrame(frame);
+        resolve(false);
+      }, 5000);
+      function sample(now) {
+        if (last !== undefined) intervals.push(now - last);
+        last = now;
+        if (intervals.length === 120) {
+          clearTimeout(timeout);
+          resolve(true);
+        } else frame = requestAnimationFrame(sample);
+      }
+      frame = requestAnimationFrame(sample);
+    });
+    if (!complete) return { timedOut: true, samples: intervals.length };
     intervals.sort((a, b) => a - b);
     return {
       medianRafHz: Number((1000 / intervals[60]).toFixed(2)),
@@ -106,9 +116,12 @@ exports.measureDisplay = async function (page) {
 exports.checkRefresh = async function (page, start) {
   if (!start) return null;
   const end = await exports.measureDisplay(page);
-  const supports120Hz = [start, end].every(({ medianRafHz }) => medianRafHz >= 119);
+  // A nominal 120 Hz mode can still stall for hundreds of milliseconds.
+  const supports120Hz = [start, end].every(
+    ({ medianRafHz, p95IntervalMs }) => medianRafHz >= 119 && p95IntervalMs <= 1000 / 119
+  );
   if (!supports120Hz) {
-    console.warn("Display below 120 Hz target. Exclude this trial from 120 Hz results.", { start, end });
+    console.warn("Display cadence failed the 120 Hz check. Exclude this trial from 120 Hz results.", { start, end });
   }
   return { ...start, end, supports120Hz };
 };
