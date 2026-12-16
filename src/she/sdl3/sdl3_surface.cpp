@@ -90,6 +90,10 @@ SDL3Surface::~SDL3Surface()
     if (m_bmp)
       SDL_DestroySurface(m_bmp);
   }
+#ifdef __EMSCRIPTEN__
+  if (m_scratch)
+    SDL_DestroyTexture(m_scratch);
+#endif
   if (m_texture)
     SDL_DestroyTexture(m_texture);
 }
@@ -594,6 +598,52 @@ void SDL3Surface::drawRgbaSurface(const Surface* src, int dstx, int dsty)
   src->blitTo(this, 0, 0, dstx, dsty, src->width(), src->height());
 }
 
+#ifdef __EMSCRIPTEN__
+SDL_Texture* SDL3Surface::scrollTexture(const gfx::Rect& source, const gfx::Point& delta)
+{
+  if (!m_texture || m_textureGen != textureGen)
+    return nullptr;
+  auto* renderer = unique_display->renderer();
+  if (SDL_GetRenderTarget(renderer))
+    return nullptr;
+  auto target = [&]()
+  {
+    auto* t = SDL_CreateTexture(renderer, m_bmp->format, SDL_TEXTUREACCESS_TARGET, width(), height());
+    if (t && (!SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST) || !SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE)))
+    {
+      SDL_DestroyTexture(t);
+      return static_cast<SDL_Texture*>(nullptr);
+    }
+    return t;
+  };
+  if (!m_scratch)
+  {
+    // Promote the streaming texture only for surfaces that actually pan.
+    auto* t = target();
+    if (!t)
+      return nullptr;
+    if (SDL_UpdateTexture(t, nullptr, m_bmp->pixels, m_bmp->pitch))
+      m_scratch = target();
+    if (!m_scratch)
+    {
+      SDL_DestroyTexture(t);
+      return nullptr;
+    }
+    SDL_DestroyTexture(m_texture);
+    m_texture = t;
+    return t;
+  }
+  const SDL_FRect from{float(source.x), float(source.y), float(source.w), float(source.h)};
+  const SDL_FRect to{float(source.x + delta.x), float(source.y + delta.y), from.w, from.h};
+  // Overlapping source and destination cannot sample the same render target.
+  const bool copied = SDL_SetRenderTarget(renderer, m_scratch) && SDL_RenderTexture(renderer, m_texture, &from, &to) &&
+                      SDL_SetRenderTarget(renderer, m_texture) && SDL_RenderTexture(renderer, m_scratch, &to, &to);
+  if (!SDL_SetRenderTarget(renderer, nullptr) || !copied)
+    return nullptr;
+  return m_texture;
+}
+#endif
+
 SDL_Texture* SDL3Surface::getTexture(const SDL_Rect* rect)
 {
   auto format = fmt();
@@ -605,6 +655,11 @@ SDL_Texture* SDL3Surface::getTexture(const SDL_Rect* rect)
   {
     SDL_DestroyTexture(m_texture);
     m_texture = nullptr;
+#ifdef __EMSCRIPTEN__
+    if (m_scratch)
+      SDL_DestroyTexture(m_scratch);
+    m_scratch = nullptr;
+#endif
   }
   if (!m_texture)
   {

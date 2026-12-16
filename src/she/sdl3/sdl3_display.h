@@ -67,6 +67,7 @@ public:
   void present() override;
 #ifdef __EMSCRIPTEN__
   bool tryPresentMainThread();
+  bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) override;
   void requestRepaint()
   {
     std::lock_guard<std::mutex> lock(m_presentMutex);
@@ -102,6 +103,8 @@ private:
   std::atomic<bool> m_hasPendingPresent{true};
   std::atomic<bool> m_immediatePresentScheduled{false};
   gfx::Region m_dirtyRegion;
+  gfx::Rect m_scrollSource;
+  gfx::Point m_scrollDelta;
   bool m_repaintRequested = false;
 #endif
 };

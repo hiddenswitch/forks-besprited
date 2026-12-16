@@ -34,6 +34,36 @@ void move_region(Manager* manager, const Region& region, int dx, int dy)
   she::SurfaceLock lock(surface);
   std::size_t nrects = region.size();
 
+#ifdef __EMSCRIPTEN__
+  // Pixman regions are ordered by horizontal bands. Walk the bands in
+  // memmove order, then each band in horizontal memmove order. This avoids
+  // allocating and copying a temporary surface for every cutout in a pan.
+  const auto bounds = region.bounds();
+  if (nrects && int64_t(bounds.w) * bounds.h > 262144)
+  {
+    const int count = int(nrects);
+    for (int i = 0; i < count;)
+    {
+      const int start = dy > 0 ? count - i - 1 : i;
+      int j = i + 1;
+      while (j < count && region[dy > 0 ? count - j - 1 : j].y == region[start].y)
+        ++j;
+      const int left = dy > 0 ? count - j : i;
+      for (int k = 0; k < j - i; ++k)
+        surface->scrollTo(region[left + (dx > 0 ? j - i - 1 - k : k)], dx, dy);
+      i = j;
+    }
+    manager->dirtyScroll(bounds, Point(dx, dy));
+    // The GPU moves one rectangle. Restore holes from the CPU mirror.
+    Region holes(bounds);
+    holes -= region;
+    holes.offset(dx, dy);
+    for (const auto& rect : holes)
+      manager->dirtyRect(rect);
+    return;
+  }
+#endif
+
   // Blit directly screen to screen.
   if (nrects == 1)
   {

@@ -9,6 +9,9 @@
 #pragma once
 
 #include "gfx/point.h"
+#ifdef __EMSCRIPTEN__
+#include "gfx/region.h"
+#endif
 #include "she/native_cursor.h"
 
 #include <string>
@@ -52,6 +55,9 @@ public:
 
   // Flips all graphics in the surface to the real display.
   virtual void flip(const gfx::Rect& bounds) = 0;
+#ifdef __EMSCRIPTEN__
+  virtual bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) { return false; }
+#endif
   virtual void present() {}
 
   virtual void toggleFullscreen() {}

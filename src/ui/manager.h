@@ -102,6 +102,9 @@ public:
   // Mark the given rectangle as a area to be flipped to the real
   // screen
   void dirtyRect(const gfx::Rect& bounds);
+#ifdef __EMSCRIPTEN__
+  void dirtyScroll(const gfx::Rect& source, const gfx::Point& delta);
+#endif
 
   void _openWindow(Window* window);
   void _closeWindow(Window* window, bool redraw_background);
@@ -143,6 +146,10 @@ private:
 
   static Manager* m_defaultManager;
   static gfx::Region m_dirtyRegion;
+#ifdef __EMSCRIPTEN__
+  gfx::Rect m_scrollSource;
+  gfx::Point m_scrollDelta;
+#endif
 
   WidgetsList m_messageListeners;
   WidgetsList m_garbage;

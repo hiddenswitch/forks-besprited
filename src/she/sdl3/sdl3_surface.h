@@ -65,6 +65,9 @@ public:
 
   SDL_Texture* getTexture(const SDL_Rect* rect = nullptr);
 
+#ifdef __EMSCRIPTEN__
+  SDL_Texture* scrollTexture(const gfx::Rect&, const gfx::Point&);
+#endif
   static inline unsigned int textureGen;
 
 private:
@@ -75,6 +78,9 @@ private:
 
   unsigned int m_textureGen{};
   SDL_Texture* m_texture{};
+#ifdef __EMSCRIPTEN__
+  SDL_Texture* m_scratch{};
+#endif
   SDL_Surface* m_bmp{};
   DestroyFlag m_destroy;
   int m_lock;

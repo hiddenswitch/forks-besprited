@@ -233,6 +233,7 @@ void SDL3Display::recreateSurface()
       m_doublebuffer->blitTo(newDoublebuffer, 0, 0, 0, 0, width(), height());
       oldDoublebuffer = m_doublebuffer;
     }
+    m_scrollSource = gfx::Rect();
     m_doublebuffer = newDoublebuffer;
     m_dirty = true;
     m_dirtyRegion = gfx::Rect(0, 0, newDoublebuffer->width(), newDoublebuffer->height());
@@ -249,6 +250,42 @@ Surface* SDL3Display::getSurface()
 }
 
 #ifdef __EMSCRIPTEN__
+bool SDL3Display::flipScroll(const gfx::Rect& source, const gfx::Point& delta, const gfx::Region& dirty)
+{
+  if (!m_renderer || she::instance()->isGfxThread())
+    return false;
+  std::lock_guard<std::mutex> lock(m_presentMutex);
+  if (!m_doublebuffer || !m_scrollSource.isEmpty() || m_repaintRequested)
+    return false;
+  const gfx::Rect canvas(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
+  gfx::Rect destination = source;
+  destination.offset(delta);
+  if (!canvas.contains(source) || !canvas.contains(destination))
+    return false;
+  // Move the CPU mirror in place. Hold the presentation lock through
+  // copying cutouts, overlays and exposed strips to avoid a torn frame.
+  m_doublebuffer->scrollTo(source, delta.x, delta.y);
+  for (const auto& rect : dirty)
+  {
+    SDL_Rect region{rect.x, rect.y, rect.w, rect.h};
+    SDL_Rect dst = region;
+    if (!SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &region,
+                         static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst))
+      return false;
+  }
+  gfx::Region changed(source);
+  changed &= m_dirtyRegion;
+  changed.offset(delta);
+  m_dirtyRegion |= changed;
+  m_dirtyRegion |= dirty;
+  m_scrollSource = source;
+  m_scrollDelta = delta;
+  bespritedWatchdogBumpWorkerFlip();
+  m_dirty = true;
+  m_hasPendingPresent.store(true, std::memory_order_release);
+  return true;
+}
+
 bool SDL3Display::tryPresentMainThread()
 {
   if (!m_surface || !she::instance()->isGfxThread())
@@ -293,6 +330,17 @@ bool SDL3Display::tryPresentMainThread()
   gfx::Region oldDirtyToFreeOutsideLock;
   if (m_renderer)
   {
+    if (!m_scrollSource.isEmpty())
+    {
+      auto* surface = static_cast<SDL3Surface*>(m_doublebuffer);
+      texture = surface->scrollTexture(m_scrollSource, m_scrollDelta);
+      if (!texture)
+      {
+        m_scrollSource.offset(m_scrollDelta);
+        m_dirtyRegion |= gfx::Region(m_scrollSource);
+      }
+      m_scrollSource = gfx::Rect();
+    }
     int64_t sumArea = 0;
     for (const auto& rect : m_dirtyRegion)
       sumArea += int64_t(rect.w) * int64_t(rect.h);

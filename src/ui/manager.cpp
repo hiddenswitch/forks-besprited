@@ -191,8 +191,22 @@ void Manager::flipDisplay()
 
   // Flip dirty region.
   {
-    m_dirtyRegion.createIntersection(m_dirtyRegion, gfx::Region(gfx::Rect(0, 0, ui::display_w(), ui::display_h())));
-
+    const gfx::Region canvas(gfx::Rect(0, 0, ui::display_w(), ui::display_h()));
+    m_dirtyRegion &= canvas;
+#ifdef __EMSCRIPTEN__
+    if (!m_scrollSource.isEmpty())
+    {
+      if (m_display->flipScroll(m_scrollSource, m_scrollDelta, m_dirtyRegion))
+        m_dirtyRegion.clear();
+      else
+      {
+        m_scrollSource.offset(m_scrollDelta);
+        dirtyRect(m_scrollSource);
+        m_dirtyRegion &= canvas;
+      }
+      m_scrollSource = gfx::Rect();
+    }
+#endif
     for (auto& rc : m_dirtyRegion)
       m_display->flip(rc);
     m_display->present();
@@ -994,6 +1008,25 @@ bool Manager::isFocusMovementKey(Message* msg)
   }
   return false;
 }
+
+#ifdef __EMSCRIPTEN__
+void Manager::dirtyScroll(const gfx::Rect& source, const gfx::Point& delta)
+{
+  // The screen pixels have already moved. Carry a single large translation
+  // through to presentation, plus all pixels changed before or after it.
+  if (!m_scrollSource.isEmpty())
+  {
+    m_scrollSource.offset(m_scrollDelta);
+    dirtyRect(m_scrollSource);
+  }
+  m_scrollSource = source;
+  m_scrollDelta = delta;
+  gfx::Region changed(source);
+  changed &= m_dirtyRegion;
+  changed.offset(delta);
+  m_dirtyRegion |= changed;
+}
+#endif
 
 void Manager::dirtyRect(const gfx::Rect& bounds)
 {
