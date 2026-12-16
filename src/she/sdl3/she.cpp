@@ -22,6 +22,7 @@
 
 #include "base/concurrent_queue.h"
 #include "base/exception.h"
+#include "base/scoped_value.h"
 #include "base/string.h"
 #include "she/sdl3/sdl3_clipboard.h"
 #include "she/sdl3/sdl3_display.h"
@@ -1658,6 +1659,7 @@ public:
   std::vector<std::function<void()>> gfxQueue;
   std::atomic<bool> sleeping{false};
   std::atomic<bool> workerParked{false};
+  bool refreshing = false;
 
   bool isGfxThread() override { return std::this_thread::get_id() == gfxThreadId; }
 
@@ -1742,10 +1744,7 @@ public:
                        event.setFiles({path});
                        static_cast<SDL3EventQueue*>(EventQueue::instance())->queueEvent(event);
                        if (auto* sys = static_cast<SDL3System*>(g_instance))
-                       {
-                         sys->sleeping.store(false, std::memory_order_seq_cst);
-                         sys->sleeping.notify_one();
-                       }
+                         sys->refresh(false);
                      });
 
     EM_ASM({ Module.projectFileReady?.(); });
@@ -1781,8 +1780,14 @@ public:
 #endif
   }
 
+  // Every browser wake must service synchronous gfx requests before
+  // releasing the worker. A blur or file drop can arrive while the display
+  // constructor is waiting for its window, or reenter us during SDL calls.
   void refresh(bool presentFrame = true)
   {
+    if (refreshing)
+      return;
+    base::ScopedValue<bool> guard(refreshing, true, false);
     static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
     if (!sleeping.load(std::memory_order_acquire) || !workerParked.load(std::memory_order_acquire))
     {
@@ -2066,10 +2071,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void notifyBrowserFocusLost()
   if (auto* q = static_cast<SDL3EventQueue*>(EventQueue::instance()))
     q->releaseAllInputsOnFocusLoss();
   if (auto* sys = static_cast<SDL3System*>(g_instance))
-  {
-    sys->sleeping.store(false, std::memory_order_seq_cst);
-    sys->sleeping.notify_one();
-  }
+    sys->refresh(false);
 }
 #endif
 
