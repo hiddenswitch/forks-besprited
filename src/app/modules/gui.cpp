@@ -579,7 +579,8 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     }
     else
     {
-      auto result = DocumentEngine(*ctx).paint(readPaintRequest(input));
+      auto* viewport = ctx->activeEditor() ? &ctx->activeEditor()->renderEngine() : nullptr;
+      auto result = DocumentEngine(*ctx).paint(readPaintRequest(input), false, viewport);
       if (!sharedProject)
         if (auto* editor = ctx->activeEditor())
         {

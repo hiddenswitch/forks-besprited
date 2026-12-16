@@ -324,7 +324,10 @@ TEST(Render, ZoomAndDstBounds)
   Document* doc = ctx.documents().add(3, 3, ColorMode::RGB);
   Image* src = doc->sprite()->layer(0)->cel(0)->image();
   clear_image(src, 0);
-  fill_rect(src, 1, 1, 2, 2, 4);
+  // A raw RGB word of 4 has zero alpha and shows the checkerboard.
+  const auto ink = rgba(4, 0, 0, 255);
+  put_pixel(src, 0, 0, rgba(4, 0, 0, 0));
+  fill_rect(src, 1, 1, 2, 2, ink);
 
   std::unique_ptr<Image> dst(Image::create(IMAGE_RGB, 4, 4));
   clear_image(dst.get(), 0);
@@ -337,7 +340,7 @@ TEST(Render, ZoomAndDstBounds)
   render.setBgCheckedSize(gfx::Size(1, 1));
 
   render.renderSprite(dst.get(), doc->sprite(), frame_t(0), gfx::Clip(1, 1, 0, 0, 2, 2), Zoom(1, 1));
-  EXPECT_4X4_PIXELS(dst.get(), 0, 0, 0, 0, 0, 1, 2, 0, 0, 2, 4, 0, 0, 0, 0, 0);
+  EXPECT_4X4_PIXELS(dst.get(), 0, 0, 0, 0, 0, 1, 2, 0, 0, 2, ink, 0, 0, 0, 0, 0);
 }
 
 // Golden-image test for the checkered-background ordering in
@@ -409,4 +412,87 @@ TEST(Render, CheckedBackgroundWithOnionskinAndPreviewGolden)
   // - (3,3): the opaque preview overlay covers the checker.
   // - everything else is plain checkerboard.
   EXPECT_4X4_PIXELS(dst.get(), onionBlue, l, d, l, l, red, greenOnL, d, d, l, d, l, l, d, l, yellow);
+}
+
+TEST(Render, PixelEditsRepairOnlyMatchingComposites)
+{
+  Context ctx;
+  Sprite* sprite = ctx.documents().add(31, 21, ColorMode::RGB)->sprite();
+  Image* bottom = sprite->layer(0)->cel(0)->image();
+  clear_image(bottom, rgba(10, 30, 50, 255));
+  auto* layer = new LayerImage(sprite);
+  sprite->folder()->addLayer(layer);
+  ImageRef top(Image::create(IMAGE_RGB, 19, 12));
+  clear_image(top.get(), rgba(180, 64, 128, 180));
+  auto cel = std::make_shared<Cel>(frame_t(0), top);
+  cel->setPosition(4, 5);
+  layer->addCel(cel);
+
+  Render renderer;
+  renderer.setFlatCacheEnabled(true);
+  ImageRef result(Image::create(IMAGE_RGB, 31, 21));
+  auto check = [&]
+  {
+    renderer.renderSprite(result.get(), sprite, 0);
+    Render fresh;
+    fresh.setFlatCacheEnabled(true);
+    ImageRef expected(Image::create(IMAGE_RGB, 31, 21));
+    fresh.renderSprite(expected.get(), sprite, 0);
+    for (int y = 0; y < 21; ++y)
+      for (int x = 0; x < 31; ++x)
+        ASSERT_EQ(expected->getPixel(x, y), result->getPixel(x, y)) << x << ", " << y;
+  };
+  check();
+  auto edit = [&](int x)
+  {
+    const auto before = renderer.cachedFrameKey(sprite, 0);
+    ASSERT_NE(0u, before);
+    put_pixel(top.get(), x, 5, rgba(32, 44, 190, 255));
+    top->incrementVersion();
+    renderer.notePixelEdit(sprite, 0, before, gfx::Rect(x + 4, 10, 1, 1));
+    EXPECT_EQ(0u, renderer.cachedFrameKey(sprite, 0));
+  };
+  edit(1);
+  check();
+  edit(4);
+  // Another edit landed before the next draw. The pending patch is stale.
+  put_pixel(bottom, 27, 7, rgba(11, 99, 27, 255));
+  bottom->incrementVersion();
+  check();
+  edit(7);
+  renderer.invalidateFlatCache();
+  check();
+}
+
+TEST(Render, HoverPatchPreservesSurroundingComposite)
+{
+  Context ctx;
+  Sprite* sprite = ctx.documents().add(64, 1, ColorMode::RGB)->sprite();
+  auto* bottom = sprite->layer(0);
+  clear_image(bottom->cel(0)->image(), rgba(120, 17, 55, 255));
+  for (int n = 0; n < 3; ++n)
+  {
+    auto* layer = new LayerImage(sprite);
+    sprite->folder()->addLayer(layer);
+    ImageRef image(Image::create(IMAGE_RGB, 64, 1));
+    for (int x = 0; x < 64; ++x)
+      put_pixel(image.get(), x, 0, rgba(45 + x, n * 40, 206 - x, 65 + n * 40));
+    layer->addCel(std::make_shared<Cel>(frame_t(0), image));
+  }
+
+  Render renderer;
+  renderer.setFlatCacheEnabled(true);
+  ImageRef original(Image::create(IMAGE_RGB, 64, 1));
+  renderer.renderSprite(original.get(), sprite, 0);
+  ImageRef brush(Image::create(IMAGE_RGB, 1, 1));
+  clear_image(brush.get(), rgba(255, 0, 180, 255));
+  Cel patch(0, brush);
+  patch.setPosition(15, 0);
+  renderer.setExtraImage(ExtraType::PATCH, &patch, brush.get(), BlendMode::NORMAL, bottom, 0);
+  ImageRef hover(Image::create(IMAGE_RGB, 64, 1));
+  renderer.renderSprite(hover.get(), sprite, 0);
+  EXPECT_NE(original->getPixel(15, 0), hover->getPixel(15, 0));
+  for (int x = 0; x < 64; ++x)
+    if (x != 15)
+      EXPECT_EQ(original->getPixel(x, 0), hover->getPixel(x, 0)) << x;
 }

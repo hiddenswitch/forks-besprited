@@ -291,7 +291,11 @@ function webglProbeInitScript() {
         }
         return upload(...args);
       };
-      const probeBuf = new Uint8Array(64 * 4);
+      // At 1× the sprite edge can cross the center of the window because
+      // the timeline occupies the bottom. Sample inside the editor too.
+      const strip = 64;
+      const probeWidth = 2 * strip;
+      const probeBuf = new Uint8Array(probeWidth * 4);
       // Store one row per draw on the GPU. WebGL 1 has no pixel pack buffers,
       // and synchronous per-draw readPixels dominates 5K timings.
       const samples = ctx.createTexture();
@@ -308,18 +312,24 @@ function webglProbeInitScript() {
       useSamples(() => {
         ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.NEAREST);
         ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.NEAREST);
-        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, 64, 1024, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, null);
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, probeWidth, 1024, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, null);
       });
       const signature = (bytes) => {
         let h32 = 2166136261;
         for (const byte of bytes) h32 = Math.imul(h32 ^ byte, 16777619);
         return h32 >>> 0;
       };
+      const center = (row) => signature(row.subarray(0, strip * 4));
       const computeSig = () => {
         const w = ctx.drawingBufferWidth;
         const h = ctx.drawingBufferHeight;
-        if (w < 80 || h < 80) return 0;
-        ctx.readPixels((w >> 1) - 32, h >> 1, 64, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf);
+        if (w < strip || h < 80) throw Error("Pan viewport too small");
+        const x = (w >> 1) - strip / 2;
+        ctx.readPixels(x, h >> 1, strip, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf);
+        ctx.readPixels(x, Math.floor(h * 0.6), strip, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf.subarray(strip * 4));
+        st.centerSig = center(probeBuf);
+        st.centerShifts = 0;
+        st.uniformCenterMisses = 0;
         return signature(probeBuf);
       };
       const st = window.__glStats;
@@ -343,12 +353,19 @@ function webglProbeInitScript() {
         const bytes = new Uint8Array(timings.length * probeBuf.byteLength);
         bind(ctx.FRAMEBUFFER, framebuffer);
         ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, samples, 0);
-        ctx.readPixels(0, 0, 64, timings.length, ctx.RGBA, ctx.UNSIGNED_BYTE, bytes);
+        ctx.readPixels(0, 0, probeWidth, timings.length, ctx.RGBA, ctx.UNSIGNED_BYTE, bytes);
         bind(ctx.FRAMEBUFFER, target);
         if (ctx.getError() !== ctx.NO_ERROR) throw Error("Failed to sample pan frames");
-        timings.forEach(([now, input], i) =>
-          record(signature(bytes.subarray(i * probeBuf.byteLength, (i + 1) * probeBuf.byteLength)), now, input)
-        );
+        timings.forEach(([now, input], i) => {
+          const row = bytes.subarray(i * probeBuf.byteLength, (i + 1) * probeBuf.byteLength);
+          const middle = center(row);
+          const sig = signature(row);
+          if (middle !== st.centerSig) st.centerShifts++;
+          else if (sig !== st.lastSig && row.subarray(0, strip * 4).every((v, j) => v === row[j % 4]))
+            st.uniformCenterMisses++;
+          st.centerSig = middle;
+          record(sig, now, input);
+        });
       };
       ctx.drawArrays = function (mode, first, count) {
         const ret = origDrawArrays(mode, first, count);
@@ -356,10 +373,12 @@ function webglProbeInitScript() {
           const now = performance.now();
           st.presents.push(now);
           if (timings.length >= 1024) throw Error("Probe capacity exceeded");
-          useSamples(() => ctx.copyTexSubImage2D(
-            ctx.TEXTURE_2D, 0, 0, timings.length,
-            (ctx.drawingBufferWidth >> 1) - 32, ctx.drawingBufferHeight >> 1, 64, 1
-          ));
+          useSamples(() => {
+            const x = (ctx.drawingBufferWidth >> 1) - strip / 2;
+            const h = ctx.drawingBufferHeight;
+            ctx.copyTexSubImage2D(ctx.TEXTURE_2D, 0, 0, timings.length, x, h >> 1, strip, 1);
+            ctx.copyTexSubImage2D(ctx.TEXTURE_2D, 0, strip, timings.length, x, Math.floor(h * 0.6), strip, 1);
+          });
           timings.push([now, st.inputs.length]);
         }
         return ret;
@@ -538,6 +557,8 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         presentedFrames: st.presents.length,
         uploadedMegapixels: Number((st.updated / 1e6).toFixed(2)),
         pixelShifts: st.pixelShifts,
+        centerShifts: st.centerShifts,
+        uniformCenterMisses: st.uniformCenterMisses,
         effectivePresentedFps: Number(((st.pixelShifts * 1000) / totalElapsedMs).toFixed(2)),
         dispatchTimes,
         presentDeltas,
@@ -607,37 +628,44 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     const verifyPan = async () => {
       if (!process.env.PAN_VERIFY) return;
       await page.waitForTimeout(350);
+      // Include the independently scrolling mini-preview and the area
+      // covered by its window on large displays.
+      const regions = [[0.2, 0.2, 0.6, 0.4]];
+      if (process.env.PAN_5K) regions.push([0.74, 0.75, 0.22, 0.18]);
       const sample = () =>
-        frame.evaluate(() => {
+        frame.evaluate(async (regions) => {
           const canvas = document.querySelector("#canvas");
           const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
-          const w = Math.floor(gl.drawingBufferWidth * 0.6),
-            h = Math.floor(gl.drawingBufferHeight * 0.4);
-          const bytes = new Uint8Array(w * h * 4);
-          gl.readPixels(
-            Math.floor(gl.drawingBufferWidth * 0.2),
-            Math.floor(gl.drawingBufferHeight * 0.4),
-            w,
-            h,
-            gl.RGBA,
-            gl.UNSIGNED_BYTE,
-            bytes
-          );
-          return crypto.subtle.digest("SHA-256", bytes).then((hash) => Array.from(new Uint8Array(hash)).join("-"));
-        });
+          return Promise.all(regions.map(async ([x, y, width, height]) => {
+            const w = Math.floor(gl.drawingBufferWidth * width);
+            const h = Math.floor(gl.drawingBufferHeight * height);
+            const bytes = new Uint8Array(w * h * 4);
+            gl.readPixels(
+              Math.floor(gl.drawingBufferWidth * x),
+              gl.drawingBufferHeight - Math.floor(gl.drawingBufferHeight * y) - h,
+              w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes
+            );
+            return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
+          }));
+        }, regions);
       const capture = () =>
-        page.evaluate(async () => {
+        page.evaluate(async (regions) => {
           const execute = window.__op || window.__runOperation;
           const { bytes } = await execute({ action: "capture" });
           const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-          const w = Math.floor(bitmap.width * 0.6);
-          const h = Math.floor(bitmap.height * 0.4);
-          const ctx = new OffscreenCanvas(w, h).getContext("2d");
-          ctx.drawImage(bitmap, -Math.floor(bitmap.width * 0.2), -Math.floor(bitmap.height * 0.2));
-          bitmap.close();
-          const hash = await crypto.subtle.digest("SHA-256", ctx.getImageData(0, 0, w, h).data);
-          return Array.from(new Uint8Array(hash)).join("-");
-        });
+          try {
+            return await Promise.all(regions.map(async ([x, y, width, height]) => {
+              const w = Math.floor(bitmap.width * width);
+              const h = Math.floor(bitmap.height * height);
+              const ctx = new OffscreenCanvas(w, h).getContext("2d");
+              ctx.drawImage(bitmap, -Math.floor(bitmap.width * x), -Math.floor(bitmap.height * y));
+              const hash = await crypto.subtle.digest("SHA-256", ctx.getImageData(0, 0, w, h).data);
+              return Array.from(new Uint8Array(hash)).join("-");
+            }));
+          } finally {
+            bitmap.close();
+          }
+        }, regions);
       const before = await sample();
       const beforeCapture = await capture();
       await page.evaluate(async () => {
@@ -646,8 +674,8 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
         await execute({ action: "set-layer-visibility", layer: tree.data.activeLayerIndex, select: true });
       });
       await page.waitForTimeout(350);
-      assert.equal(await sample(), before, "Panned viewport differs from full repaint");
-      assert.equal(await capture(), beforeCapture, "Incremental PNG differs from full repaint");
+      assert.deepEqual(await sample(), before, "Panned viewport differs from full repaint");
+      assert.deepEqual(await capture(), beforeCapture, "Incremental PNG differs from full repaint");
     };
     await verifyPan();
 
@@ -758,6 +786,8 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       uploadedMegapixels: raw.uploadedMegapixels,
       presentedFrames: raw.presentedFrames,
       pixelShifts: raw.pixelShifts,
+      centerShifts: raw.centerShifts,
+      uniformCenterMisses: raw.uniformCenterMisses,
       totalElapsedMs: raw.totalElapsedMs,
       effectivePresentedFps: raw.effectivePresentedFps,
       batchDispatchMs: stats(raw.dispatchTimes),

@@ -19,6 +19,7 @@ namespace she
 {
 class Display;
 class EventQueue;
+struct ScreenScroll;
 }
 
 namespace ui
@@ -103,7 +104,7 @@ public:
   // screen
   void dirtyRect(const gfx::Rect& bounds);
 #ifdef __EMSCRIPTEN__
-  void dirtyScroll(const gfx::Rect& source, const gfx::Point& delta);
+  void dirtyScroll(const gfx::Region& source, const gfx::Point& delta);
   gfx::Region takeCaptureChanges(const gfx::Rect& screen);
 #endif
 
@@ -148,8 +149,7 @@ private:
   static Manager* m_defaultManager;
   static gfx::Region m_dirtyRegion;
 #ifdef __EMSCRIPTEN__
-  gfx::Rect m_scrollSource;
-  gfx::Point m_scrollDelta;
+  std::vector<she::ScreenScroll> m_scrolls;
   gfx::Region m_captureChanges;
   bool m_trackCapture = false;
 #endif

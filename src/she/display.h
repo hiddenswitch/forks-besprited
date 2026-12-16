@@ -11,6 +11,7 @@
 #include "gfx/point.h"
 #ifdef __EMSCRIPTEN__
 #include "gfx/region.h"
+#include <vector>
 #endif
 #include "she/native_cursor.h"
 
@@ -21,6 +22,20 @@ namespace she
 
 class Surface;
 class Font;
+#ifdef __EMSCRIPTEN__
+struct ScreenScroll
+{
+  gfx::Region source;
+  gfx::Point delta;
+
+  gfx::Region destination() const
+  {
+    gfx::Region moved(source);
+    moved.offset(delta);
+    return moved;
+  }
+};
+#endif
 
 // A display or window to show graphics.
 class Display
@@ -57,7 +72,8 @@ public:
   virtual void flip(const gfx::Rect& bounds) = 0;
 #ifdef __EMSCRIPTEN__
   [[nodiscard]] virtual bool needsFullFlip() const { return false; }
-  virtual bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) { return false; }
+  virtual bool shiftScreen(const gfx::Region&, const gfx::Point&) { return false; }
+  virtual bool flipScroll(const std::vector<ScreenScroll>&, const gfx::Region&) { return false; }
 #endif
   virtual void present() {}
 

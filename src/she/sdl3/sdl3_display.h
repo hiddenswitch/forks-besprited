@@ -68,7 +68,8 @@ public:
 #ifdef __EMSCRIPTEN__
   bool tryPresentMainThread();
   [[nodiscard]] bool needsFullFlip() const override { return m_fullFlip.load(std::memory_order_acquire); }
-  bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) override;
+  bool shiftScreen(const gfx::Region&, const gfx::Point&) override;
+  bool flipScroll(const std::vector<ScreenScroll>&, const gfx::Region&) override;
   void requestRepaint()
   {
     std::lock_guard<std::mutex> lock(m_presentMutex);
@@ -104,8 +105,7 @@ private:
   std::atomic<bool> m_hasPendingPresent{true};
   std::atomic<bool> m_immediatePresentScheduled{false};
   gfx::Region m_dirtyRegion;
-  gfx::Rect m_scrollSource;
-  gfx::Point m_scrollDelta;
+  std::vector<ScreenScroll> m_scrolls;
   bool m_repaintRequested = false;
   bool m_partialMirror = false;
   std::atomic<bool> m_fullFlip{false};

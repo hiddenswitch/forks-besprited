@@ -10,6 +10,9 @@
 
 #include "she/sdl3/sdl3_surface.h"
 
+#ifdef __EMSCRIPTEN__
+#include "she/common/scroll_pixels.h"
+#endif
 #include "base/string.h"
 #include "gfx/point.h"
 #include "gfx/rect.h"
@@ -91,6 +94,8 @@ SDL3Surface::~SDL3Surface()
       SDL_DestroySurface(m_bmp);
   }
 #ifdef __EMSCRIPTEN__
+  if (m_storage)
+    SDL_DestroySurface(m_storage);
   if (m_scratch)
     SDL_DestroyTexture(m_scratch);
 #endif
@@ -599,7 +604,64 @@ void SDL3Surface::drawRgbaSurface(const Surface* src, int dstx, int dsty)
 }
 
 #ifdef __EMSCRIPTEN__
-SDL_Texture* SDL3Surface::scrollTexture(const gfx::Rect& source, const gfx::Point& delta)
+SDL3Surface* SDL3Surface::createScreen(int width, int height)
+{
+  // Reserve a small amount of travel for large screens only. Keep the
+  // original row pitch so horizontal and vertical shifts share the slack.
+  constexpr int margin = 192;
+  if (int64_t(width) * height >= 4000000 && width <= 8192 && height <= 8192)
+  {
+    auto* storage = SDL_CreateSurface(width, height + 2 * margin, SDL_PIXELFORMAT_RGBA32);
+    if (storage)
+    {
+      auto* origin = static_cast<uint8_t*>(storage->pixels) + margin * storage->pitch;
+      auto* view = SDL_CreateSurfaceFrom(width, height, storage->format, origin, storage->pitch);
+      if (view)
+      {
+        auto* screen = new SDL3Surface(view, DeleteAndDestroy);
+        screen->m_storage = storage;
+        return screen;
+      }
+      SDL_DestroySurface(storage);
+    }
+  }
+  return new SDL3Surface(width, height, DeleteAndDestroy);
+}
+
+bool SDL3Surface::shiftScreen(const gfx::Region& region, const gfx::Point& delta)
+{
+  if (!m_storage || SDL_MUSTLOCK(m_bmp) || m_bmp->pitch != width() * 4)
+    return false;
+  const gfx::Rect screen(0, 0, width(), height());
+  auto bounds = region.bounds();
+  if (!screen.contains(bounds))
+    return false;
+  bounds.offset(delta);
+  if (!screen.contains(bounds))
+    return false;
+  int64_t area = 0;
+  for (const auto& rect : region)
+    area += int64_t(rect.w) * rect.h;
+  if (area <= int64_t(width()) * height() / 2)
+    return false;
+
+  auto* base = static_cast<uint32_t*>(m_storage->pixels);
+  auto* src = static_cast<uint32_t*>(m_bmp->pixels);
+  const auto offset = (src - base) - delta.y * width() - delta.x;
+  if (offset < 0 || offset > (m_storage->h - height()) * width())
+    return false;
+
+  gfx::Region moved(region);
+  moved.offset(delta);
+  gfx::Region stationary(screen);
+  stationary -= moved;
+  auto* dst = base + offset;
+  copyStationaryPixels(src, dst, width(), stationary);
+  m_bmp->pixels = dst;
+  return true;
+}
+
+SDL_Texture* SDL3Surface::scrollTexture(const gfx::Region& source, const gfx::Point& delta)
 {
   if (!m_texture || m_textureGen != textureGen)
     return nullptr;
@@ -633,11 +695,18 @@ SDL_Texture* SDL3Surface::scrollTexture(const gfx::Rect& source, const gfx::Poin
     m_texture = t;
     return t;
   }
-  const SDL_FRect from{float(source.x), float(source.y), float(source.w), float(source.h)};
-  const SDL_FRect to{float(source.x + delta.x), float(source.y + delta.y), from.w, from.h};
-  // Overlapping source and destination cannot sample the same render target.
-  const bool copied = SDL_SetRenderTarget(renderer, m_scratch) && SDL_RenderTexture(renderer, m_texture, &from, &to) &&
-                      SDL_SetRenderTarget(renderer, m_texture) && SDL_RenderTexture(renderer, m_scratch, &to, &to);
+  // Copy once to a scratch texture, then move only the visible spans.
+  // Keep stationary windows in place without uploading them again.
+  const auto bounds = source.bounds();
+  const SDL_FRect from{float(bounds.x), float(bounds.y), float(bounds.w), float(bounds.h)};
+  bool copied = SDL_SetRenderTarget(renderer, m_scratch) && SDL_RenderTexture(renderer, m_texture, &from, &from) &&
+                SDL_SetRenderTarget(renderer, m_texture);
+  for (const auto& rect : source)
+  {
+    const SDL_FRect span{float(rect.x), float(rect.y), float(rect.w), float(rect.h)};
+    const SDL_FRect to{span.x + delta.x, span.y + delta.y, span.w, span.h};
+    copied = copied && SDL_RenderTexture(renderer, m_scratch, &span, &to);
+  }
   if (!SDL_SetRenderTarget(renderer, nullptr) || !copied)
     return nullptr;
   return m_texture;

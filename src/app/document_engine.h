@@ -14,6 +14,10 @@ namespace doc
 class Layer;
 class Sprite;
 }
+namespace render
+{
+class Render;
+}
 namespace app
 {
 class Context;
@@ -49,7 +53,7 @@ public:
   {
   }
   std::string structure(std::istream& input, bool journaled = true, int* localFrame = nullptr);
-  PaintResult paint(const PaintRequest& request, bool recordBefore = false);
+  PaintResult paint(const PaintRequest& request, bool recordBefore = false, render::Render* viewport = nullptr);
   static std::pair<std::string, std::vector<uint8_t>> inspect(const doc::Sprite*, const doc::Layer*, int, std::istream&,
                                                               const std::string& scope = {});
   static std::string layers(const doc::Sprite* sprite, const doc::Layer* activeLayer, int activeFrame);

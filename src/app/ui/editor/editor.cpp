@@ -1095,7 +1095,11 @@ void Editor::centerInSpritePoint(const gfx::Point& spritePos)
   gfx::Point scroll(m_padding.x - (vp.w / 2) + m_zoom.apply(1) / 2 + m_zoom.apply(spritePos.x),
                     m_padding.y - (vp.h / 2) + m_zoom.apply(1) / 2 + m_zoom.apply(spritePos.y));
 
-  updateEditor();
+  // Following the main editor in a fixed-size preview only changes its
+  // scroll position. Rebuilding the layout invalidates the whole preview.
+  if (view->hasScrollBars() || view->viewport()->bounds() != view->childrenBounds() ||
+      view->getScrollableSize() != view->viewport()->calculateNeededSize())
+    updateEditor();
   setEditorScroll(scroll);
 }
 

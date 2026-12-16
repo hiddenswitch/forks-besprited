@@ -627,6 +627,28 @@ void Render::disableOnionskin()
   m_onionskin.type(OnionskinType::NONE);
 }
 
+std::uint64_t Render::cachedFrameKey(const Sprite* sprite, frame_t frame) const
+{
+  if (!m_flatCacheEnabled || !m_flatCacheImage)
+    return 0;
+  bool origin = true;
+  int visible = 0;
+  const auto key = compute_flat_scene_key(sprite, frame, m_flatCacheEpoch, origin, visible);
+  return key == m_flatCacheKey ? key : 0;
+}
+
+// Only a known pixel-only transaction may reuse the previous composite.
+// An intervening change to any layer, cel, palette or frame forces a rebuild.
+void Render::notePixelEdit(const Sprite* sprite, frame_t frame, std::uint64_t before, const gfx::Rect& bounds)
+{
+  if (!before || before != m_flatCacheKey || bounds.isEmpty() || !sprite->bounds().contains(bounds))
+    return;
+  bool origin = true;
+  int visible = 0;
+  m_patchKey = compute_flat_scene_key(sprite, frame, m_flatCacheEpoch, origin, visible);
+  m_patchBounds = bounds;
+}
+
 void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame)
 {
   renderSprite(dstImage, sprite, frame, gfx::Clip(sprite->bounds()), Zoom(1, 1));
@@ -719,18 +741,12 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
         (m_previewImage != nullptr && m_selectedLayer != nullptr && m_selectedLayer->isImage() &&
          m_selectedLayer->isVisibleHierarchy() && m_selectedFrame == frame &&
          (m_extraType == ExtraType::NONE || m_extraImage == nullptr));
-    const bool hasActiveExtraPatch =
-        (m_previewImage == nullptr && m_extraType == ExtraType::PATCH && m_extraCel != nullptr &&
-         m_extraImage != nullptr && m_currentLayer != nullptr && m_currentLayer->isImage() &&
-         m_currentLayer->isVisibleHierarchy() && m_extraCel->frame() == frame && m_currentFrame == frame);
 
-    // 1x 3-Layer Sandwich Cache for live 120 Hz freehand brush strokes (m_previewImage)
-    // and live hover BrushPreview patches (m_extraImage): pre-composites all static layers
-    // below and above the single active target layer at 1x native resolution, then composites
-    // only the tiny dirty 1x sub-rectangle in O(1) independent of total layer count.
-    if (hasActivePreview || hasActiveExtraPatch)
+    // Split the stack only for an active stroke. Hover patches use the
+    // clipped path below so rounding outside the brush matches a repaint.
+    if (hasActivePreview)
     {
-      const Layer* targetLayer = hasActivePreview ? m_selectedLayer : m_currentLayer;
+      const Layer* targetLayer = m_selectedLayer;
       bool hasNonTrivialGroup = false;
       std::vector<const LayerImage*> visibleLayers;
       auto collectFlatVisibleLayers = [&](auto& self, const Layer* node) -> void
@@ -878,41 +894,12 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
           const auto* targetImgLayer = static_cast<const LayerImage*>(targetLayer);
           auto targetCel = targetLayer->cel(frame);
 
-          if (hasActivePreview)
+          if (targetCel)
           {
-            if (targetCel)
-            {
-              int t;
-              const int op = MUL_UN8(targetCel->opacity(), targetImgLayer->opacity(), t);
-              renderCel(patch1x.get(), m_previewImage, pal, m_previewPos, patchClip, comp1x, op,
-                        targetImgLayer->blendMode(), Zoom(1, 1));
-            }
-          }
-          else if (hasActiveExtraPatch)
-          {
-            const gfx::Rect extra1x(m_extraCel->x(), m_extraCel->y(), m_extraImage->width(), m_extraImage->height());
-            if (targetCel && targetCel->image())
-            {
-              int t;
-              const int op = MUL_UN8(targetCel->opacity(), targetImgLayer->opacity(), t);
-              gfx::Region origAreas(gfx::Rect(sx0, sy0, subW, subH));
-              origAreas.createSubtraction(origAreas, gfx::Region(extra1x));
-              for (const auto& rc : origAreas)
-              {
-                renderCel(patch1x.get(), targetCel->image(), pal, targetCel->position(),
-                          gfx::Clip(rc.x - sx0, rc.y - sy0, rc), comp1x, op, targetImgLayer->blendMode(), Zoom(1, 1));
-              }
-            }
-            if (m_extraCel->opacity() > 0)
-            {
-              const gfx::Rect ov = gfx::Rect(sx0, sy0, subW, subH).createIntersection(extra1x);
-              if (!ov.isEmpty())
-              {
-                renderCel(patch1x.get(), m_extraImage, pal, m_extraCel->position(),
-                          gfx::Clip(ov.x - sx0, ov.y - sy0, ov), comp1x, m_extraCel->opacity(), m_extraBlendMode,
-                          Zoom(1, 1));
-              }
-            }
+            int t;
+            const int op = MUL_UN8(targetCel->opacity(), targetImgLayer->opacity(), t);
+            renderCel(patch1x.get(), m_previewImage, pal, m_previewPos, patchClip, comp1x, op,
+                      targetImgLayer->blendMode(), Zoom(1, 1));
           }
 
           if (m_sandwichAboveAllNormal && m_sandwichAboveImage)
@@ -1038,24 +1025,31 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
           CompositeImageFunc comp1x = get_image_composition(IMAGE_RGB, m_sprite->pixelFormat(), Zoom(1, 1));
           if (comp1x)
           {
-            if (!m_flatCacheBuffer)
-              m_flatCacheBuffer.reset(new doc::ImageBuffer());
-            m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
-            const gfx::Clip fullClip(m_sprite->bounds());
+            const bool repair = m_flatCacheImage && m_patchKey && m_patchKey == sceneKey &&
+                                m_flatCacheImage->width() == sprW && m_flatCacheImage->height() == sprH;
+            const auto bounds = repair ? m_patchBounds : m_sprite->bounds();
+            m_patchKey = 0;
+            if (!repair)
+            {
+              if (!m_flatCacheBuffer)
+                m_flatCacheBuffer.reset(new doc::ImageBuffer());
+              m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
+            }
+            const gfx::Clip clip(bounds.x, bounds.y, bounds);
             const color_t initBg = (bgLayer && bgLayer->isVisible() &&
                                     (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
                                        ? bg_color
                                        : 0;
-            fill_rect(m_flatCacheImage.get(), m_flatCacheImage->bounds(), initBg);
+            fill_rect(m_flatCacheImage.get(), bounds, initBg);
             const ExtraType savedExtraType = m_extraType;
             const Cel* savedExtraCel = m_extraCel;
             m_extraType = ExtraType::NONE;
             m_extraCel = nullptr;
             m_globalOpacity = 255;
-            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, true, false,
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), clip, frame, Zoom(1, 1), comp1x, true, false,
                         BlendMode::UNSPECIFIED);
             m_globalOpacity = 255;
-            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, false, true,
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), clip, frame, Zoom(1, 1), comp1x, false, true,
                         BlendMode::UNSPECIFIED);
             m_extraType = savedExtraType;
             m_extraCel = savedExtraCel;

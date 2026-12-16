@@ -67,8 +67,10 @@ public:
   SDL_Texture* getTexture(const SDL_Rect* rect = nullptr);
 
 #ifdef __EMSCRIPTEN__
+  static SDL3Surface* createScreen(int width, int height);
+  bool shiftScreen(const gfx::Region&, const gfx::Point&);
   [[nodiscard]] bool canScrollTexture() const { return m_scratch && m_texture && m_textureGen == textureGen; }
-  SDL_Texture* scrollTexture(const gfx::Rect&, const gfx::Point&);
+  SDL_Texture* scrollTexture(const gfx::Region&, const gfx::Point&);
 #endif
   static inline std::atomic<unsigned int> textureGen{0};
 
@@ -82,6 +84,7 @@ private:
   SDL_Texture* m_texture{};
 #ifdef __EMSCRIPTEN__
   SDL_Texture* m_scratch{};
+  SDL_Surface* m_storage{};
 #endif
   SDL_Surface* m_bmp{};
   DestroyFlag m_destroy;

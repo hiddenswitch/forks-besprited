@@ -18,6 +18,7 @@
 #include "doc/palette.h"
 #include "doc/primitives.h"
 #include "doc/sprite.h"
+#include "render/render.h"
 #include <sstream>
 #include <stdexcept>
 namespace app
@@ -357,7 +358,7 @@ std::string DocumentEngine::structure(std::istream& input, bool journaled, int* 
   return out.str();
 }
 
-PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore)
+PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore, render::Render* viewport)
 {
   auto* ctx = &m_ctx;
   auto* document = ctx->activeDocument();
@@ -441,6 +442,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
       result.before.push_back(std::move(inverse));
     }
   }
+  const auto cached = viewport ? viewport->cachedFrameKey(sprite, frame) : 0;
   Transaction tx(ctx, "Workshop pixel edit");
   for (const auto& rb : resolved)
   {
@@ -460,6 +462,8 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
       tx.execute(new cmd::CopyRegion(existing->image(), patch.get(), local, bounds.origin() - existing->position()));
       continue;
     }
+    // Expansion or trimming can change cel geometry outside the patch.
+    viewport = nullptr;
     auto site = *writer.site();
     site.layer(rb.layer);
     site.frame(frame);
@@ -477,6 +481,8 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     tx.commitReplica();
   else
     tx.commit();
+  if (viewport && cached)
+    viewport->notePixelEdit(sprite, frame, cached, totalRegion.bounds());
   document->notifySpritePixelsModified(sprite, totalRegion, frame);
   for (const auto& batch : resolved)
     if (const auto cel = batch.layer->cel(frame); cel && cel->links())

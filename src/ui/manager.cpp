@@ -200,33 +200,29 @@ void Manager::flipDisplay()
     if (m_display->needsFullFlip())
     {
       m_dirtyRegion = canvas;
-      m_scrollSource = gfx::Rect();
+      m_scrolls.clear();
     }
     if (m_trackCapture)
     {
       m_captureChanges |= m_dirtyRegion;
-      if (!m_scrollSource.isEmpty())
-      {
-        auto destination = m_scrollSource;
-        destination.offset(m_scrollDelta);
-        m_captureChanges |= gfx::Region(destination);
-      }
+      for (const auto& scroll : m_scrolls)
+        m_captureChanges |= scroll.destination();
       // A full copy is cheaper than accumulating a long series of
       // disjoint changes when nobody requests another screenshot.
       if (m_captureChanges.size() > 128)
         m_trackCapture = false;
     }
-    if (!m_scrollSource.isEmpty())
+    if (!m_scrolls.empty())
     {
-      if (m_display->flipScroll(m_scrollSource, m_scrollDelta, m_dirtyRegion))
+      if (m_display->flipScroll(m_scrolls, m_dirtyRegion))
         m_dirtyRegion.clear();
       else
       {
-        m_scrollSource.offset(m_scrollDelta);
-        dirtyRect(m_scrollSource);
+        for (const auto& scroll : m_scrolls)
+          m_dirtyRegion |= scroll.destination();
         m_dirtyRegion &= canvas;
       }
-      m_scrollSource = gfx::Rect();
+      m_scrolls.clear();
     }
 #endif
     for (auto& rc : m_dirtyRegion)
@@ -1039,7 +1035,7 @@ bool Manager::isFocusMovementKey(Message* msg)
 gfx::Region Manager::takeCaptureChanges(const gfx::Rect& screen)
 {
   gfx::Region changed(screen);
-  if (m_trackCapture && m_scrollSource.isEmpty())
+  if (m_trackCapture && m_scrolls.empty())
   {
     m_captureChanges |= m_dirtyRegion;
     changed &= m_captureChanges;
@@ -1049,17 +1045,18 @@ gfx::Region Manager::takeCaptureChanges(const gfx::Rect& screen)
   return changed;
 }
 
-void Manager::dirtyScroll(const gfx::Rect& source, const gfx::Point& delta)
+void Manager::dirtyScroll(const gfx::Region& source, const gfx::Point& delta)
 {
-  // The screen pixels have already moved. Carry a single large translation
-  // through to presentation, plus all pixels changed before or after it.
-  if (!m_scrollSource.isEmpty())
+  // Apply the viewport and auto-follow preview moves in drawing order.
+  // Bound the work queued for a particularly busy frame.
+  if (m_scrolls.size() >= 4)
   {
-    m_scrollSource.offset(m_scrollDelta);
-    dirtyRect(m_scrollSource);
+    gfx::Region destination(source);
+    destination.offset(delta);
+    m_dirtyRegion |= destination;
+    return;
   }
-  m_scrollSource = source;
-  m_scrollDelta = delta;
+  m_scrolls.push_back({source, delta});
   gfx::Region changed(source);
   changed &= m_dirtyRegion;
   changed.offset(delta);
