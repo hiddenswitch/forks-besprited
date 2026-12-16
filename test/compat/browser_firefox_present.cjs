@@ -8,6 +8,41 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
+const { inflateSync } = require("node:zlib");
+
+// A checkpoint interleaves cached cels and fresh compressed data. The worker
+// must fix up every enclosing length, including frames after the first one.
+function checkpointDigest(bytes) {
+  // A cache eviction can change the compression level. Compare decompressed
+  // pixels and metadata, validating the resulting lengths independently.
+  const hash = createHash("sha256").update(bytes.subarray(4, 128));
+  const depth = bytes.readUInt16LE(12) / 8;
+  let frame = 128;
+  for (let i = 0; i < bytes.readUInt16LE(6); i++) {
+    assert.equal(bytes.readUInt16LE(frame + 4), 0xf1fa);
+    hash.update(bytes.subarray(frame + 4, frame + 16));
+    const end = frame + bytes.readUInt32LE(frame);
+    assert.ok(end <= bytes.length);
+    const chunks = bytes.readUInt32LE(frame + 12) || bytes.readUInt16LE(frame + 6);
+    let pos = frame + 16;
+    for (let j = 0; j < chunks; j++) {
+      const next = pos + bytes.readUInt32LE(pos);
+      assert.ok(next >= pos + 6 && next <= end);
+      if (bytes.readUInt16LE(pos + 4) === 0x2005 && bytes.readUInt16LE(pos + 13) === 2) {
+        const area = bytes.readUInt16LE(pos + 22) * bytes.readUInt16LE(pos + 24);
+        const pixels = inflateSync(bytes.subarray(pos + 26, next));
+        assert.equal(pixels.length, area * depth);
+        hash.update(bytes.subarray(pos + 4, pos + 26)).update(pixels);
+      } else hash.update(bytes.subarray(pos, next));
+      pos = next;
+    }
+    assert.equal(pos, end);
+    frame = end;
+  }
+  assert.equal(frame, bytes.length);
+  return hash.digest("hex");
+}
 
 const [web, dist, ...files] = process.argv.slice(2);
 assert.ok(files.length, "Supply a web bundle, bridge directory and private ASE copies");
@@ -86,6 +121,7 @@ async function run() {
               view.getUint32(0, true) !== bytes.byteLength
             )
               throw Error("Invalid ASE checkpoint");
+            tab.checkpoint = bytes;
             return { revision: ++tab.saves };
           },
         });
@@ -154,11 +190,25 @@ async function run() {
       await page.mouse.up();
       const capture = await page.evaluate((i) => exercise(i, "capture"), i);
       const save = await page.evaluate((i) => exercise(i, "save"), i);
+      const checkpoint = () => page.evaluate(async (i) => {
+        const reader = new FileReader();
+        const ready = new Promise((resolve, reject) => {
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.onerror = () => reject(reader.error);
+        });
+        reader.readAsDataURL(new Blob([tabs[i].checkpoint]));
+        return ready;
+      }, i);
+      const first = Buffer.from(await checkpoint(), "base64");
+      const expected = checkpointDigest(first);
+      const repeat = await page.evaluate((i) => exercise(i, "save"), i);
+      const cached = Buffer.from(await checkpoint(), "base64");
+      assert.equal(checkpointDigest(cached), expected, "Repeated save changed document content");
       const info = await page.evaluate(
         (i) => ({ saves: tabs[i].saves, returned: tabs[0].returned, uploads: tabs[i].uploads }),
         i
       );
-      console.log(JSON.stringify({ i, capture, save, ...info }));
+      console.log(JSON.stringify({ i, capture, save, repeat, ...info }));
       assert.ok(info.returned && info.saves && info.uploads, "No callback, save or upload");
       assert.ok(save < 4000 && capture < 4000, "Slow capture or save");
     }

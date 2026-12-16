@@ -1476,12 +1476,12 @@ void AseSnapshot::finish()
       std::memcpy(bytes.data() + offset, &n, sizeof(n));
     };
     // Patch lengths in the original offset space, then assemble in order.
-    std::vector<std::vector<uint8_t>> blocks;
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> blocks;
     size_t total = bytes.size();
     for (auto& p : payloads)
     {
-      blocks.push_back(p.compress());
-      const auto count = blocks.back().size();
+      blocks.push_back(p.data());
+      const auto count = blocks.back()->size();
       total += count;
       if (total > INT32_MAX)
         throw base::Exception("Checkpoint too large");
@@ -1498,7 +1498,7 @@ void AseSnapshot::finish()
       {
         auto end = bytes.begin() + payloads[i].offset;
         output.insert(output.end(), cursor, end);
-        output.insert(output.end(), blocks[i].begin(), blocks[i].end());
+        output.insert(output.end(), blocks[i]->begin(), blocks[i]->end());
         cursor = end;
       }
       output.insert(output.end(), cursor, bytes.end());
@@ -1625,6 +1625,16 @@ static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader*
     }
     if (hit && !hit->empty())
     {
+#ifdef __EMSCRIPTEN__
+      if (frame->snapshot)
+      {
+        // Pin the immutable compressed bytes through cache eviction. Let the
+        // checkpoint worker assemble these alongside newly compressed cels.
+        frame->snapshot->payloads.push_back(
+            {frame->size, uint32_t(chunk.start()), uint32_t(ftell(f)), [hit] { return hit; }});
+        return;
+      }
+#endif
       if ((fwrite(hit->data(), 1, hit->size(), f) != hit->size()) || ferror(f))
         throw base::Exception("Error writing compressed image pixels.\n");
       return;
@@ -1648,7 +1658,7 @@ static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader*
              throw base::Exception("ASE compression failed");
            block->resize(capacity);
            storeCompressedCelCache(key, block);
-           return *block;
+           return block;
          }});
     return;
   }

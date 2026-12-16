@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace app
@@ -18,7 +19,7 @@ struct AseSnapshot
     uint32_t frameOffset;
     uint32_t chunkOffset;
     uint32_t offset;
-    std::function<std::vector<uint8_t>()> compress;
+    std::function<std::shared_ptr<const std::vector<uint8_t>>()> data;
   };
   std::vector<uint8_t> bytes;
   std::vector<Payload> payloads;
