@@ -253,7 +253,17 @@ public:
     m_document->notifySpritePixelsModified(m_sprite, m_dirtyArea, m_frame);
   }
 
-  void updateStatusBar(const char* text) override { StatusBar::instance()->setStatusText(0, text); }
+  void updateStatusBar(const char* text) override
+  {
+    auto* bar = StatusBar::instance();
+    if (!bar->setStatusText(0, "%s", text))
+      return;
+#ifdef __EMSCRIPTEN__
+    // Queue coordinate painting in this input batch. Deferring it until
+    // the next event loop turn causes a second full-canvas WebGL draw.
+    bar->flushRedraw();
+#endif
+  }
 };
 
 //////////////////////////////////////////////////////////////////////

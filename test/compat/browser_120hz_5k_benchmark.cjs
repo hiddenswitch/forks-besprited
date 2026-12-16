@@ -446,7 +446,6 @@ if (!${shared}) iframe.onload = () => {
         await page.evaluate(() =>
           window.__op({ action: "inspect-document", query: { mode: "snapshot-save", name: "bench-ink-pre" } })
         );
-        // Set foreground color to bright magenta so stroke visibly modifies pixels
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: startX,
@@ -510,6 +509,7 @@ if (!${shared}) iframe.onload = () => {
       // Waiting for a CDP acknowledgment per sample throttles dispatch to
       // the compositor. Account for any moves coalesced before browser delivery.
       const pending = [];
+      const positions = new Map();
       let dispatchError;
       let lastX = startX;
       let lastY = startY;
@@ -517,8 +517,12 @@ if (!${shared}) iframe.onload = () => {
         const targetElapsed = i * FRAME_BUDGET_120HZ_MS;
         const row = Math.floor((i - 1) / 40);
         const col = (i - 1) % 40;
-        const x = startX + col * 14;
-        const y = startY + row * 18 + (col % 3) * 4;
+        // The button is already down at (startX, startY). Split the first
+        // segment at its midpoint so all 120 samples request a real move.
+        const x = startX + (i === 1 ? 7 : col * 14);
+        const y = startY + (i === 1 ? 2 : row * 18 + (col % 3) * 4);
+        assert.ok(x !== lastX || y !== lastY, "Stationary benchmark input");
+        positions.set(x + "," + y, i);
         lastX = x;
         lastY = y;
 
@@ -583,6 +587,15 @@ if (!${shared}) iframe.onload = () => {
         };
       });
 
+      // Missing samples still count against the deadline. An unrelated
+      // move, duplicate or reordered input invalidates the entire trial.
+      let previous = 0;
+      for (const sample of raw.inputs) {
+        const index = positions.get(sample.x + "," + sample.y);
+        assert.ok(index > previous && sample.buttons === (mode === "ink" ? 1 : 0),
+          "Unexpected pointer input during " + mode + " at " + sample.x + "," + sample.y);
+        previous = index;
+      }
       let inkChangedPixels = 0;
       if (mode === "ink") {
         const cmp = await page.evaluate(() =>
@@ -665,6 +678,7 @@ if (!${shared}) iframe.onload = () => {
         dispatchMs,
         inputEvents: raw.inputEvents,
         pointerEvents: raw.inputs.length,
+        drawsWithUploads: raw.webglPresents.length,
         mcpOpsDuringPhase: { regionCrops: mcpRegionCrops, viewportCaptures: mcpCaptures, saves: mcpSaves },
         ...(mode === "cursor"
           ? {
