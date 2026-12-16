@@ -39,8 +39,32 @@ bool equivalent(doc::Sprite* a, doc::Sprite* b)
   if (a->pixelFormat() != b->pixelFormat() || a->transparentColor() != b->transparentColor() ||
       app::DocumentEngine::layers(a, nullptr, 0) != app::DocumentEngine::layers(b, nullptr, 0))
     return false;
+  if (a->slices().size() != b->slices().size())
+    return false;
+  for (size_t i = 0; i < a->slices().size(); ++i)
+  {
+    const auto& left = a->slices()[i];
+    const auto& right = b->slices()[i];
+    if (left.name != right.name || left.flags != right.flags || left.reserved != right.reserved ||
+        left.userData != right.userData || left.keys.size() != right.keys.size())
+      return false;
+    for (size_t j = 0; j < left.keys.size(); ++j)
+    {
+      const auto& x = left.keys[j];
+      const auto& y = right.keys[j];
+      if (x.frame != y.frame || x.x != y.x || x.y != y.y || x.width != y.width || x.height != y.height ||
+          x.center != y.center || x.pivot != y.pivot)
+        return false;
+    }
+  }
   std::vector<doc::Layer*> layers;
   a->getLayersList(layers);
+  for (auto* layer : layers)
+  {
+    auto* other = b->indexToLayer(a->layerToIndex(layer));
+    if (!other || layer->userData() != other->userData())
+      return false;
+  }
   for (int frame = 0; frame < a->totalFrames(); ++frame)
   {
     if (a->frameDuration(frame) != b->frameDuration(frame) ||
@@ -54,9 +78,9 @@ bool equivalent(doc::Sprite* a, doc::Sprite* b)
       auto other = b->indexToLayer(a->layerToIndex(layer))->cel(frame);
       if (bool(first) != bool(other))
         return false;
-      if (first &&
-          (first->bounds() != other->bounds() || first->opacity() != other->opacity() ||
-           first->links() != other->links() || doc::count_diff_between_images(first->image(), other->image()) != 0))
+      if (first && (first->bounds() != other->bounds() || first->opacity() != other->opacity() ||
+                    first->data()->userData() != other->data()->userData() || first->links() != other->links() ||
+                    doc::count_diff_between_images(first->image(), other->image()) != 0))
         return false;
     }
   }
@@ -107,7 +131,7 @@ int app_main(int argc, char** argv)
         const bool same = equivalent(sprite, copy->sprite());
         copy->close();
         if (!same)
-          throw std::runtime_error("Layer, palette or pixel mismatch after export");
+          throw std::runtime_error("Layer, metadata, palette or pixel mismatch after export");
         out << "true";
       }
       else if (op == "paint")
