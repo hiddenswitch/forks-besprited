@@ -62,12 +62,13 @@ function summarizeLatency(samples, totalDispatched) {
   const mean = sorted.length ? sorted.reduce((a, b) => a + b, 0) / sorted.length : 0;
   const overBudget = latencies.filter((v) => v > FRAME_BUDGET_120HZ_MS).length;
   const overTwoFrames = latencies.filter((v) => v > FRAME_BUDGET_120HZ_MS * 2).length;
-  const unpresented = Math.max(0, totalDispatched - samples.length);
+
   // A 120 Hz frame is missed if an input sample either took > 8.333 ms to become visible
   // or shared a delayed batch/never received its own timely visible update.
   const uniquePresentIds = new Set(samples.map((s) => s.presentId)).size;
   const skippedFrames = Math.max(0, totalDispatched - uniquePresentIds);
-  const missedFrames120Hz = Math.max(overBudget + unpresented, skippedFrames);
+  const timely = samples.filter((s) => s.latencyMs <= FRAME_BUDGET_120HZ_MS);
+  const missedFrames120Hz = totalDispatched - new Set(timely.map((s) => s.presentId)).size;
 
   return {
     dispatchedSamples: totalDispatched,
@@ -89,8 +90,8 @@ async function main() {
   assert.ok(fs.existsSync(path.join(webDir, "besprited.wasm")), `Missing besprited.wasm in ${webDir}`);
   assert.ok(fs.existsSync(fixtureSource), `Missing fixture ${fixtureSource}`);
 
-  const scratchSaveDir = path.resolve(__dirname, "../../../scratch/riviera-r47-bench/live-save-sink");
-  fs.mkdirSync(scratchSaveDir, { recursive: true });
+  const scratchSaveDir = fs.mkdtempSync(path.join(process.env.TMPDIR || process.cwd(), "ink-bench-"));
+  const shared = process.env.BENCH_SHARED === "1";
   const scratchSaveTarget = path.join(scratchSaveDir, "bench-sink.aseprite");
   const initialBytes = fs.readFileSync(fixtureSource);
 
@@ -103,7 +104,7 @@ async function main() {
 <script>
 const iframe = document.getElementById("ed");
 window.__saves = 0;
-iframe.onload = () => {
+if (!${shared}) iframe.onload = () => {
   const { port1, port2 } = new MessageChannel();
   window.__op = (body) => new Promise((resolve, reject) => {
     const id = crypto.randomUUID();
@@ -128,7 +129,9 @@ iframe.onload = () => {
       window.__ready = true;
     } else if (data.type === "save" || data.type === "save-copy") {
       try {
-        await fetch("/__save_sink", { method: "POST", body: data.bytes });
+        // Match the Playwright host's binary transport and retain the disk-write barrier.
+        const response = await fetch("/__save_sink", { method: "POST", body: new Blob([data.bytes]) });
+        if (!response.ok) throw Error("Disk write failed");
         window.__saves++;
         port1.postMessage({ type: "saved", id: data.id });
       } catch {
@@ -166,6 +169,10 @@ iframe.onload = () => {
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
         const buf = Buffer.concat(chunks);
+        if (buf.length < 128 || buf.readUInt32LE(0) !== buf.length || buf.readUInt16LE(4) !== 0xa5e0) {
+          res.writeHead(422).end();
+          return;
+        }
         fs.writeFileSync(scratchSaveTarget, buf);
         diskSavesCompleted++;
         res.statusCode = 200;
@@ -186,12 +193,13 @@ iframe.onload = () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
 
+  let authority;
+  const display = process.env.BENCH_DISPLAY === "1";
   const args = [
     "--disable-dev-shm-usage",
     `--force-device-scale-factor=${TARGET_DPR}`,
     `--window-size=${TARGET_CSS_W + 40},${TARGET_CSS_H + 120}`,
-    "--disable-frame-rate-limit",
-    "--disable-gpu-vsync",
+    ...(display ? [] : ["--disable-frame-rate-limit", "--disable-gpu-vsync"]),
     "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling",
   ];
@@ -322,7 +330,10 @@ iframe.onload = () => {
 
     // Adjust outer Chrome window bounds until inner viewport is exact 2502x1321 CSS -> 5004x2642 physical!
     console.error("[bench] navigating...");
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
+    const origin = "http://127.0.0.1:" + port;
+    if (shared) authority = await require("./shared_benchmark.cjs").start(scratchSaveDir, initialBytes, origin);
+    await page.goto(origin + "/", { waitUntil: shared ? "load" : "domcontentloaded" });
+    if (shared) await authority.attach(page);
     await page.waitForFunction(() => window.__ready === true, null, { timeout: 30000 });
     console.error("[bench] ready! sizing window...");
 
@@ -343,6 +354,7 @@ iframe.onload = () => {
       winH += dh;
     }
 
+    const refresh = display ? await require("./shared_benchmark.cjs").measureDisplay(page) : null;
     const edFrame = page.frames().find((f) => f !== page.mainFrame());
     assert.ok(edFrame, "Missing Besprited iframe");
 
@@ -403,6 +415,7 @@ iframe.onload = () => {
         pointerType: "mouse",
       });
       if (mode === "ink") {
+        if (shared) await page.evaluate(() => (window.preStroke = session.editor.getRevision()));
         await page.evaluate(() =>
           window.__op({ action: "inspect-document", query: { mode: "snapshot-save", name: "bench-ink-pre" } })
         );
@@ -433,29 +446,31 @@ iframe.onload = () => {
       let mcpCaptures = 0;
       let mcpRegionCrops = 0;
       let mcpSaves = 0;
+      let mcpFailure;
       const mcpWorker = withMcpLoad
         ? (async () => {
             let iter = 0;
             while (!stopMcp) {
               try {
+                const execute = (body) =>
+                  shared ? authority.execute(body) : page.evaluate((op) => window.__op(op), body);
                 if (iter % 3 === 0) {
-                  await page.evaluate(() =>
-                    window.__op({
-                      action: "inspect-document",
-                      query: { mode: "composite", x: 635, y: 431, width: 132, height: 82 },
-                    })
-                  );
+                  await execute({
+                    action: "inspect-document",
+                    query: { mode: "composite", x: 635, y: 431, width: 132, height: 82 },
+                  });
                   mcpRegionCrops++;
                 } else if (iter % 3 === 1) {
-                  await page.evaluate(() => window.__op({ action: "save" }));
+                  await execute({ action: "save" });
                   mcpSaves++;
                 } else {
-                  await page.evaluate(() => window.__op({ action: "capture" }));
+                  await execute({ action: "capture" });
                   mcpCaptures++;
                 }
                 iter++;
-              } catch {
-                await new Promise((r) => setTimeout(r, 10));
+              } catch (e) {
+                mcpFailure = e;
+                return;
               }
             }
           })()
@@ -464,6 +479,10 @@ iframe.onload = () => {
       // Dispatch 120 Hz pointer stream (8.333 ms per step), moving >= 4 CSS px (8 physical px) per step
       // so EVERY step crosses onto a new sprite pixel!
       const t0 = performance.now();
+      // Waiting for a CDP acknowledgment per sample throttles dispatch to
+      // the compositor. Account for any moves coalesced before pointermove.
+      const pending = [];
+      let dispatchError;
       let lastX = startX;
       let lastY = startY;
       for (let i = 1; i <= steps; i++) {
@@ -475,14 +494,18 @@ iframe.onload = () => {
         lastX = x;
         lastY = y;
 
-        await cdp.send("Input.dispatchMouseEvent", {
-          type: "mouseMoved",
-          x,
-          y,
-          button: mode === "ink" ? "left" : "none",
-          buttons: mode === "ink" ? 1 : 0,
-          pointerType: "mouse",
-        });
+        pending.push(
+          cdp.send("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x,
+            y,
+            button: mode === "ink" ? "left" : "none",
+            buttons: mode === "ink" ? 1 : 0,
+            pointerType: "mouse",
+          }).catch((error) => {
+            dispatchError = error;
+          })
+        );
 
         const now = performance.now() - t0;
         const waitMs = targetElapsed - now;
@@ -491,10 +514,15 @@ iframe.onload = () => {
         }
       }
 
+      const dispatchMs = Number((performance.now() - t0).toFixed(2));
+      await Promise.all(pending);
       // Allow trailing frames to settle before stopping trace
       await page.waitForTimeout(160);
       stopMcp = true;
       await mcpWorker;
+      if (dispatchError) throw dispatchError;
+      if (mcpFailure) throw mcpFailure;
+      if (withMcpLoad) assert.ok(mcpRegionCrops && mcpCaptures && mcpSaves, "Incomplete MCP workload");
 
       if (mode === "ink") {
         await cdp.send("Input.dispatchMouseEvent", {
@@ -506,6 +534,12 @@ iframe.onload = () => {
           clickCount: 1,
           pointerType: "mouse",
         });
+        if (shared)
+          await page.waitForFunction(
+            () => window.failures.length || session.editor.getRevision() > window.preStroke,
+            null,
+            { timeout: 5000 }
+          );
         await page.waitForTimeout(80);
       }
 
@@ -534,7 +568,14 @@ iframe.onload = () => {
         await page.keyboard.down("Control");
         await page.keyboard.press("KeyZ");
         await page.keyboard.up("Control");
+        if (shared)
+          await page.waitForFunction(
+            () => window.failures.length || session.editor.getRevision() >= window.preStroke + 2,
+            null,
+            { timeout: 5000 }
+          );
         await page.waitForTimeout(100);
+        if (shared) assert.deepEqual(await page.evaluate(() => window.failures), []);
       }
 
       // Match each input sample to the FIRST visible output covering (surfX, surfY)
@@ -578,15 +619,17 @@ iframe.onload = () => {
 
       return {
         glRenderer: raw.glRenderer,
+        dispatchMs,
+        pointerEvents: raw.inputs.length,
         mcpOpsDuringPhase: { regionCrops: mcpRegionCrops, viewportCaptures: mcpCaptures, saves: mcpSaves },
         ...(mode === "cursor"
           ? {
-              visibleCursor: summarizeLatency(visibleCursorMatched, raw.inputs.length),
-              webglBrushPreview: summarizeLatency(webglMatched, raw.inputs.length),
+              visibleCursor: summarizeLatency(visibleCursorMatched, Math.max(steps, raw.inputs.length)),
+              webglBrushPreview: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }
           : {
               inkChangedSpritePixels: inkChangedPixels,
-              visibleInk: summarizeLatency(webglMatched, raw.inputs.length),
+              visibleInk: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }),
       };
     }
@@ -610,8 +653,10 @@ iframe.onload = () => {
       targetRefreshHz: 120,
       frameBudgetMs: Number(FRAME_BUDGET_120HZ_MS.toFixed(2)),
       canvasMetrics,
+      refresh,
       glRenderer: cursorIdle.glRenderer || inkIdle.glRenderer,
-      diskSavesCompleted,
+      transport: shared ? "network" : "in-process",
+      diskSavesCompleted: shared ? undefined : diskSavesCompleted,
       cursorIdle,
       cursorUnderMcpLoad,
       inkIdle,
@@ -624,6 +669,7 @@ iframe.onload = () => {
     }
     console.log(JSON.stringify(report, null, 2));
   } finally {
+    await authority?.close();
     await browser.close();
     server.close();
     fs.rmSync(scratchSaveDir, { recursive: true, force: true });

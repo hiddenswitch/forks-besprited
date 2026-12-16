@@ -30,6 +30,7 @@ const outDir = path.resolve(
   process.argv[3] || path.resolve(__dirname, "../../../bench-artifacts/before")
 );
 const label = process.argv[4] || path.basename(outDir);
+const display = process.env.BENCH_DISPLAY === "1";
 const perfOnly = process.argv.includes("--perf-only");
 const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
 const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
@@ -166,7 +167,7 @@ const iframe = document.getElementById("editor");
 window.__ready = false;
 window.__opened = false;
 let opSeq = 0;
-iframe.addEventListener("load", () => {
+if (!${process.env.BENCH_SHARED === "1"}) iframe.addEventListener("load", () => {
   const { port1, port2 } = new MessageChannel();
   window.__port = port1;
   window.__runOperation = (payload) => new Promise((resolve, reject) => {
@@ -176,7 +177,7 @@ iframe.addEventListener("load", () => {
       if (!data || data.id !== id) return;
       clearTimeout(timer);
       port1.removeEventListener("message", onMsg);
-      if (data.type === "operation-frame" || data.type === "operation-ack") {
+      if (data.type === "operation-frame" || data.type === "operation-ack" || data.type === "operation-result") {
         resolve(data);
       } else {
         reject(new Error(data.message || ("Unexpected: " + data.type)));
@@ -260,7 +261,7 @@ function webglProbeInitScript() {
   window.__glStats = {
     measuring: false,
     presents: [],
-    pendingInputAt: null,
+    inputs: [],
     lastSig: 0,
     inputLatencies: [],
     pixelShifts: 0,
@@ -270,37 +271,96 @@ function webglProbeInitScript() {
       attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
     }
     const ctx = origGetContext.call(this, type, attrs);
-    if (ctx && !ctx.__bespritedWrapped && (type === "webgl" || type === "webgl2" || type === "experimental-webgl")) {
+    if (
+      ctx &&
+      !ctx.__bespritedWrapped &&
+      (type === "webgl" || type === "webgl2" || type === "experimental-webgl")
+    ) {
       ctx.__bespritedWrapped = true;
       const origDrawArrays = ctx.drawArrays.bind(ctx);
+      const bind = ctx.bindFramebuffer.bind(ctx),
+        upload = ctx.texSubImage2D.bind(ctx);
+      let target = null;
+      ctx.bindFramebuffer = (kind, value) => {
+        if (kind !== ctx.READ_FRAMEBUFFER) target = value;
+        return bind(kind, value);
+      };
+      ctx.texSubImage2D = (...args) => {
+        if (window.__glStats.measuring && typeof args[4] === "number" && typeof args[5] === "number") {
+          window.__glStats.updated += args[4] * args[5];
+        }
+        return upload(...args);
+      };
       const probeBuf = new Uint8Array(64 * 4);
+      // Store one row per draw on the GPU. WebGL 1 has no pixel pack buffers,
+      // and synchronous per-draw readPixels dominates 5K timings.
+      const samples = ctx.createTexture();
+      const framebuffer = ctx.createFramebuffer();
+      const useSamples = (callback) => {
+        const prior = ctx.getParameter(ctx.TEXTURE_BINDING_2D);
+        ctx.bindTexture(ctx.TEXTURE_2D, samples);
+        try {
+          callback();
+        } finally {
+          ctx.bindTexture(ctx.TEXTURE_2D, prior);
+        }
+      };
+      useSamples(() => {
+        ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.NEAREST);
+        ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MAG_FILTER, ctx.NEAREST);
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, 64, 1024, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, null);
+      });
+      const signature = (bytes) => {
+        let h32 = 2166136261;
+        for (const byte of bytes) h32 = Math.imul(h32 ^ byte, 16777619);
+        return h32 >>> 0;
+      };
       const computeSig = () => {
         const w = ctx.drawingBufferWidth;
         const h = ctx.drawingBufferHeight;
         if (w < 80 || h < 80) return 0;
         ctx.readPixels((w >> 1) - 32, h >> 1, 64, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf);
-        let h32 = 2166136261;
-        for (let i = 0; i < probeBuf.length; i++) {
-          h32 ^= probeBuf[i];
-          h32 = Math.imul(h32, 16777619);
+        return signature(probeBuf);
+      };
+      const st = window.__glStats;
+      const timings = [];
+      const record = (sig, now, input) => {
+        if (sig === st.lastSig) return;
+        st.pixelShifts++;
+        st.lastSig = sig;
+        // Attribute a coalesced change to the oldest input since the prior
+        // changed draw. Count the other samples as missed display intervals.
+        if (input > st.consumed) {
+          st.inputLatencies.push(now - st.inputs[st.consumed]);
+          st.consumed = input;
         }
-        return h32 >>> 0;
+      };
+      window.__startProbe = () => {
+        timings.length = 0;
+      };
+      window.__finishProbe = () => {
+        if (!timings.length) return;
+        const bytes = new Uint8Array(timings.length * probeBuf.byteLength);
+        bind(ctx.FRAMEBUFFER, framebuffer);
+        ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, samples, 0);
+        ctx.readPixels(0, 0, 64, timings.length, ctx.RGBA, ctx.UNSIGNED_BYTE, bytes);
+        bind(ctx.FRAMEBUFFER, target);
+        if (ctx.getError() !== ctx.NO_ERROR) throw Error("Failed to sample pan frames");
+        timings.forEach(([now, input], i) =>
+          record(signature(bytes.subarray(i * probeBuf.byteLength, (i + 1) * probeBuf.byteLength)), now, input)
+        );
       };
       ctx.drawArrays = function (mode, first, count) {
         const ret = origDrawArrays(mode, first, count);
-        const st = window.__glStats;
-        if (st.measuring) {
+        if (st.measuring && !target) {
           const now = performance.now();
           st.presents.push(now);
-          const sig = computeSig();
-          if (sig !== st.lastSig) {
-            st.pixelShifts++;
-            st.lastSig = sig;
-            if (st.pendingInputAt !== null) {
-              st.inputLatencies.push(now - st.pendingInputAt);
-              st.pendingInputAt = null;
-            }
-          }
+          if (timings.length >= 1024) throw Error("Probe capacity exceeded");
+          useSamples(() => ctx.copyTexSubImage2D(
+            ctx.TEXTURE_2D, 0, 0, timings.length,
+            (ctx.drawingBufferWidth >> 1) - 32, ctx.drawingBufferHeight >> 1, 64, 1
+          ));
+          timings.push([now, st.inputs.length]);
         }
         return ret;
       };
@@ -312,7 +372,7 @@ function webglProbeInitScript() {
 
 async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3 } = {}) {
   return await frame.evaluate(
-    async ({ frames, coalescedPerFrame, stepX, stepY }) => {
+    async ({ frames, coalescedPerFrame, stepX, stepY, paced }) => {
       const canvas = document.getElementById("canvas");
       const rect = canvas.getBoundingClientRect();
       const startX = Math.round(rect.left + rect.width * 0.52);
@@ -377,10 +437,12 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
 
       const st = window.__glStats;
       st.presents = [];
+      st.updated = 0;
       st.inputLatencies = [];
       st.pixelShifts = 0;
       st.lastSig = window.__readCenterSig ? window.__readCenterSig() : 0;
-      st.pendingInputAt = null;
+      st.inputs = [];
+      st.consumed = 0;
 
       canvas.dispatchEvent(
         new PointerEvent("pointerdown", {
@@ -399,6 +461,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       dispatchMouse("mousedown", startX, startY, 4, 1);
       await waitRaf();
 
+      window.__startProbe();
       st.measuring = true;
       const t0 = performance.now();
       const rafTimestamps = [];
@@ -417,12 +480,15 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         curX = Math.round(samples[samples.length - 1].x);
         curY = Math.round(samples[samples.length - 1].y);
 
-        if (st.pendingInputAt === null) {
-          st.pendingInputAt = performance.now();
-        }
+        st.inputs.push(performance.now());
         dispatchCoalescedPointerMove(samples, 4);
         dispatchMouse("mousemove", curX, curY, 4, 1);
 
+        if (paced) {
+          const remaining = t0 + ((f + 1) * 1000) / 120 - performance.now();
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, remaining)));
+          continue;
+        }
         // Also simulate mid-frame high-rate mouse polling wakeup (4ms later)
         await new Promise((r) => setTimeout(r, 4));
         const midX = curX + dir;
@@ -439,6 +505,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       await waitRaf();
       const totalElapsedMs = performance.now() - t0;
       st.measuring = false;
+      window.__finishProbe();
 
       dispatchMouse("mouseup", curX, curY, 0, 1);
       canvas.dispatchEvent(
@@ -469,6 +536,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         dispatchedFrames: frames,
         totalElapsedMs: Number(totalElapsedMs.toFixed(2)),
         presentedFrames: st.presents.length,
+        uploadedMegapixels: Number((st.updated / 1e6).toFixed(2)),
         pixelShifts: st.pixelShifts,
         effectivePresentedFps: Number(((st.pixelShifts * 1000) / totalElapsedMs).toFixed(2)),
         dispatchTimes,
@@ -477,26 +545,52 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         inputLatencies: st.inputLatencies,
       };
     },
-    { frames, coalescedPerFrame, stepX, stepY }
+    {
+      frames: process.env.PAN_120HZ === "1" && frames === 60 ? 120 : frames,
+      coalescedPerFrame,
+      stepX,
+      stepY,
+      paced: process.env.PAN_120HZ === "1",
+    }
   );
 }
 
-async function runPerformanceBenchmarks(browser, baseUrl) {
+async function runPerformanceBenchmarks(browser, baseUrl, authority) {
   const context = await browser.newContext({
-    viewport: { width: 1280, height: 800 },
-    deviceScaleFactor: 1,
+    viewport: process.env.PAN_5K ? { width: 2502, height: 1321 } : { width: 1280, height: 800 },
+    deviceScaleFactor: process.env.PAN_5K ? 2 : 1,
   });
   await context.addInitScript(webglProbeInitScript);
   const page = await context.newPage();
 
   try {
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => window.__opened === true, null, { timeout: 30000 });
+    if (authority) {
+      await page.waitForLoadState("load");
+      await authority.attach(page);
+      await page.waitForFunction(async () => {
+        try {
+          await window.__op({ action: "list-layers" });
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    } else await page.waitForFunction(() => window.__opened === true, null, { timeout: 30000 });
     await page.waitForTimeout(400);
 
     const frame = page.frames().find((f) => f.url().includes("/besprited.html"));
     assert.ok(frame, "Found besprited iframe");
     const canvas = frame.locator("#canvas");
+    const renderer = await frame.evaluate(() => {
+      const canvas = document.querySelector("canvas");
+      const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+      const info = gl.getExtension("WEBGL_debug_renderer_info");
+      return gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    });
+    console.log("Renderer", renderer);
+    if (process.env.BENCH_GL === "vulkan") assert.doesNotMatch(renderer, /swiftshader|llvmpipe/i);
+    const refresh = display ? await require("./shared_benchmark.cjs").measureDisplay(page) : null;
     await canvas.focus();
 
     // Ensure 100% zoom (1x) and centered sprite
@@ -508,6 +602,53 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
     await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 3, stepY: 2 });
     await page.waitForTimeout(260);
 
+    const verifyPan = async () => {
+      if (!process.env.PAN_VERIFY) return;
+      await page.waitForTimeout(350);
+      const sample = () =>
+        frame.evaluate(() => {
+          const canvas = document.querySelector("#canvas");
+          const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+          const w = Math.floor(gl.drawingBufferWidth * 0.6),
+            h = Math.floor(gl.drawingBufferHeight * 0.4);
+          const bytes = new Uint8Array(w * h * 4);
+          gl.readPixels(
+            Math.floor(gl.drawingBufferWidth * 0.2),
+            Math.floor(gl.drawingBufferHeight * 0.4),
+            w,
+            h,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            bytes
+          );
+          return crypto.subtle.digest("SHA-256", bytes).then((hash) => Array.from(new Uint8Array(hash)).join("-"));
+        });
+      const capture = () =>
+        page.evaluate(async () => {
+          const execute = window.__op || window.__runOperation;
+          const { bytes } = await execute({ action: "capture" });
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+          const w = Math.floor(bitmap.width * 0.6);
+          const h = Math.floor(bitmap.height * 0.4);
+          const ctx = new OffscreenCanvas(w, h).getContext("2d");
+          ctx.drawImage(bitmap, -Math.floor(bitmap.width * 0.2), -Math.floor(bitmap.height * 0.2));
+          bitmap.close();
+          const hash = await crypto.subtle.digest("SHA-256", ctx.getImageData(0, 0, w, h).data);
+          return Array.from(new Uint8Array(hash)).join("-");
+        });
+      const before = await sample();
+      const beforeCapture = await capture();
+      await page.evaluate(async () => {
+        const execute = window.__op || window.__runOperation;
+        const tree = await execute({ action: "list-layers" });
+        await execute({ action: "set-layer-visibility", layer: tree.data.activeLayerIndex, select: true });
+      });
+      await page.waitForTimeout(350);
+      assert.equal(await sample(), before, "Panned viewport differs from full repaint");
+      assert.equal(await capture(), beforeCapture, "Incremental PNG differs from full repaint");
+    };
+    await verifyPan();
+
     // 1. Pan at 1x (100%)
     const pan1xRaw = await runPanSequence(frame, {
       frames: 60,
@@ -516,6 +657,7 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
       stepY: 3,
     });
 
+    await verifyPan();
     // Enable Pixel Grid (Alt+Shift+G) and zoom to 400% (key '3')
     await page.waitForTimeout(260);
     await canvas.focus();
@@ -532,6 +674,7 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
       stepY: 4,
     });
 
+    await verifyPan();
     // Zoom to 800% (key '4') with Pixel Grid enabled
     await page.waitForTimeout(260);
     await canvas.focus();
@@ -547,6 +690,7 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
       stepY: 5,
     });
 
+    await verifyPan();
     // 4. Pan at 4x concurrently with live MCP paint + capture operations
     await page.waitForTimeout(260);
     await canvas.focus();
@@ -554,12 +698,16 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
     await page.keyboard.press("Shift+C");
     await page.waitForTimeout(260);
 
-    const mcpTrafficPromise = page.evaluate(async () => {
+    const mcpTrafficPromise = (async () => {
+      const execute = (body) =>
+        authority ? authority.execute(body) : page.evaluate((op) => window.__runOperation(op), body);
       const mcpLatencies = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
-        await window.__runOperation({
+        await execute({
           action: "paint",
+          layer: 0,
+          frame: 0,
           pixels: [
             { x: 600 + i * 3, y: 340 + i * 2, rgba: [250, 80, 220, 255] },
             { x: 601 + i * 3, y: 340 + i * 2, rgba: [250, 80, 220, 255] },
@@ -568,20 +716,31 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
         mcpLatencies.push(performance.now() - t0);
         await new Promise((r) => setTimeout(r, 35));
         const t1 = performance.now();
-        await window.__runOperation({ action: "capture" });
+        await execute({ action: "capture" });
         mcpLatencies.push(performance.now() - t1);
         await new Promise((r) => setTimeout(r, 35));
       }
       return mcpLatencies;
-    });
+    })();
 
     const [panDuringMcpRaw, mcpLatencies] = await Promise.all([
       runPanSequence(frame, { frames: 60, coalescedPerFrame: 6, stepX: 8, stepY: 5 }),
       mcpTrafficPromise,
     ]);
 
+    if (authority) {
+      await page.waitForFunction(() => window.failures.length || session.editor.getRevision() === 4, null, {
+        timeout: 12000,
+      });
+      assert.deepEqual(await page.evaluate(() => window.failures), []);
+    }
+    await verifyPan();
+    for (const phase of [pan1xRaw, pan4xRaw, pan8xRaw, panDuringMcpRaw]) {
+      assert.ok(phase.inputLatencies.length, "No changed pan draw observed");
+    }
     const summarize = (raw) => ({
       dispatchedFrames: raw.dispatchedFrames,
+      uploadedMegapixels: raw.uploadedMegapixels,
       presentedFrames: raw.presentedFrames,
       pixelShifts: raw.pixelShifts,
       totalElapsedMs: raw.totalElapsedMs,
@@ -590,9 +749,20 @@ async function runPerformanceBenchmarks(browser, baseUrl) {
       presentFrameTimeMs: stats(raw.presentDeltas),
       rafIntervalMs: stats(raw.rafDeltas),
       inputToPresentLatencyMs: stats(raw.inputLatencies),
+      missedPct120Hz:
+        process.env.PAN_120HZ === "1"
+          ? Number(
+              (
+                100 *
+                (1 - raw.inputLatencies.filter((t) => t <= 1000 / 120).length / raw.dispatchedFrames)
+              ).toFixed(2)
+            )
+          : undefined,
     });
 
     return {
+      renderer,
+      refresh,
       pan1x: summarize(pan1xRaw),
       pan4xGrid: summarize(pan4xRaw),
       pan8xGrid: summarize(pan8xRaw),
@@ -664,6 +834,11 @@ async function runCrispnessAudit(browser, baseUrl) {
         };
       });
 
+      assert.equal(metrics.canvasWidth, metrics.drawingBufferWidth);
+      assert.equal(metrics.canvasHeight, metrics.drawingBufferHeight);
+      assert.ok(metrics.fractionalResidualX < 0.5 && metrics.fractionalResidualY < 0.5, key);
+      assert.equal(metrics.imageRendering, "pixelated");
+
       const dprTag = key.replace(/\./g, "_");
       const shotBuf = await canvas.screenshot({ timeout: 10000 });
       const shotPath = path.join(outDir, `ui_8x_grid_${dprTag}.png`);
@@ -708,7 +883,7 @@ async function runCrispnessAudit(browser, baseUrl) {
 async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "besprited-pan-bench-"));
-  let serverInfo;
+  let serverInfo, authority;
   let browser;
   try {
     console.log(`[bench:${label}] Generating 16-layer 1280x720 fixture in ${tmpDir}...`);
@@ -716,20 +891,34 @@ async function main() {
     console.log(`[bench:${label}] Fixture size: ${fixtureBytes.length} bytes; serving ${webDir}`);
 
     serverInfo = await startServer(fixtureBytes);
+    const hardware = process.env.BENCH_GL === "vulkan";
     browser = await chromium.launch({
       executablePath: chromeExecutable,
-      headless: true,
+      headless: !hardware && !display,
       args: [
         "--use-gl=angle",
-        "--use-angle=swiftshader",
+        ...(hardware
+          ? ["--use-angle=vulkan", "--enable-features=Vulkan", "--enable-gpu-rasterization"]
+          : ["--use-angle=swiftshader"]),
         "--enable-webgl",
+        ...(process.env.PAN_5K
+          ? [
+              "--disable-dev-shm-usage",
+              ...(display ? [] : ["--disable-frame-rate-limit", "--disable-gpu-vsync"]),
+              "--disable-renderer-backgrounding",
+            ]
+          : []),
         "--ignore-gpu-blocklist",
         "--no-sandbox",
       ],
     });
 
     console.log(`[bench:${label}] Running panning performance & input-latency benchmarks...`);
-    const performance = await runPerformanceBenchmarks(browser, serverInfo.baseUrl);
+    if (process.env.BENCH_SHARED === "1") {
+      assert.ok(perfOnly, "Use --perf-only with BENCH_SHARED");
+      authority = await require("./shared_benchmark.cjs").start(tmpDir, fixtureBytes, serverInfo.baseUrl);
+    }
+    const performance = await runPerformanceBenchmarks(browser, serverInfo.baseUrl, authority);
 
     let crispness = {};
     if (!perfOnly) {
@@ -739,6 +928,11 @@ async function main() {
 
     const report = {
       label,
+      transport: authority ? "network" : "in-process",
+      hardwareRequested: hardware,
+      hiDpi: !!process.env.PAN_5K,
+      verifiedRepaint: !!process.env.PAN_VERIFY,
+      targetRefreshHz: process.env.PAN_120HZ === "1" ? 120 : undefined,
       webDir,
       timestamp: new Date().toISOString(),
       document: { width: 1280, height: 720, layers: 16, bytes: fixtureBytes.length },
@@ -750,6 +944,7 @@ async function main() {
     fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));
   } finally {
+    await authority?.close();
     if (browser) await browser.close();
     if (serverInfo) serverInfo.server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

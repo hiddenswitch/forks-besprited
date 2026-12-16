@@ -1,0 +1,102 @@
+// Copyright (C) 2026 Veritaware
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Start an isolated authority for a benchmark. Never accept a deployed URL or credentials.
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { createHash, randomBytes } = require("node:crypto");
+
+exports.start = async function (dir, source, origin) {
+  const mcp = path.resolve(process.env.BESPRITED_MCP_DIR, "dist");
+  const { createDocumentBackend } = require(mcp);
+  const bridge = fs.readFileSync(path.join(mcp, "browser.js"), "utf8");
+  const board = path.join(dir, "workload.aseprite");
+  fs.writeFileSync(board, source);
+  const port = Number(process.env.TEST_DOCUMENT_PORT || 28796);
+  const config = { documents: { board }, origins: [origin], principals: {} };
+  const endpoint = (name) => {
+    const token = randomBytes(32).toString("hex");
+    config.principals[createHash("sha256").update(token).digest("hex")] = {
+      name,
+      access: { board: ["read", "edit", "export"] },
+    };
+    return { token, document: "board", url: "ws://127.0.0.1:" + port };
+  };
+  const editor = endpoint("editor"),
+    agent = endpoint("agent");
+  const cfg = path.join(dir, "private.json");
+  fs.writeFileSync(cfg, JSON.stringify(config), { mode: 0o600 });
+  const proc = spawn(
+    "python3",
+    [
+      "-B",
+      path.resolve(__dirname, "../../server/documents.py"),
+      process.env.DOCUMENT_WORKER,
+      cfg,
+      path.join(dir, "state"),
+      "--port",
+      String(port),
+    ],
+    { stdio: "inherit" },
+  );
+  let backend;
+  try {
+    for (let i = 0; i < 50; i++) {
+      try {
+        backend = await createDocumentBackend(agent);
+        break;
+      } catch (e) {
+        if (proc.exitCode !== null || i === 49) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    return {
+      async attach(page) {
+        await page.addScriptTag({ content: "var exports={};\n" + bridge });
+        await page.evaluate(async (endpoint) => {
+          window.failures = [];
+          const session = (window.session = await exports.connectDocumentIframe(
+            document.querySelector("iframe"),
+            {
+              transport: "network",
+              endpoint,
+              onError: (error) => window.failures.push(error.message),
+            },
+          ));
+          window.__op = (body) => session.editor.executeOperation(body);
+          window.__ready = true;
+        }, editor);
+      },
+      async execute(action) {
+        return backend.executeOperation(action);
+      },
+      async close() {
+        await backend.close();
+        proc.kill();
+      },
+    };
+  } catch (e) {
+    proc.kill();
+    throw e;
+  }
+};
+
+// Measure browser scheduling separately from actual changes to the canvas.
+exports.measureDisplay = async function (page) {
+  return page.evaluate(async () => {
+    const next = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    let last = await next();
+    const intervals = [];
+    for (let i = 0; i < 120; i++) {
+      const now = await next();
+      intervals.push(now - last);
+      last = now;
+    }
+    intervals.sort((a, b) => a - b);
+    return {
+      medianRafHz: Number((1000 / intervals[60]).toFixed(2)),
+      p95IntervalMs: Number(intervals[113].toFixed(2)),
+    };
+  });
+};
