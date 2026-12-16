@@ -100,3 +100,15 @@ exports.measureDisplay = async function (page) {
     };
   });
 };
+
+// A display mode change can invalidate a paced trial even if its input timer
+// kept dispatching 120 samples per second. Retain both readings for diagnosis.
+exports.checkRefresh = async function (page, start) {
+  if (!start) return null;
+  const end = await exports.measureDisplay(page);
+  const supports120Hz = [start, end].every(({ medianRafHz }) => medianRafHz >= 119);
+  if (!supports120Hz) {
+    console.warn("Display below 120 Hz target. Exclude this trial from 120 Hz results.", { start, end });
+  }
+  return { ...start, end, supports120Hz };
+};

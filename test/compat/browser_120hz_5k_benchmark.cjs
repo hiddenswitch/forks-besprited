@@ -653,7 +653,7 @@ if (!${shared}) iframe.onload = () => {
       targetRefreshHz: 120,
       frameBudgetMs: Number(FRAME_BUDGET_120HZ_MS.toFixed(2)),
       canvasMetrics,
-      refresh,
+      refresh: await require("./shared_benchmark.cjs").checkRefresh(page, refresh),
       glRenderer: cursorIdle.glRenderer || inkIdle.glRenderer,
       transport: shared ? "network" : "in-process",
       diskSavesCompleted: shared ? undefined : diskSavesCompleted,

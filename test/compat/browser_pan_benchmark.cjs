@@ -816,7 +816,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
 
     return {
       renderer,
-      refresh,
+      refresh: await require("./shared_benchmark.cjs").checkRefresh(page, refresh),
       pan1x: summarize(pan1xRaw),
       pan4xGrid: summarize(pan4xRaw),
       pan8xGrid: summarize(pan8xRaw),
