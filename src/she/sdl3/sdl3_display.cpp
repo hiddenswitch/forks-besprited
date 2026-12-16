@@ -23,6 +23,7 @@
 #include <SDL3/SDL.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <cstring>
 #endif
 
 #include <cstdint>
@@ -477,7 +478,15 @@ void SDL3Display::setTitleBar(const std::string& title)
     return;
   m_title = title;
 #ifdef __EMSCRIPTEN__
-  MAIN_THREAD_ASYNC_EM_ASM({ document.title = UTF8ToString($0); }, title.c_str());
+  // The caller's string can be gone before the browser handles the update.
+  if (auto* copy = ::strdup(title.c_str()))
+    MAIN_THREAD_ASYNC_EM_ASM(
+        {
+          const text = UTF8ToString($0);
+          _free($0);
+          document.title = text;
+        },
+        copy);
 #else
   SDL_SetWindowTitle(m_window, title.c_str());
 #endif

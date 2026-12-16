@@ -23,6 +23,10 @@
         onRuntimeInitialized() { status.textContent = ''; },
         onAbort() { status.textContent = 'The editor could not start. Reopen it to retry.'; }
       };
+      // Mobile Safari can trap in the WASM worker when the shared heap
+      // grows during startup. Reserve space for the editor and project.
+      if (navigator.vendor === 'Apple Computer, Inc.' && navigator.maxTouchPoints > 0)
+        Module.INITIAL_MEMORY = 128 * 1024 * 1024;
       canvas.addEventListener('pointerdown', () => canvas.focus());
       canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
       window.addEventListener('contextmenu', event => event.preventDefault(), {capture: true});
