@@ -1,0 +1,144 @@
+"""Check indexed preview, mixed paint, replay, undo and export."""
+
+import asyncio
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from documents import Document
+
+
+async def check(worker):
+    with tempfile.TemporaryDirectory() as root:
+        root = Path(root)
+        file = root / "indexed.aseprite"
+        await asyncio.to_thread(
+            subprocess.run,
+            [
+                os.environ.get("ASEPRITE", "aseprite"),
+                "-b",
+                "--script-param",
+                f"dest={file}",
+                "--script",
+                Path(__file__).with_name("indexed.lua"),
+            ],
+            check=True,
+            timeout=10,
+        )
+        doc = Document(worker, file, root / "state")
+        await doc.start()
+        counter = 0
+
+        async def call(action="paint", user="a", **kwargs):
+            nonlocal counter
+            counter += 1
+            r = {
+                "id": str(counter),
+                "generation": doc.generation,
+                "base": len(doc.history),
+                "action": action,
+                **kwargs,
+            }
+            return await doc.request(user, ["read", "edit", "export"], r)
+
+        async def reject(msg, *args, **kwargs):
+            try:
+                await call(*args, **kwargs)
+            except ValueError as err:
+                assert msg in str(err), err
+                return
+            raise AssertionError("Accepted conflicting edit")
+
+        async def slots():
+            result = await call(
+                "inspect",
+                query={"mode": "probe-points", "points": [[x, 0] for x in range(5)]},
+            )
+            return [
+                next((c["paletteIndex"] for c in p["contributions"]), 42)
+                for p in result["data"]["points"]
+            ]
+
+        try:
+            assert doc.meta["transparentIndex"] == 42
+            original = [9, 42, 42, 3, 42]
+            assert await slots() == original
+            query = {"mode": "composite", "x": 0, "y": 0, "width": 5, "height": 1}
+            pts = [
+                {"x": 0, "y": 0, "paletteIndex": 42},
+                {"x": 1, "y": 0, "paletteIndex": 9},
+                {"x": 2, "y": 0, "rgba": [15, 25, 35, 85]},
+                {"x": 3, "y": 0, "rgba": [0, 0, 0, 0]},
+                {"x": 4, "y": 0, "rgba": [10, 20, 30, 255]},
+            ]
+            preview = await call(
+                "inspect", query=dict(query, patchBatches=[{"layer": 0, "pixels": pts}])
+            )
+            inherited = await call(
+                "inspect",
+                query=dict(
+                    query,
+                    paletteIndex=42,
+                    patchBatches=[
+                        {"layer": 0, "pixels": [{"x": 0, "y": 0}]},
+                        {
+                            "layer": 0,
+                            "paletteIndex": 9,
+                            "pixels": [{"x": 1, "y": 0}, *pts[2:]],
+                        },
+                    ],
+                ),
+            )
+            assert inherited["rawBase64"] == preview["rawBase64"]
+            assert await slots() == original
+            await reject(
+                "palette",
+                "inspect",
+                query=dict(
+                    query,
+                    patchBatches=[
+                        {"layer": 0, "pixels": [{"x": 0, "y": 0, "paletteIndex": 100}]}
+                    ],
+                ),
+            )
+            mixed = [
+                [
+                    0,
+                    p["x"],
+                    0,
+                    {"paletteIndex": p["paletteIndex"]}
+                    if "paletteIndex" in p
+                    else int.from_bytes(bytes(p["rgba"]), "little"),
+                ]
+                for p in pts
+            ]
+            for bad in ({"paletteIndex": 100}, 0xFF23190F):
+                await reject("palette", frame=0, pixels=[mixed[0], [0, 1, 0, bad]])
+                await doc.start()
+                assert await slots() == original and not doc.history
+            await call(frame=0, pixels=mixed, expectedRevision=0)
+            await reject("Stale revision", frame=0, pixels=mixed, expectedRevision=0)
+            painted = [42, 9, 7, 42, 3]
+            assert await slots() == painted
+            assert (await call("inspect", query=query))["rawBase64"] == preview[
+                "rawBase64"
+            ]
+            await doc.start()
+            assert await slots() == painted
+            await call("undo")
+            assert await slots() == original
+            await call("redo")
+            assert await slots() == painted
+            await call("save")
+            await doc.close()
+            doc = Document(worker, file, root / "reopened")
+            await doc.start()
+            assert await slots() == painted
+        finally:
+            await doc.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(check(sys.argv[1]))

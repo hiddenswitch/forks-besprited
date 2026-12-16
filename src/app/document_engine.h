@@ -26,7 +26,10 @@ struct PaintPixel
 {
   int x, y;
   doc::color_t color;
+  bool paletteIndex = false;
 };
+doc::color_t resolvePaintColor(const doc::Sprite*, const doc::Layer*, int frame, const PaintPixel&,
+                               bool native = false);
 struct PaintBatchSpec
 {
   int layerIndex = -1;

@@ -295,17 +295,32 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     encodeAndSend();
   };
 
-  function encodePaintBatch(batch, integer) {
+  function paintColor(point, fallback, integer) {
+    const {rgba, paletteIndex} = point;
+    if (paletteIndex !== undefined) {
+      if (rgba !== undefined || !integer(paletteIndex,0,255)) throw new Error('Invalid or ambiguous paletteIndex');
+      return [paletteIndex,1];
+    }
+    if (rgba === undefined) return fallback;
+    if (!Array.isArray(rgba) || rgba.length !== 4 || !rgba.every(n => integer(n,0,255)))
+      throw new Error('Invalid RGBA pixel');
+    return [(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0,0];
+  }
+
+  function encodePaintBatch(batch, integer, fallback) {
     const layer = batch.layer ?? -1;
     if (!integer(layer, -1, 65535)) throw new Error('Invalid frame or layer');
     const layerPath = batch.layerPath === undefined ? '' : String(batch.layerPath);
     if (layerPath.length > 1024 || /[\r\n]/.test(layerPath)) throw new Error('Invalid layerPath');
     const points = batch.pixels;
     if (!Array.isArray(points) || !points.length || points.length > 16384) throw new Error('Invalid pixel batch');
-    const lines = points.map(({x,y,rgba}) => {
-      if (!integer(x,0,65535) || !integer(y,0,65535) || !Array.isArray(rgba) || rgba.length !== 4 ||
-          !rgba.every(n => integer(n,0,255))) throw new Error('Invalid RGBA pixel');
-      return [x,y,(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0].join(' ');
+    const shared = paintColor(batch, fallback, integer);
+    const lines = points.map(point => {
+      const [x,y] = Array.isArray(point) ? point : [point.x,point.y];
+      const color = paintColor(point, shared, integer);
+      if (!integer(x,0,65535) || !integer(y,0,65535) || !color || (Array.isArray(point) && point.length !== 2))
+        throw new Error('Invalid pixel');
+      return [x,y,...color].join(' ');
     });
     return { header: layer + ' ' + lines.length, layerPath, lines };
   }
@@ -364,10 +379,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
             ? data.batches
             : [{ layer: data.layer, layerPath: data.layerPath, pixels: data.pixels }];
           if (rawBatches.length > 64) throw new Error('Too many paint batches');
-          const outLines = ['V2 ' + frame + ' ' + rawBatches.length];
+          const fallback = paintColor(data, undefined, integer);
+          const outLines = ['V4 ' + frame + ' ' + rawBatches.length];
           let totalPixels = 0;
           for (const b of rawBatches) {
-            const enc = encodePaintBatch(b, integer);
+            const enc = encodePaintBatch(b, integer, fallback);
             totalPixels += enc.lines.length;
             if (totalPixels > 32768) throw new Error('Total pixels in transaction exceeds 32768');
             outLines.push(enc.header, enc.layerPath, ...enc.lines);

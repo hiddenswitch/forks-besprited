@@ -7,6 +7,7 @@
 // published by the Free Software Foundation.
 
 #include "app/document_engine.h"
+#include <optional>
 #include "doc/blend_internals.h"
 #include "doc/blend_mode.h"
 #include "doc/cel.h"
@@ -142,7 +143,8 @@ WorkshopVisibilityTable buildWorkshopVisibilityTable(const doc::Sprite* sprite, 
 }
 
 doc::color_t sampleImageAsRgba(const doc::Palette* pal, const std::vector<doc::color_t>* palEntries,
-                               const doc::Image* img, int celX, int celY, int spriteX, int spriteY)
+                               const doc::Image* img, int celX, int celY, int spriteX, int spriteY,
+                               bool background = false)
 {
   if (!img)
     return 0;
@@ -161,7 +163,7 @@ doc::color_t sampleImageAsRgba(const doc::Palette* pal, const std::vector<doc::c
     return doc::rgba(v, v, v, doc::graya_geta(raw));
   }
   case doc::IMAGE_INDEXED:
-    if (raw == img->maskColor())
+    if (!background && raw == img->maskColor())
       return 0;
     if (palEntries && size_t(raw) < palEntries->size())
       return (*palEntries)[size_t(raw)];
@@ -176,7 +178,8 @@ doc::color_t sampleCelAsRgba(const doc::Sprite* /*sprite*/, const doc::Palette* 
 {
   if (!cel || !cel->image())
     return 0;
-  return sampleImageAsRgba(pal, nullptr, cel->image(), cel->x(), cel->y(), spriteX, spriteY);
+  return sampleImageAsRgba(pal, nullptr, cel->image(), cel->x(), cel->y(), spriteX, spriteY,
+                           cel->layer()->isBackground());
 }
 
 using LayerPatchMap = std::unordered_map<const doc::Layer*, std::unordered_map<uint64_t, doc::color_t>>;
@@ -422,6 +425,29 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
       LayerPatchMap patches;
       if (q.contains("patchBatches") && q["patchBatches"].isArray())
       {
+        auto integer = [](auto& v, int limit)
+        {
+          if (!v.isNumber() || !(v.number() >= 0 && v.number() < limit) || int(v.number()) != v.number())
+            throw std::runtime_error("Invalid preview coordinate or color");
+          return int(v.number());
+        };
+        auto parseColor = [&](JSON::Object& obj, std::optional<PaintPixel> fallback) -> std::optional<PaintPixel>
+        {
+          if (obj.contains("paletteIndex"))
+          {
+            if (obj.contains("rgba"))
+              throw std::runtime_error("Specify either rgba or paletteIndex");
+            return PaintPixel{0, 0, doc::color_t(integer(obj["paletteIndex"], 256)), true};
+          }
+          if (!obj.contains("rgba"))
+            return fallback;
+          auto& c = obj["rgba"].array();
+          if (c.size() != 4)
+            throw std::runtime_error("Invalid preview RGBA");
+          return PaintPixel{0, 0,
+                            doc::rgba(integer(c[0], 256), integer(c[1], 256), integer(c[2], 256), integer(c[3], 256))};
+        };
+        const auto sharedColor = parseColor(q, std::nullopt);
         for (auto& bval : q["patchBatches"].array())
         {
           if (!bval.isObject())
@@ -433,19 +459,22 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
             throw std::runtime_error("Preview patch target must be an existing image layer.");
           if (!bobj.contains("pixels") || !bobj["pixels"].isArray())
             continue;
+          const auto batchColor = parseColor(bobj, sharedColor);
           auto& pmap = patches[target];
           for (auto& pval : bobj["pixels"].array())
           {
             if (!pval.isObject())
-              continue;
+              throw std::runtime_error("Invalid preview pixel");
             auto& pobj = pval.object();
-            const int px = static_cast<int>(pobj["x"]);
-            const int py = static_cast<int>(pobj["y"]);
-            auto& c = pobj["rgba"].array();
-            if (c.size() != 4)
-              continue;
-            pmap[packCoordKey(px, py)] = doc::rgba(static_cast<int>(c[0]), static_cast<int>(c[1]),
-                                                   static_cast<int>(c[2]), static_cast<int>(c[3]));
+            const int px = integer(pobj["x"], sprite->width());
+            const int py = integer(pobj["y"], sprite->height());
+            const auto pixel = parseColor(pobj, batchColor);
+            if (!pixel)
+              throw std::runtime_error("Missing preview color");
+            auto value = resolvePaintColor(sprite, target, frame, *pixel);
+            if (sprite->pixelFormat() == doc::IMAGE_INDEXED)
+              value = !target->isBackground() && value == sprite->transparentColor() ? 0 : pal->getEntry(value);
+            pmap[packCoordKey(px, py)] = value;
           }
         }
       }
@@ -553,7 +582,10 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
           firstHit = false;
           const auto* il = static_cast<const doc::LayerImage*>(l);
           const auto pit = palLookup.find(raw);
-          const int pidx = (pit != palLookup.end()) ? pit->second : -2;
+          const int pidx = cel->image()->pixelFormat() == doc::IMAGE_INDEXED
+                               ? int(cel->image()->getPixel(px - cel->x(), py - cel->y()))
+                           : (pit != palLookup.end()) ? pit->second
+                                                      : -2;
           os << "{"
              << "\"index\":" << li << ","
              << "\"name\":\"" << escapeWorkshopJsonString(l->name()) << "\","

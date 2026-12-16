@@ -143,11 +143,11 @@ PaintRequest readPaintRequest(std::istream& input)
   };
 
   nativePixels = firstToken == "V3";
-  if (nativePixels || firstToken == "V2")
+  if (nativePixels || firstToken == "V2" || firstToken == "V4")
   {
     int batchCount = 0;
     if (!(input >> frame >> batchCount) || batchCount < 1 || batchCount > 64)
-      throw std::runtime_error("Invalid V2 paint transaction header.");
+      throw std::runtime_error("Invalid paint transaction header.");
     int totalPixels = 0;
     batches.reserve(batchCount);
     for (int b = 0; b < batchCount; ++b)
@@ -168,6 +168,13 @@ PaintRequest readPaintRequest(std::istream& input)
       {
         if (!(input >> spec.pixels[i].x >> spec.pixels[i].y >> spec.pixels[i].color))
           throw std::runtime_error("Malformed pixel entry.");
+        if (firstToken == "V4")
+        {
+          int kind;
+          if (!(input >> kind) || (kind != 0 && kind != 1))
+            throw std::runtime_error("Invalid pixel color kind");
+          spec.pixels[i].paletteIndex = kind == 1;
+        }
       }
       batches.push_back(std::move(spec));
     }
@@ -358,6 +365,33 @@ std::string DocumentEngine::structure(std::istream& input, bool journaled, int* 
   return out.str();
 }
 
+doc::color_t resolvePaintColor(const doc::Sprite* sprite, const doc::Layer* layer, int frame, const PaintPixel& pixel,
+                               bool native)
+{
+  const auto c = pixel.color;
+  if (sprite->pixelFormat() != doc::IMAGE_INDEXED)
+  {
+    if (pixel.paletteIndex || sprite->pixelFormat() != doc::IMAGE_RGB)
+      throw std::runtime_error("paletteIndex requires an indexed sprite; RGBA requires RGB or indexed.");
+    return c;
+  }
+  const auto* pal = sprite->palette(frame);
+  const int mask = layer->isBackground() ? -1 : sprite->transparentColor();
+  if (native || pixel.paletteIndex)
+  {
+    if (c > 255 || int(c) >= pal->size())
+      throw std::runtime_error("Index outside document palette");
+    return c;
+  }
+  const int index =
+      doc::rgba_geta(c) == 0 && mask >= 0
+          ? mask
+          : pal->findExactMatch(doc::rgba_getr(c), doc::rgba_getg(c), doc::rgba_getb(c), doc::rgba_geta(c), mask);
+  if (index < 0 || index >= pal->size() || index > 255)
+    throw std::runtime_error("Color outside document palette; supply exact RGBA or paletteIndex");
+  return index;
+}
+
 PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore, render::Render* viewport)
 {
   auto* ctx = &m_ctx;
@@ -403,21 +437,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     {
       if (p.x < 0 || p.y < 0 || p.x >= sprite->width() || p.y >= sprite->height())
         throw std::runtime_error("A pixel is outside the sprite.");
-      if (indexed)
-      {
-        auto* pal = sprite->palette(frame);
-        const auto c = p.color;
-        const int mask = layer->isBackground() ? -1 : sprite->transparentColor();
-        const int index = request.nativePixels
-                              ? int(c)
-                              : (doc::rgba_geta(c) == 0 && mask >= 0
-                                     ? mask
-                                     : pal->findExactMatch(doc::rgba_getr(c), doc::rgba_getg(c), doc::rgba_getb(c),
-                                                           doc::rgba_geta(c), mask));
-        if (index < 0 || index >= pal->size() || index > 255)
-          throw std::runtime_error("Color outside document palette");
-        p.color = index;
-      }
+      p.color = resolvePaintColor(sprite, layer, frame, p, request.nativePixels);
       reg |= gfx::Region(gfx::Rect(p.x, p.y, 1, 1));
     }
     totalRegion |= reg;
@@ -508,6 +528,8 @@ std::string DocumentEngine::layers(const doc::Sprite* sprite, const doc::Layer* 
      << "\"activeFrame\":" << int(activeFrame) << ","
      << "\"activeLayerIndex\":" << activeLayerIdx << ","
      << "\"activeLayerPath\":\"" << escapeWorkshopJsonString(activeLayerPath) << "\","
+     << "\"transparentIndex\":" << (sprite->pixelFormat() == doc::IMAGE_INDEXED ? int(sprite->transparentColor()) : -1)
+     << ","
      << "\"indexed\":" << (sprite->pixelFormat() == doc::IMAGE_INDEXED ? "true" : "false") << ","
      << "\"layerCount\":" << layers.size() << ","
      << "\"layers\":[";

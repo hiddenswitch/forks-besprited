@@ -128,7 +128,7 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     },
   });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
-  assert.equal(e.files.get("/tmp/workshop-paint").split("\n")[0], "V2 0 1");
+  assert.equal(e.files.get("/tmp/workshop-paint").split("\n")[0], "V4 0 1");
   assert.equal(
     e.files.get("/tmp/workshop-paint").split("\n")[2],
     "Interior outlines/In - Board"
@@ -136,6 +136,20 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
   e.Module.workshopFrame(0, 2, 2, 1);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(e.events.pop().id, "op-paint");
+
+  e.port.onmessage({ data: {
+    type: "editor-operation", id: "mixed", action: "paint", frame: 0, paletteIndex: 42,
+    batches: [
+      { layer: 0, pixels: [[0,0], {x:1,y:0,rgba:[1,2,3,0]}] },
+      { layer: 1, paletteIndex: 0, pixels: [[2,0], {x:3,y:0,paletteIndex:9}] },
+    ],
+  } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  assert.equal(e.files.get("/tmp/workshop-paint"),
+    "V4 0 2\n0 2\n\n0 0 42 1\n1 0 197121 0\n1 2\n\n2 0 0 1\n3 0 9 1");
+  e.Module.workshopFrame(0, 2, 2, 1);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(e.events.pop().id, "mixed");
 
   e.port.onmessage({
     data: {

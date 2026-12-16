@@ -27,6 +27,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def structure_digest(meta):
+    # Preserve journal verification for documents created before indexed paint.
+    topology = {k: v for k, v in meta.items() if k != "transparentIndex"}
+    return digest(json.dumps(topology, sort_keys=True).encode())
+
+
 def png(width, height, rgba):
     def chunk(name, data):
         return (
@@ -50,8 +56,12 @@ def png(width, height, rgba):
 
 def encode(edit):
     groups = defaultdict(list)
+    mixed = any(isinstance(p[3], dict) for p in edit["pixels"])
     for layer, x, y, color in edit["pixels"]:
-        groups[layer].append(f"{x} {y} {color}")
+        slot = isinstance(color, dict)
+        value = color["paletteIndex"] if slot else color
+        suffix = f" {int(slot)}" if mixed else ""
+        groups[layer].append(f"{x} {y} {value}{suffix}")
     batches = []
     for layer, points in groups.items():
         for i in range(0, len(points), 16384):
@@ -59,7 +69,7 @@ def encode(edit):
             batches.append("\n".join([f"{layer} {len(part)}", "", *part]))
     if not 1 <= len(batches) <= 64:
         raise ValueError("Too many batches")
-    version = "V3" if edit["native"] else "V2"
+    version = "V3" if edit["native"] else "V4" if mixed else "V2"
     return "\n".join([f"{version} {edit['frame']} {len(batches)}", *batches])
 
 
@@ -183,7 +193,7 @@ class NativeWorker:
                 self.layer_ids = e["afterLayers"]
                 self.frame_ids = e["afterFrames"]
                 self.index_links()
-                actual = digest(json.dumps(self.meta, sort_keys=True).encode())
+                actual = structure_digest(self.meta)
             else:
                 actual = await self.rpc("paint " + encode(e).replace("\n", "|"))
             if actual != e["before"]:
@@ -355,7 +365,7 @@ class Document(NativeWorker):
         self.meta = meta
         self.index_links()
         self.structure_revision = event["revision"]
-        return digest(json.dumps(meta, sort_keys=True).encode())
+        return structure_digest(meta)
 
     async def apply(self, edit):
         if "structure" in edit:
@@ -490,7 +500,12 @@ class Document(NativeWorker):
             require_int(layer, self.meta["layerCount"] - 1)
             require_int(x, self.meta["width"] - 1)
             require_int(y, self.meta["height"] - 1)
-            require_int(color, 0xFFFFFFFF)
+            if isinstance(color, dict):
+                if native or set(color) != {"paletteIndex"} or not self.meta["indexed"]:
+                    raise ValueError("paletteIndex requires a non-native indexed edit")
+                require_int(color["paletteIndex"], 255)
+            else:
+                require_int(color, 0xFFFFFFFF)
             key = self.pixel_key(frame, layer, x, y)
             if key in seen:
                 raise ValueError("Duplicate pixel")

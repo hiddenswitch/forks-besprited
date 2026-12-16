@@ -67,6 +67,12 @@ async def check(worker):
 
         try:
             assert doc.meta["links"] == [[0, 1, 0]]
+            await reject(
+                "paletteIndex",
+                "paint",
+                frame=0,
+                pixels=[[0, 3, 3, {"paletteIndex": 1}]],
+            )
             await call("paint", frame=1, pixels=[[0, 3, 3, 0]])
             await reject(
                 "Conflict", "paint", user="b", frame=0, pixels=[[0, 3, 3, 0]], base=0
