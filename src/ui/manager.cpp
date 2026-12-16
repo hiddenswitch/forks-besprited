@@ -197,6 +197,11 @@ void Manager::flipDisplay()
     const gfx::Region canvas(gfx::Rect(0, 0, ui::display_w(), ui::display_h()));
     m_dirtyRegion &= canvas;
 #ifdef __EMSCRIPTEN__
+    if (m_display->needsFullFlip())
+    {
+      m_dirtyRegion = canvas;
+      m_scrollSource = gfx::Rect();
+    }
     if (m_trackCapture)
     {
       m_captureChanges |= m_dirtyRegion;
@@ -274,6 +279,10 @@ bool Manager::generateMessages()
   // Generate redraw events.
   flushRedraw();
 
+#ifdef __EMSCRIPTEN__
+  if (m_display && m_display->needsFullFlip())
+    return true;
+#endif
   if (!msg_queue.empty())
     return true;
   else

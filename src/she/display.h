@@ -56,6 +56,7 @@ public:
   // Flips all graphics in the surface to the real display.
   virtual void flip(const gfx::Rect& bounds) = 0;
 #ifdef __EMSCRIPTEN__
+  [[nodiscard]] virtual bool needsFullFlip() const { return false; }
   virtual bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) { return false; }
 #endif
   virtual void present() {}

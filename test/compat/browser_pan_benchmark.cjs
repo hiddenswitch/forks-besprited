@@ -737,6 +737,19 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       assert.deepEqual(await page.evaluate(() => window.failures), []);
     }
     await verifyPan();
+    if (process.env.PAN_VERIFY) {
+      // Resize while the texture holds pixels absent from the upload buffer.
+      const size = page.viewportSize();
+      for (const width of [size.width - 32, size.width]) {
+        await page.setViewportSize({ ...size, width });
+        await frame.waitForFunction(
+          (width) => document.querySelector("#canvas").width === width * devicePixelRatio,
+          width,
+          { timeout: 5000 }
+        );
+        await verifyPan();
+      }
+    }
     for (const phase of [pan1xRaw, pan4xRaw, pan8xRaw, panDuringMcpRaw]) {
       assert.ok(phase.inputLatencies.length, "No changed pan draw observed");
     }

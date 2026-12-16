@@ -10,6 +10,7 @@
 #include "she/common/generic_surface.h"
 #include "she/sdl3/sdl3_display.h"
 
+#include <atomic>
 #include <cstdint>
 
 struct SDL_Surface;
@@ -66,9 +67,10 @@ public:
   SDL_Texture* getTexture(const SDL_Rect* rect = nullptr);
 
 #ifdef __EMSCRIPTEN__
+  [[nodiscard]] bool canScrollTexture() const { return m_scratch && m_texture && m_textureGen == textureGen; }
   SDL_Texture* scrollTexture(const gfx::Rect&, const gfx::Point&);
 #endif
-  static inline unsigned int textureGen;
+  static inline std::atomic<unsigned int> textureGen{0};
 
 private:
   // SDL3 surfaces carry a pixel-format enum value (not a struct pointer with

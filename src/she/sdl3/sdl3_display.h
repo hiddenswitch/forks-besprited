@@ -67,6 +67,7 @@ public:
   void present() override;
 #ifdef __EMSCRIPTEN__
   bool tryPresentMainThread();
+  [[nodiscard]] bool needsFullFlip() const override { return m_fullFlip.load(std::memory_order_acquire); }
   bool flipScroll(const gfx::Rect&, const gfx::Point&, const gfx::Region&) override;
   void requestRepaint()
   {
@@ -106,6 +107,8 @@ private:
   gfx::Rect m_scrollSource;
   gfx::Point m_scrollDelta;
   bool m_repaintRequested = false;
+  bool m_partialMirror = false;
+  std::atomic<bool> m_fullFlip{false};
 #endif
 };
 
