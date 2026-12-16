@@ -159,6 +159,12 @@ async function select(tab){
   structure.disabled=save.disabled=true;
   notice.textContent="Connecting…";
   for(const other of tabs)other.setAttribute("aria-pressed",String(other===tab));
+  const previous=sessions.get(name);
+  if(previous?.terminal&&previous.session){
+    previous.session.close();
+    previous.frame.remove();
+    sessions.delete(name);
+  }
   if(!sessions.has(name)){
     const frame=document.createElement(viewOnly?"img":"iframe");
     frame.title=tab.textContent;
@@ -186,14 +192,16 @@ async function select(tab){
         alertBox.append(item);
         alertBox.hidden=false;
       },
-      onConnection:state=>{
+      onConnection:(state,terminal)=>{
         const tab=sessions.get(name);
         if(!tab)return;
         tab.offline=state==="offline";
+        tab.terminal=terminal;
         if(active!==name||!tab.opened)return;
         structure.disabled=tab.offline||!tab.canEdit;
         save.disabled=tab.offline||!tab.canSave;
-        notice.textContent=state==="offline"?"Offline · reconnecting…":"Connected";
+        notice.textContent=terminal?"Disconnected · select the tab to reopen":
+          tab.offline?"Offline · reconnecting…":"Connected";
       }},
       (err,draft)=>error(name,err,draft)));
     sessions.set(name,{frame,ready});
@@ -203,6 +211,7 @@ async function select(tab){
   try{
     const session=await ready;
     const current=sessions.get(name);
+    current.session=session;
     current.opened=true;
     current.canEdit=session.canEdit;
     current.canSave=session.canSave;
