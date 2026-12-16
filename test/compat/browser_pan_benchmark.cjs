@@ -631,7 +631,11 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       // Include the independently scrolling mini-preview and the area
       // covered by its window on large displays.
       const regions = [[0.2, 0.2, 0.6, 0.4]];
-      if (process.env.PAN_5K) regions.push([0.74, 0.75, 0.22, 0.18]);
+      if (process.env.PAN_5K) {
+        regions.push([0.74, 0.75, 0.22, 0.18]);
+        // The zoom label should change only on zoom, never on a pan.
+        regions.push([0.957, 0.974, 0.036, 0.022]);
+      }
       const sample = () =>
         frame.evaluate(async (regions) => {
           const canvas = document.querySelector("#canvas");
@@ -676,8 +680,9 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       await page.waitForTimeout(350);
       assert.deepEqual(await sample(), before, "Panned viewport differs from full repaint");
       assert.deepEqual(await capture(), beforeCapture, "Incremental PNG differs from full repaint");
+      return before.at(-1);
     };
-    await verifyPan();
+    const initialZoom = await verifyPan();
 
     // 1. Pan at 1x (100%)
     const pan1xRaw = await runPanSequence(frame, {
@@ -687,7 +692,9 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       stepY: 3,
     });
 
-    await verifyPan();
+    const afterPan = await verifyPan();
+    if (process.env.PAN_VERIFY && process.env.PAN_5K)
+      assert.equal(afterPan, initialZoom, "Pan changed the zoom label");
     // Enable Pixel Grid (Alt+Shift+G) and zoom to 400% (key '3')
     await page.waitForTimeout(260);
     await canvas.focus();
@@ -704,7 +711,9 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       stepY: 4,
     });
 
-    await verifyPan();
+    const zoom4x = await verifyPan();
+    if (process.env.PAN_VERIFY && process.env.PAN_5K)
+      assert.notEqual(zoom4x, initialZoom, "Zoom label did not update");
     // Zoom to 800% (key '4') with Pixel Grid enabled
     await page.waitForTimeout(260);
     await canvas.focus();

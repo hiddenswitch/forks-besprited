@@ -42,7 +42,10 @@ ZoomEntry::ZoomEntry()
 
 void ZoomEntry::setZoom(const render::Zoom& zoom)
 {
-  setText(onGetTextFromValue(zoom.linearScale()));
+  // Scroll notifications also update the zoom entry during every pan.
+  const auto label = onGetTextFromValue(zoom.linearScale());
+  if (text() != label)
+    setText(label);
 }
 
 void ZoomEntry::onValueChange()
