@@ -5,6 +5,10 @@
  * 120 Hz (8.33 ms/frame) 5K HiDPI (5004x2642) Cursor & Freehand Ink Latency Benchmark
  * on a private scratch copy of grouped Riviera revision 47 (1280x720, 66 layers).
  *
+ * BENCH_SAMPLE_INK=1 uses the private RGB fixture made with ink_calibration.lua.
+ * It times a horizontal stroke by checking the actual pixels of each draw.
+ * The default zigzag path estimates timing from texture upload rectangles.
+ *
  * Profiles separately:
  *   1. cursorIdle         - 120 Hz pointer hover -> visible cursor commit
  *   2. cursorUnderMcpLoad - 120 Hz pointer hover -> visible cursor commit during concurrent MCP captures & saves
@@ -39,6 +43,7 @@ const fixtureSource = path.resolve(
     path.resolve(__dirname, "../../../scratch/riviera-r47-bench/riviera-47-soft-copy.aseprite")
 );
 const outJsonPath = process.argv[4] ? path.resolve(process.argv[4]) : "";
+const sampleInk = process.env.BENCH_SAMPLE_INK === "1";
 const useHardwareGl = process.env.BENCH_SWIFTSHADER !== "1";
 const chromeExecutable =
   process.env.CHROMIUM || (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined);
@@ -250,7 +255,7 @@ if (!${shared}) iframe.onload = () => {
 
   try {
     const context = await browser.newContext({ viewport: null });
-    await context.addInitScript(() => {
+    await context.addInitScript((sampleInk) => {
       if (window === window.top) return;
       const trace = {
         active: false,
@@ -264,12 +269,69 @@ if (!${shared}) iframe.onload = () => {
       };
       window.__benchTrace = trace;
 
+      // Capture a horizontal strip from each draw on the GPU. Read the
+      // strips together after release so the probe never waits per input.
+      const capacity = 512;
+      let probe;
+      function sampleRow(gl) {
+        const width = 2048;
+        const previous = gl.getParameter(gl.TEXTURE_BINDING_2D);
+        if (!probe) {
+          const texture = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, capacity, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          probe = { gl, texture, width, count: 0 };
+        }
+        gl.bindTexture(gl.TEXTURE_2D, probe.texture);
+        if (probe.count < capacity)
+          gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, probe.count, trace.press.x,
+            gl.drawingBufferHeight - 1 - trace.press.y, width, 1);
+        gl.bindTexture(gl.TEXTURE_2D, previous);
+        return probe.count++;
+      }
+      trace.readInk = () => {
+        if (!probe || !probe.count || probe.count > capacity) throw Error("Invalid ink probe row count");
+        const { gl, texture, width, count } = probe;
+        const previous = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const target = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        const bytes = new Uint8Array(count * width * 4);
+        gl.readPixels(0, 0, width, count, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, previous);
+        gl.deleteFramebuffer(target);
+        if (gl.getError() !== gl.NO_ERROR) throw Error("Ink probe read failed");
+        // White pencil on a solid peach layer. Verify both ends of the
+        // transition so an unchanged pixel cannot count as a fast draw.
+        return trace.inputs.map(input => {
+          const x = Math.round(input.surfX - trace.press.x);
+          if (x < 0 || x >= width || input.surfY !== trace.press.y)
+            throw Error("Stroke left the sampled strip");
+          const index = x * 4;
+          if (![250, 221, 175, 255].every((v, i) => bytes[index + i] === v))
+            throw Error("Expected an unpainted calibration layer before motion");
+          let first = null;
+          for (let row = 1; row < count; ++row) {
+            const offset = index + row * width * 4;
+            const white = bytes[offset] === 255 && bytes[offset + 1] === 255 &&
+              bytes[offset + 2] === 255 && bytes[offset + 3] === 255;
+            if (white && first === null) first = row;
+            if (!white && first !== null) throw Error("Painted pixel disappeared during drag");
+          }
+          if (first === null) throw Error("Expected visible white ink at each requested position");
+          return first;
+        });
+      };
+
       // A slow first dab can fall completely inside the 60 ms settling
       // interval before movement starts. Track its first covering draw separately.
       window.addEventListener("pointerdown", (event) => {
         const canvas = document.getElementById("canvas");
         if (!canvas || event.button !== 0 || event.pointerType !== "mouse") return;
         const bounds = canvas.getBoundingClientRect();
+        if (probe) probe.count = 0;
         trace.press = {
           start: event.timeStamp,
           x: (event.clientX - bounds.left) * canvas.width / bounds.width,
@@ -360,10 +422,13 @@ if (!${shared}) iframe.onload = () => {
               const ret = origDraw.apply(this, drawArgs);
               if (trace.press?.uploaded && trace.press.drawMs === null)
                 trace.press.drawMs = performance.now() - trace.press.start;
-              if (trace.active && trace.pendingRects.length > 0) {
+              const time = performance.now();
+              const row = sampleInk && trace.press && (!trace.active || trace.mode === "ink") &&
+                !this.getParameter(this.FRAMEBUFFER_BINDING) ? sampleRow(this) : undefined;
+              if (trace.active && (trace.pendingRects.length > 0 || row !== undefined)) {
                 trace.webglPresents.push({
                   id: `gl-${trace.nextPresentId++}`,
-                  t: performance.now(),
+                  t: time, row,
                   rects: trace.pendingRects.splice(0, trace.pendingRects.length),
                 });
               }
@@ -372,7 +437,7 @@ if (!${shared}) iframe.onload = () => {
           }
         }
       }
-    });
+    }, sampleInk);
 
     const page = await context.newPage();
     page.on("pageerror", (err) => console.error("[pageerror]", err.message));
@@ -425,7 +490,7 @@ if (!${shared}) iframe.onload = () => {
       }
     }
     assert.ok(layerList && Array.isArray(layerList.layers), "Failed to list layers");
-    const targetPaintLayer =
+    const targetPaintLayer = sampleInk ? layerList.layers.find(l => l.name === "Ink calibration") :
       layerList.layers.find(
         (l) => l.kind === "image" && l.effectiveVisible && l.effectiveEditable && l.path.includes("/")
       ) ||
@@ -456,6 +521,12 @@ if (!${shared}) iframe.onload = () => {
         backingHeight: c.height,
       };
     });
+
+    if (sampleInk) {
+      assert.equal(canvasMetrics.backingWidth, TARGET_BACKING_W);
+      assert.equal(canvasMetrics.backingHeight, TARGET_BACKING_H);
+      assert.equal(canvasMetrics.dpr, TARGET_DPR);
+    }
 
     async function runPhase({ mode, withMcpLoad, steps = 120 }) {
       // Position pointer at start of path before activating trace
@@ -548,8 +619,9 @@ if (!${shared}) iframe.onload = () => {
         const col = (i - 1) % 40;
         // The button is already down at (startX, startY). Split the first
         // segment at its midpoint so all 120 samples request a real move.
-        const x = startX + (i === 1 ? 7 : col * 14);
-        const y = startY + (i === 1 ? 2 : row * 18 + (col % 3) * 4);
+        const straight = sampleInk && mode === "ink";
+        const x = straight ? startX + i * 8 : startX + (i === 1 ? 7 : col * 14);
+        const y = straight ? startY : startY + (i === 1 ? 2 : row * 18 + (col % 3) * 4);
         assert.ok(x !== lastX || y !== lastY, "Stationary benchmark input");
         positions.set(x + "," + y, i);
         lastX = x;
@@ -606,12 +678,14 @@ if (!${shared}) iframe.onload = () => {
         await page.waitForTimeout(80);
       }
 
-      const raw = await edFrame.evaluate(() => {
+      const raw = await edFrame.evaluate((sampleInk) => {
         const t = window.__benchTrace;
         t.active = false;
         const press = t.press;
+        const inkRows = sampleInk && t.mode === "ink" ? t.readInk() : null;
         t.press = null;
         return {
+          inkRows,
           glRenderer: t.glRenderer,
           inputEvents: t.inputEvents,
           pressMs: press?.drawMs,
@@ -620,7 +694,7 @@ if (!${shared}) iframe.onload = () => {
           webglPresents: t.webglPresents,
           overlayCommits: t.overlayCommits,
         };
-      });
+      }, sampleInk);
 
       // Missing samples still count against the deadline. An unrelated
       // move, duplicate or reordered input invalidates the entire trial.
@@ -667,12 +741,13 @@ if (!${shared}) iframe.onload = () => {
       for (const inp of raw.inputs) {
         const delay = Math.max(0, inp.t - inp.stamp);
         delivery.push(delay);
-        // 1. WebGL texture upload + drawArrays covering (surfX, surfY) within tolerance
+        // In calibration mode require the first actual color transition.
+        // For the original zigzag workload use upload coverage as a proxy.
         let glHit = null;
         for (let pi = inp.webglIdxBefore; pi < raw.webglPresents.length; pi++) {
           const p = raw.webglPresents[pi];
           if (p.t < inp.t) continue;
-          const covers = p.rects.some(
+          const covers = raw.inkRows ? p.row === raw.inkRows[inp.seq - 1] : p.rects.some(
             (r) =>
               inp.surfX >= r.x - 36 &&
               inp.surfX <= r.x + r.w + 36 &&
@@ -751,6 +826,7 @@ if (!${shared}) iframe.onload = () => {
               pressBeforeMotion: raw.pressBeforeMotion,
               snapshotCompareMs,
               inkChangedSpritePixels: inkChangedPixels,
+              inkProbe: raw.inkRows ? "rgba-transition" : "covering-upload",
               visibleInk: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }),
       };

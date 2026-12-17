@@ -150,6 +150,15 @@ Use `PAN_BOUNDARY=1 PAN_SUSTAINED=1 PAN_120HZ=1 PAN_5K=1 PAN_VERIFY=1` for 256 i
 
 GPU-backed web windows at least 3840 × 2160 reserve up to half a screen per side for panning, limited to 40 MiB total for both margins. If SDL cannot allocate the larger surface, the editor retries with the standard margin. Smaller windows and software rendering keep the standard margin.
 
+For a pixel-verified ink run, prepare a new private file from a 1280 × 720 RGB copy and enable the sampling mode. Run these commands from the Besprited checkout with the private paths configured. Repeat with `BENCH_SHARED=1` and a different report name to measure shared drawing.
+
+```sh
+aseprite -b "$PRIVATE_COPY" --script-param out="$PRIVATE_DIR/ink.aseprite" --script test/compat/ink_calibration.lua
+BENCH_DISPLAY=1 BENCH_GL=native BENCH_SAMPLE_INK=1 BENCH_INK_PAIRS=3 BENCH_SHARED=0 node test/compat/browser_120hz_5k_benchmark.cjs "$BESPRITED_DIR" "$PRIVATE_DIR/ink.aseprite" "$PRIVATE_DIR/local.json"
+```
+
+With `inkProbe` set to `rgba-transition`, a white pencil crosses a solid peach layer in a straight line. The harness copies a 2,048-pixel strip into a GPU texture on each draw, then reads it once after release. Every delivered sample must start peach, become white and stay white. A skipped or coalesced draw still counts against the frame budget. Timing ends at the browser draw call and excludes physical scanout. The original zigzag workload reports `covering-upload` and uses the first nearby texture update as a timing estimate.
+
 The drawing report records gaps between host dispatches (`dispatchGaps`), browser event timestamps (`eventGaps`) and first listener calls (`deliveryGaps`). The `belowHalfFrame` count flags adjacent samples less than 4.17 ms apart. Bursts and coalesced samples still count toward the full 120 Hz workload. The `checkpointWriter` field identifies the managed host's asynchronous writer (`staged`), older synchronous fallback (`sync`) or shared server (`authority`).
 
 The drawing benchmark collects raw and ordinary pointer events and expands coalesced samples. It counts each timestamp, pointer ID and position once. `browserDelivery` measures the delay from the browser event timestamp to the first JavaScript listener. `visibleInk` and `visibleCursor` measure from that listener to a matching draw or cursor update. `eventToDraw` includes both intervals for each matched sample. Coalesced samples sharing one draw count as a single presentation. A WebGL upload covering the pointer is a proxy for a changed pixel. The brush test separately checks the order of captured Chrome mouse samples and reopens the saved curve in Aseprite. WebGL draw times measure application submission. Verify physical display latency separately before rollout.
