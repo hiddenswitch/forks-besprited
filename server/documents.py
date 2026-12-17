@@ -563,6 +563,37 @@ class Document(NativeWorker):
             type(r["expectedRevision"]) is not int or r["expectedRevision"] != revision
         ):
             raise ValueError("Stale revision")
+        dependencies = set()
+        if "dependencies" in r:
+            receipts = r["dependencies"]
+            if (
+                action != "paint"
+                or r.get("native") is not True
+                or "expectedRevision" in r
+                or not isinstance(receipts, list)
+                or len(receipts) > 64
+            ):
+                raise ValueError("Invalid stroke dependencies")
+            previous = base
+            for receipt in receipts:
+                if not isinstance(receipt, list) or len(receipt) != 2:
+                    raise ValueError("Invalid stroke dependency")
+                number = require_int(receipt[0], revision)
+                if number <= previous:
+                    raise ValueError("Unordered stroke dependency")
+                event = self.history[number - 1]
+                # The predecessor already passed overlap checks back to its
+                # own base. A newer base could hide an intervening write.
+                if (
+                    event["author"] != user
+                    or event["op"] != receipt[1]
+                    or event["action"] != "paint"
+                    or not event["native"]
+                    or event.get("base", number) > base
+                ):
+                    raise ValueError("Unverified stroke dependency")
+                dependencies.add(number)
+                previous = number
         recovering = action == "recover"
         if recovering:
             action = r.get("direction")
@@ -640,7 +671,7 @@ class Document(NativeWorker):
                 )
             ):
                 continue
-            if last > base:
+            if last > base and last not in dependencies:
                 if recovering:
                     # Only the author's journal preimage supplies pixels. Never
                     # trust replacement values or a target layer from the client.
@@ -673,6 +704,7 @@ class Document(NativeWorker):
             "frameId": self.frame_ids[frame],
             "layerIds": {str(p[0]): self.layer_ids[p[0]] for p in pixels},
             "native": native,
+            "base": base,
             "revision": revision + 1,
             "op": r["id"],
         }

@@ -262,6 +262,53 @@ async def check(worker):
             print(
                 "Hidden recovery preserved duplicate indices and other edits after replay"
             )
+
+            base = len(doc.history)
+
+            def stroke(x, slot):
+                return {"frame": 0, "native": True, "pixels": [[0, x, 0, slot]]}
+
+            first = await call(id="first", **stroke(4, 3))
+            receipt = [first["revision"], "first"]
+            await call(user="b", id="other", **stroke(2, 7))
+            queued = dict(base=base, **stroke(4, 9))
+            await reject("Conflict", **queued)
+            for invalid in (
+                None,
+                [[base + 1]],
+                [receipt] * 65,
+                [receipt, receipt],
+                [[base + 1, "wrong"]],
+                [[base + 2, "other"]],
+            ):
+                await reject("dependenc", dependencies=invalid, **queued)
+            await reject("Unverified", user="b", dependencies=[receipt], **queued)
+            await reject(
+                "Stale revision",
+                expectedRevision=base,
+                dependencies=[receipt],
+                **queued,
+            )
+            await doc.close()
+            await doc.start()
+            second = dict(id="second", dependencies=[receipt], **queued)
+            assert (await call(**second))["revision"] == base + 3
+            assert (await call(**second))["duplicate"]
+            assert (await slots())[4] == 9
+            # Even if the value returns to 9, the intervening writes matter.
+            await call(user="b", **stroke(4, 7))
+            await call(user="b", **stroke(4, 9))
+            await reject(
+                "Conflict",
+                base=base,
+                dependencies=[[base + 3, "second"]],
+                **stroke(4, 3),
+            )
+            await call(id="fresh", **stroke(4, 3))
+            await reject("Unverified", dependencies=[[base + 6, "fresh"]], **queued)
+            print(
+                "Verified queued native strokes across restart, disjoint edits and ABA"
+            )
         finally:
             await doc.close()
 
