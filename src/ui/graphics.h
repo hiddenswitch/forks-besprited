@@ -49,6 +49,12 @@ public:
   int height() const;
 
   she::Surface* getInternalSurface() { return m_surface; }
+  // Direct writers specify their destination in surface coordinates.
+  she::Surface* getInternalSurfaceForWrite(const gfx::Rect& bounds)
+  {
+    dirty(bounds);
+    return m_surface;
+  }
   int getInternalDeltaX() { return m_dx; }
   int getInternalDeltaY() { return m_dy; }
 

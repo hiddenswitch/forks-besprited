@@ -13,6 +13,7 @@
 #include "doc/image.h"
 #include "doc/palette.h"
 #include "gfx/color.h"
+#include "gfx/rect.h"
 
 #include "she/sdl3/sdl3_surface.h"
 
@@ -238,5 +239,34 @@ TEST(ConvertImageToSurface, MatchesANaivePerPixelReferenceForIndexedImages)
     gfx::Color expected = gfx::rgba(doc::rgba_getr(expectedColor), doc::rgba_getg(expectedColor),
                                     doc::rgba_getb(expectedColor), doc::rgba_geta(expectedColor));
     EXPECT_EQ(expected, pixelAt(surface.get(), x, 0)) << "at index " << x;
+  }
+}
+
+TEST(ConvertImageToSurface, DirectCompositeMatchesOpaqueBlitThroughClip)
+{
+  const int w = 9, h = 7;
+  std::unique_ptr<Image> image(Image::create(IMAGE_RGB, w, h));
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+      image->putPixel(x, y, doc::rgba(x * 27, y * 33, 91, ((x + y) % 4) * 85));
+
+  auto staging = makeSurface(w, h);
+  staging->setOpaqueBlit(true);
+  convert_image_to_surface(image.get(), nullptr, staging.get(), 0, 0, 0, 0, w, h);
+  for (int offset : {-3, 0, 2, 8})
+  {
+    auto reference = makeSurface(11, 9);
+    auto direct = makeSurface(11, 9);
+    for (auto* surface : {reference.get(), direct.get()})
+    {
+      surface->clear();
+      surface->setClipBounds(gfx::Rect(2, 1, 6, 7));
+    }
+    staging->blitTo(reference.get(), 0, 0, offset, offset, w, h);
+    convert_image_to_surface(image.get(), nullptr, direct.get(), 0, 0, offset, offset, w, h);
+    for (int y = 0; y < 9; ++y)
+      for (int x = 0; x < 11; ++x)
+        EXPECT_EQ(pixelAt(reference.get(), x, y), pixelAt(direct.get(), x, y))
+            << "offset " << offset << " at (" << x << "," << y << ")";
   }
 }

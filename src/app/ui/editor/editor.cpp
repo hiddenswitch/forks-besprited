@@ -526,26 +526,12 @@ void Editor::drawOneSpriteUnclippedRect(ui::Graphics* g, const gfx::Rect& sprite
       m_decorator->preRenderDecorator(&preRender);
     }
 
-    // Convert the render to a she::Surface
-    static she::Surface* tmp;
-    if (!tmp || tmp->width() < rc.w || tmp->height() < rc.h)
-    {
-      if (tmp)
-        tmp->dispose();
-
-      tmp = she::instance()->createRgbaSurface(rc.w, rc.h);
-      if (tmp)
-        tmp->setOpaqueBlit(true);
-    }
-
-    if (tmp->nativeHandle())
-    {
-      convert_image_to_surface(rendered.get(), m_sprite->palette(m_frame), tmp, 0, 0, 0, 0, rc.w, rc.h);
-
-      g->blit(tmp, 0, 0, dest_x, dest_y, rc.w, rc.h);
-
-      m_brushPreview.invalidateRegion(gfx::Region(gfx::Rect(dest_x, dest_y, rc.w, rc.h)));
-    }
+    // The composite replaces the destination, including alpha. Write it
+    // directly into the clipped surface without staging a second RGBA copy.
+    const gfx::Rect dst(dest_x + g->getInternalDeltaX(), dest_y + g->getInternalDeltaY(), rc.w, rc.h);
+    convert_image_to_surface(rendered.get(), m_sprite->palette(m_frame), g->getInternalSurfaceForWrite(dst), 0, 0,
+                             dst.x, dst.y, dst.w, dst.h);
+    m_brushPreview.invalidateRegion(gfx::Region(gfx::Rect(dest_x, dest_y, rc.w, rc.h)));
   }
 }
 
