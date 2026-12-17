@@ -653,14 +653,16 @@ void SDL3Surface::drawRgbaSurface(const Surface* src, int dstx, int dsty)
 #ifdef __EMSCRIPTEN__
 SDL3Surface* SDL3Surface::createScreen(int width, int height)
 {
-  // Reserve a small amount of travel for large screens only. Keep the
-  // original row pitch so horizontal and vertical shifts share the slack.
-  // Allow a full 300-pixel drag in either direction at 5K. Cap the
-  // additional reservation at 8 MiB even for ultra-wide windows.
-  const int margin = 192 + (height >= 2160 && width > 0 ? std::min(192, 1048576 / width) : 0);
   if (int64_t(width) * height >= 4000000 && width <= 8192 && height <= 8192)
   {
+    const int standard = screenMarginRows(width, height, false);
+    int margin = screenMarginRows(width, height, unique_display && unique_display->renderer());
     auto* storage = SDL_CreateSurface(width, height + 2 * margin, SDL_PIXELFORMAT_RGBA32);
+    if (!storage && margin > standard)
+    {
+      margin = standard;
+      storage = SDL_CreateSurface(width, height + 2 * margin, SDL_PIXELFORMAT_RGBA32);
+    }
     if (storage)
     {
       auto* origin = static_cast<uint8_t*>(storage->pixels) + margin * storage->pitch;

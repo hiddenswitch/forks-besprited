@@ -14,6 +14,20 @@
 namespace she
 {
 
+// Keep enough travel for a long drag before recentering the entire
+// screen. Both margins together cost at most 40 MiB on large GPU displays.
+constexpr int screenMarginRows(int width, int height, bool gpu)
+{
+  if (width <= 0 || height < 2160)
+    return 192;
+  if (gpu && width >= 3840)
+  {
+    constexpr int pixelsPerSide = 40 * 1024 * 1024 / (2 * sizeof(uint32_t));
+    return std::min(height / 2, pixelsPerSide / width);
+  }
+  return 192 + std::min(192, 1048576 / width);
+}
+
 // The new screen origin is offset by the inverse of the pan. Every pixel
 // in the translated region is already in place. Preserve the rest in
 // memmove order, including disjoint spans on the same scanline.

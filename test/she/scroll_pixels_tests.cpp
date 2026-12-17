@@ -12,6 +12,21 @@
 #include <numeric>
 #include <vector>
 
+TEST(ScrollPixels, BoundsLargeScreenTravel)
+{
+  ASSERT_EQ(192, she::screenMarginRows(3840, 1080, true));
+  ASSERT_EQ(384, she::screenMarginRows(5004, 2642, false));
+  ASSERT_EQ(384, she::screenMarginRows(2560, 2160, true));
+  // A 480 CSS pixel drag at 2x plus a horizontal offset must fit.
+  ASSERT_GT(she::screenMarginRows(5004, 2642, true), 960);
+  for (int width : {3840, 4096, 5004, 5120, 7680, 8192})
+  {
+    const int margin = she::screenMarginRows(width, 2642, true);
+    ASSERT_LE(2 * margin, 2642);
+    ASSERT_LE(2 * margin * width * sizeof(uint32_t), 40u * 1024 * 1024);
+  }
+}
+
 TEST(ScrollPixels, MatchesSnapshotForClippedPans)
 {
   constexpr int w = 83, h = 61, margin = 10 * w;

@@ -10,6 +10,7 @@
 //   PAN_LARGE_PATCH=1 scatters 9,295 edits across a 256 by 128 pixel area per paint.
 //   PAN_FRONT=1 paints the topmost layer to exercise unobscured changes.
 //   PAN_WAKE=1 checks mouse, touch and pen wakeups in standalone mode. Use PAN_5K=1.
+//   PAN_BOUNDARY=1 extends the sustained 5K run to 256 samples across the screen buffer boundary.
 //   PAN_BURST=1 checks queued scroll uploads after timing. Use standalone PAN_5K=1 PAN_VERIFY=1.
 //   BESPRITED_MCP_DIR points at the matching built MCP package for standalone V4 paint delivery.
 
@@ -38,7 +39,8 @@ const label = process.argv[4] || path.basename(outDir);
 const paintLayer = process.env.PAN_FRONT === "1" ? 15 : 0;
 const largePatch = process.env.PAN_LARGE_PATCH === "1";
 const display = process.env.BENCH_DISPLAY === "1";
-const extended = process.env.PAN_EXTENDED === "1";
+const boundary = process.env.PAN_BOUNDARY === "1";
+const extended = boundary || process.env.PAN_EXTENDED === "1";
 if (extended) {
   assert.ok(process.env.PAN_5K === "1" && process.env.PAN_120HZ === "1" && process.env.PAN_SUSTAINED === "1",
     "Extended pans require PAN_5K=1 PAN_120HZ=1 PAN_SUSTAINED=1");
@@ -701,7 +703,7 @@ async function runPanSequence(frame, {
       };
     },
     {
-      frames: process.env.PAN_120HZ === "1" && frames === 60 ? (extended ? 192 : 120) : frames,
+      frames: process.env.PAN_120HZ === "1" && frames === 60 ? (boundary ? 256 : extended ? 192 : 120) : frames,
       coalescedPerFrame,
       stepX,
       stepY,
@@ -848,8 +850,10 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     const pan1xRaw = await runPanSequence(frame, {
       frames: 60,
       coalescedPerFrame: 6,
-      stepX: 4,
-      stepY: 3,
+      // Keep the small sprite under the 1x probes for all 128 steps
+      // before reversal. The zoomed phases cross the backing margin.
+      stepX: boundary ? 3 : 4,
+      stepY: boundary ? 2 : 3,
     });
 
     const afterPan = await verifyPan();
@@ -1184,6 +1188,7 @@ async function main() {
       sustained: process.env.PAN_SUSTAINED === "1",
       targetRefreshHz: process.env.PAN_120HZ === "1" ? 120 : undefined,
       extended,
+      boundary,
       webDir,
       timestamp: new Date().toISOString(),
       document: { width: 1280, height: 720, layers: 16, bytes: fixtureBytes.length },
