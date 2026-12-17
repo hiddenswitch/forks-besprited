@@ -268,11 +268,11 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
   if (!m_renderer || she::instance()->isGfxThread())
     return false;
   std::lock_guard<std::mutex> lock(m_presentMutex);
-  if (!m_doublebuffer || !m_scrolls.empty() || m_repaintRequested)
+  if (!m_doublebuffer || m_repaintRequested || m_scrolls.size() + scrolls.size() > 4)
     return false;
   const gfx::Rect canvas(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
   const bool reuse = static_cast<SDL3Surface*>(m_doublebuffer)->canScrollTexture();
-  if (m_fullFlip.load(std::memory_order_relaxed) || (!m_staleBounds.isEmpty() && !reuse))
+  if (m_fullFlip.load(std::memory_order_relaxed) || (!reuse && (!m_staleBounds.isEmpty() || !m_scrolls.empty())))
     return false;
 
   // Carry unpresented edits through each move. During texture promotion
@@ -307,7 +307,10 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
   }
   m_staleBounds = stale;
   m_dirtyRegion = changed;
-  m_scrolls = scrolls;
+  // The worker can finish another drag before the browser presents.
+  // Replay in order, bounded like Manager::dirtyScroll. The dirty region
+  // above is already in the coordinates of the last queued move.
+  m_scrolls.insert(m_scrolls.end(), scrolls.begin(), scrolls.end());
   bespritedWatchdogBumpWorkerFlip();
   m_dirty = true;
   m_hasPendingPresent.store(true, std::memory_order_release);

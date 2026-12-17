@@ -10,6 +10,7 @@
 //   PAN_LARGE_PATCH=1 scatters 9,295 edits across a 256 by 128 pixel area per paint.
 //   PAN_FRONT=1 paints the topmost layer to exercise unobscured changes.
 //   PAN_WAKE=1 adds a standalone worker wake regression before timing. Use PAN_5K=1.
+//   PAN_BURST=1 checks queued scroll uploads after timing. Use standalone PAN_5K=1 PAN_VERIFY=1.
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
@@ -405,9 +406,11 @@ function webglProbeInitScript(extended) {
   };
 }
 
-async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3, checkWake = false } = {}) {
+async function runPanSequence(frame, {
+  frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3, checkWake = false, burst = false,
+} = {}) {
   return await frame.evaluate(
-    async ({ frames, coalescedPerFrame, stepX, stepY, paced, sustained, checkWake }) => {
+    async ({ frames, coalescedPerFrame, stepX, stepY, paced, sustained, checkWake, burst }) => {
       const canvas = document.getElementById("canvas");
       const rect = canvas.getBoundingClientRect();
       const startX = Math.round(rect.left + rect.width * 0.52);
@@ -500,8 +503,8 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       st.measuring = true;
       const t0 = performance.now();
       const rafTimestamps = [];
-      const ticks = checkWake && window.parent.__ticks;
-      if (checkWake && !ticks) throw Error("Expected shared watchdog memory");
+      const ticks = (checkWake || burst) && window.parent.__ticks;
+      if ((checkWake || burst) && !ticks) throw Error("Expected shared watchdog memory");
       let wakeChecks = 0;
       let curX = startX;
       let curY = startY;
@@ -521,10 +524,24 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         curY = Math.round(samples[samples.length - 1].y);
 
         const consumed = ticks && Atomics.load(ticks, 4);
+        const flip = burst && Atomics.load(ticks, 5);
         st.inputs.push(performance.now());
         dispatchCoalescedPointerMove(samples, 4);
         dispatchMouse("mousemove", curX, curY, 4, 1);
 
+        if (burst) {
+          // Hold the main thread for two completed worker flips. Yield
+          // between pairs so each starts with an up-to-date GPU texture.
+          const end = performance.now() + 100;
+          while (Atomics.load(ticks, 5) === flip || !Atomics.load(ticks, 6)) {
+            if (performance.now() >= end) throw Error("Worker did not finish queued pan");
+          }
+          if (f % 2) {
+            await waitRaf();
+            await waitRaf();
+          }
+          continue;
+        }
         if (checkWake) {
           // Keep the browser on this task so rAF cannot rescue a lost wake.
           // Wait for the first dequeue, then let the worker start painting.
@@ -617,6 +634,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       stepX,
       stepY,
       checkWake,
+      burst,
       paced: process.env.PAN_120HZ === "1",
       sustained: process.env.PAN_SUSTAINED === "1",
     }
@@ -837,6 +855,16 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       assert.deepEqual(await page.evaluate(() => window.failures), []);
     }
     await verifyPan();
+    if (process.env.PAN_BURST === "1") {
+      assert.ok(!authority && process.env.PAN_5K === "1" && process.env.PAN_VERIFY === "1",
+        "PAN_BURST requires standalone PAN_5K=1 PAN_VERIFY=1");
+      const pairs = await runPanSequence(frame, { frames: 8, burst: true });
+      console.log("Four queued pan pairs uploaded MP", pairs.uploadedMegapixels);
+      assert.ok(pairs.pixelShifts >= 4, "Expected four changed draws");
+      // A single viewport fallback uploads over seven megapixels at 5K.
+      assert.ok(pairs.uploadedMegapixels < 7, "Queued pan forced a viewport upload");
+      await verifyPan();
+    }
     if (process.env.PAN_VERIFY) {
       // Resize while the texture holds pixels absent from the upload buffer.
       const size = page.viewportSize();
