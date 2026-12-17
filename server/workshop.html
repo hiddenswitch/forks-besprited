@@ -378,7 +378,7 @@ async function select(tab){
         tab.progress=progress;
         if(active===name)showProgress(tab);
       },
-      onDraft:(draft,discard)=>{
+      onDraft:(draft,discard,persisted)=>{
         // Reopening a tab closes the previous discard callback's database.
         const key=name+"/"+draft.id;
         const previous=draftItems.get(key);
@@ -388,6 +388,7 @@ async function select(tab){
         }
         const item=document.createElement("div"),download=document.createElement("a"),clear=document.createElement("button");
         item.textContent=name+" · Unsent stroke from revision "+draft.base;
+        if(persisted===false)item.append(" · Only in this tab. Download before closing.");
         download.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));
         download.download=name+"-"+draft.id+".json";
         download.textContent="Download stroke";
