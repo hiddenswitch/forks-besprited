@@ -37,11 +37,40 @@ ScrollBar::ScrollBar(int align, ScrollableViewDelegate* delegate)
 
 void ScrollBar::setPos(int pos)
 {
-  if (m_pos != pos)
+  if (m_pos == pos)
+    return;
+  if (!isVisible() || isTransparent())
   {
     m_pos = pos;
     invalidate();
+    return;
   }
+
+  // Scrolling moves the thumb over a stationary track. Invalidate both
+  // footprints, including the overlap for skins with patterned thumbs.
+  const auto previous = thumbBounds();
+  m_pos = pos;
+  const auto current = thumbBounds();
+  if (previous != current)
+    invalidateRect(previous.createUnion(current).offset(bounds().origin()));
+}
+
+Rect ScrollBar::thumbBounds()
+{
+  int start, length;
+  getScrollBarThemeInfo(&start, &length);
+  auto rc = clientBounds();
+  if (align() & HORIZONTAL)
+  {
+    rc.x += start;
+    rc.w = length;
+  }
+  else
+  {
+    rc.y += start;
+    rc.h = length;
+  }
+  return rc;
 }
 
 void ScrollBar::setSize(int size)

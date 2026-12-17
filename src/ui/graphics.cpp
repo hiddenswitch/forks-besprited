@@ -38,7 +38,9 @@ Graphics::~Graphics()
 {
   // If we were drawing in the screen surface, we mark these regions
   // as dirty for the final flip.
-  if (m_surface == she::instance()->defaultDisplay()->getSurface())
+  auto* system = she::instance();
+  auto* display = system ? system->defaultDisplay() : nullptr;
+  if (display && m_surface == display->getSurface())
     Manager::getDefault()->dirtyRect(m_dirtyBounds);
 }
 

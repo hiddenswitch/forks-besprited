@@ -35,6 +35,9 @@ public:
   int size() const { return m_size; }
   void setSize(int size);
 
+  // Thumb rectangle in widget coordinates.
+  gfx::Rect thumbBounds();
+
   // For themes
   void getScrollBarThemeInfo(int* pos, int* len);
 

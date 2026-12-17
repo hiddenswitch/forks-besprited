@@ -2120,7 +2120,6 @@ void SkinTheme::paintViewScrollbar(PaintEvent& ev)
 {
   const auto widget = static_cast<ScrollBar*>(ev.getSource());
   Graphics* g = ev.graphics();
-  int pos, len;
 
   bool isMiniLook = false;
   if (const SkinPropertyPtr skinProperty = widget->getProperty(SkinProperty::Name))
@@ -2145,29 +2144,12 @@ void SkinTheme::paintViewScrollbar(PaintEvent& ev)
     thumbStyle = styles.scrollbarThumb();
   }
 
-  widget->getScrollBarThemeInfo(&pos, &len);
-
   Style::State state;
   if (widget->hasMouse())
     state += Style::hover();
 
-  Rect rc = widget->clientBounds();
-  bgStyle->paint(g, rc, nullptr, state);
-
-  // Horizontal bar
-  if (widget->align() & HORIZONTAL)
-  {
-    rc.x += pos;
-    rc.w = len;
-  }
-  // Vertical bar
-  else
-  {
-    rc.y += pos;
-    rc.h = len;
-  }
-
-  thumbStyle->paint(g, rc, nullptr, state);
+  bgStyle->paint(g, widget->clientBounds(), nullptr, state);
+  thumbStyle->paint(g, widget->thumbBounds(), nullptr, state);
 }
 
 void SkinTheme::paintViewViewport(PaintEvent& ev)
@@ -2422,53 +2404,69 @@ she::Surface* SkinTheme::getToolIcon(const char* toolId) const
 void SkinTheme::drawRect(Graphics* g, const Rect& rc, she::Surface* nw, she::Surface* n, she::Surface* ne,
                          she::Surface* e, she::Surface* se, she::Surface* s, she::Surface* sw, she::Surface* w)
 {
-  int x;
+  const auto edge = [&](she::Surface* tile, bool horizontal, int origin, int end, int cross)
+  {
+    const int step = horizontal ? tile->width() : tile->height();
+    const int size = horizontal ? tile->height() : tile->width();
+    const auto visible = g->getClipBounds();
+    const int start = std::max(origin, horizontal ? visible.x : visible.y);
+    if (step <= 0 || origin >= end)
+      return;
+    // A final partial tile is clipped by the corners. Left and right
+    // corners can have different heights in a custom skin.
+    end = std::min(horizontal ? visible.x2() : visible.y2(), origin + ((end - origin + step - 1) / step) * step);
+    if (start >= end)
+      return;
 
-  // Top
+    // Long flat borders can be drawn as solid strips. Keep patterned
+    // and translucent edges on the normal alpha-blended tile path.
+    if ((end - start) / step >= 16)
+    {
+      she::SurfaceLock lock(tile);
+      const auto pixel = [&](int along, int across)
+      { return horizontal ? tile->getPixel(along, across) : tile->getPixel(across, along); };
+      bool solid = true;
+      for (int i = 0; i < size && solid; ++i)
+      {
+        auto color = pixel(0, i);
+        solid = gfx::geta(color) == 255;
+        for (int j = 1; j < step && solid; ++j)
+          solid = pixel(j, i) == color;
+      }
+      if (solid)
+      {
+        for (int i = 0; i < size; ++i)
+          g->fillRect(pixel(0, i),
+                      horizontal ? Rect(start, cross + i, end - start, 1) : Rect(cross + i, start, 1, end - start));
+        return;
+      }
+    }
+
+    // Keep the pattern aligned to the original corner after clipping.
+    for (int i = origin + (start - origin) / step * step; i < end; i += step)
+      g->drawRgbaSurface(tile, horizontal ? i : cross, horizontal ? cross : i);
+  };
+
   g->drawRgbaSurface(nw, rc.x, rc.y);
   {
     const IntersectClip clip(g, Rect(rc.x + nw->width(), rc.y, rc.w - nw->width() - ne->width(), rc.h));
     if (clip)
-    {
-      for (x = rc.x + nw->width(); x < rc.x + rc.w - ne->width(); x += n->width())
-      {
-        g->drawRgbaSurface(n, x, rc.y);
-      }
-    }
+      edge(n, true, rc.x + nw->width(), rc.x2() - ne->width(), rc.y);
   }
-
-  g->drawRgbaSurface(ne, rc.x + rc.w - ne->width(), rc.y);
-
-  // Bottom
-  g->drawRgbaSurface(sw, rc.x, rc.y + rc.h - sw->height());
+  g->drawRgbaSurface(ne, rc.x2() - ne->width(), rc.y);
+  g->drawRgbaSurface(sw, rc.x, rc.y2() - sw->height());
   {
     const IntersectClip clip(g, Rect(rc.x + sw->width(), rc.y, rc.w - sw->width() - se->width(), rc.h));
     if (clip)
-    {
-      for (x = rc.x + sw->width(); x < rc.x + rc.w - se->width(); x += s->width())
-      {
-        g->drawRgbaSurface(s, x, rc.y + rc.h - s->height());
-      }
-    }
+      edge(s, true, rc.x + sw->width(), rc.x2() - se->width(), rc.y2() - s->height());
   }
-
-  g->drawRgbaSurface(se, rc.x + rc.w - se->width(), rc.y + rc.h - se->height());
+  g->drawRgbaSurface(se, rc.x2() - se->width(), rc.y2() - se->height());
   {
     const IntersectClip clip(g, Rect(rc.x, rc.y + nw->height(), rc.w, rc.h - nw->height() - sw->height()));
     if (clip)
     {
-      int y;
-      // Left
-      for (y = rc.y + nw->height(); y < rc.y + rc.h - sw->height(); y += w->height())
-      {
-        g->drawRgbaSurface(w, rc.x, y);
-      }
-
-      // Right
-      for (y = rc.y + ne->height(); y < rc.y + rc.h - se->height(); y += e->height())
-      {
-        g->drawRgbaSurface(e, rc.x + rc.w - e->width(), y);
-      }
+      edge(w, false, rc.y + nw->height(), rc.y2() - sw->height(), rc.x);
+      edge(e, false, rc.y + ne->height(), rc.y2() - se->height(), rc.x2() - e->width());
     }
   }
 }
