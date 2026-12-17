@@ -366,10 +366,17 @@ void DocumentView::onSpritePixelsModified(doc::DocumentEvent& ev)
 {
   if (m_editor->isVisible() && m_editor->frame() == ev.frame())
   {
-    m_editor->drawSpriteClipped(ev.region(), true);
+    // Thousands of isolated pixels would each create a separate graphics
+    // context and invalidation. Coalesce only the redraw, never the edit.
+    const auto& region = ev.region();
+    gfx::Region combined;
+    if (region.size() > 64)
+      combined = region.bounds();
+    const auto& redraw = combined.isEmpty() ? region : combined;
+    m_editor->drawSpriteClipped(redraw, true);
 #ifdef __EMSCRIPTEN__
     if (sharedProject)
-      for (auto rect : ev.region())
+      for (auto rect : redraw)
       {
         auto bounds = m_editor->editorToScreen(rect);
         bounds.inflate(1, 1);

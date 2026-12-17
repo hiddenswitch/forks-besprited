@@ -258,6 +258,28 @@ void composite_image_without_scale(Image* dst, const Image* src, const Palette* 
 
   ASSERT(!srcBounds.isEmpty());
 
+  // Cached viewport repairs composite the changed area once per layer.
+  // Walk contiguous RGB rows and skip blending fully opaque normal pixels.
+  if constexpr (DstTraits::pixel_format == IMAGE_RGB && SrcTraits::pixel_format == IMAGE_RGB)
+  {
+    if (blendMode == BlendMode::NORMAL)
+    {
+      const color_t mask = src->maskColor();
+      for (int y = 0; y < srcBounds.h; ++y)
+      {
+        const auto* from = reinterpret_cast<const color_t*>(src->getPixelAddress(srcBounds.x, srcBounds.y + y));
+        auto* to = reinterpret_cast<color_t*>(dst->getPixelAddress(dstBounds.x, dstBounds.y + y));
+        for (int x = 0; x < srcBounds.w; ++x)
+        {
+          const auto pixel = from[x];
+          if (pixel != mask)
+            to[x] = opacity == 255 && rgba_geta(pixel) == 255 ? pixel : rgba_blender_normal(to[x], pixel, opacity);
+        }
+      }
+      return;
+    }
+  }
+
   // Lock all necessary bits
   const LockImageBits<SrcTraits> srcBits(src, srcBounds);
   LockImageBits<DstTraits> dstBits(dst, dstBounds);

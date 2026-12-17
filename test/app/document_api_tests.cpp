@@ -8,6 +8,7 @@
 #include "tests.h"
 
 #include "app/app.h"
+#include "app/cmd/copy_region.h"
 #include "app/context.h"
 #include "app/document.h"
 #include "app/document_api.h"
@@ -22,6 +23,7 @@
 #include "render/render.h"
 
 #include <memory>
+#include <sstream>
 
 using namespace app;
 using namespace doc;
@@ -132,6 +134,53 @@ TEST(DocumentApi, GroupUngroupAndCrossParentMoveLayer)
   doc->close();
 }
 
+TEST(DocumentApi, CopyRegionClipsBothImagesAndPreservesHoles)
+{
+  TestContextT<app::Context> ctx;
+  ImageRef src(Image::create(IMAGE_INDEXED, 7, 5));
+  ImageRef dst(Image::create(IMAGE_INDEXED, 6, 6));
+  clear_image(dst.get(), 42);
+  for (int y = 0; y < 5; ++y)
+    for (int x = 0; x < 7; ++x)
+      put_pixel(src.get(), x, y, y * 7 + x);
+  gfx::Region region(gfx::Rect(-3, -2, 14, 10));
+  region -= gfx::Region(gfx::Rect(3, 1, 2, 2));
+  app::cmd::CopyRegion copy(dst.get(), src.get(), region, gfx::Point(-2, 2));
+  auto check = [&](bool applied)
+  {
+    for (int y = 0; y < 6; ++y)
+      for (int x = 0; x < 6; ++x)
+      {
+        const gfx::Point pt(x + 2, y - 2);
+        const bool changed = applied && src->bounds().contains(pt) && region.contains(pt);
+        EXPECT_EQ(changed ? src->getPixel(pt.x, pt.y) : 42u, dst->getPixel(x, y));
+      }
+  };
+  copy.execute(&ctx);
+  check(true);
+  copy.undo();
+  check(false);
+  copy.redo();
+  check(true);
+}
+
+TEST(DocumentApi, PaintWireFormat)
+{
+  std::istringstream input("V4 2 2\r\n0 1\r\n\r\n3 9 4294967295 0\r\n-1 1\nCard\n2 7 42 1");
+  auto request = readPaintRequest(input);
+  ASSERT_EQ(2u, request.batches.size());
+  EXPECT_EQ(0xffffffffu, request.batches[0].pixels.at(0).color);
+  EXPECT_FALSE(request.batches[0].pixels.at(0).paletteIndex);
+  EXPECT_EQ("Card", request.batches[1].layerPath);
+  EXPECT_TRUE(request.batches[1].pixels.at(0).paletteIndex);
+  EXPECT_EQ(42u, request.batches[1].pixels.at(0).color);
+  for (auto line : {"", "0 1 2", "0 1 2 3", "0 1 4294967296 0", "0 1 2x 0", "0 1 2 0 1"})
+  {
+    std::istringstream malformed(std::string("V4 0 1\n0 1\n\n") + line);
+    EXPECT_THROW(readPaintRequest(malformed), std::runtime_error);
+  }
+}
+
 TEST(DocumentApi, FixedPaintBoundsPreserveCelAndCachedFrame)
 {
   // ExpandCelCanvas and undo need the process-wide app (see fill_stroke_mask_tests).
@@ -182,5 +231,34 @@ TEST(DocumentApi, FixedPaintBoundsPreserveCelAndCachedFrame)
   doc->undoHistory()->undo();
   compare();
   EXPECT_EQ(gfx::Rect(27, 16, 7, 4), layer->cel(0)->bounds());
+
+  // Scattered paint must leave gaps intact even when the redraw is
+  // coalesced. Repeat a coordinate to check last-write-wins ordering.
+  paint({{5, 4, a}, {74, 55, b}});
+  std::vector<PaintPixel> patch;
+  for (int y = 54; y >= 5; --y)
+    for (int x = 6 + (y % 2); x < 74; x += 2)
+      patch.push_back({x, y, b});
+  patch.push_back({27, 16, b});
+  patch.push_back({27, 16, a});
+  paint(std::move(patch));
+  auto check = [&](bool applied)
+  {
+    ASSERT_EQ(gfx::Rect(5, 4, 70, 52), layer->cel(0)->bounds());
+    auto* image = layer->cel(0)->image();
+    for (int y = 5; y <= 54; ++y)
+      for (int x = 6; x < 74; ++x)
+      {
+        auto color = (x == 27 && y == 16) ? a : (x == 33 && y == 19) ? b : 0;
+        if (applied && (x + y) % 2 == 0)
+          color = b;
+        EXPECT_EQ(color, image->getPixel(x - 5, y - 4));
+      }
+  };
+  check(true);
+  doc->undoHistory()->undo();
+  check(false);
+  doc->undoHistory()->redo();
+  check(true);
   doc->close();
 }

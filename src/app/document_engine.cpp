@@ -19,6 +19,7 @@
 #include "doc/primitives.h"
 #include "doc/sprite.h"
 #include "render/render.h"
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 namespace app
@@ -127,6 +128,47 @@ doc::Layer* resolveWorkshopTargetLayer(doc::Sprite* sprite, doc::Layer* activeLa
   return activeLayer;
 }
 
+// Numeric wire pixels contain only unsigned decimal fields. Read the
+// buffered bytes directly to avoid per-field locale and line allocations
+// on the UI worker. Reject overflow before narrowing to a coordinate.
+static void readPaintPixel(std::streambuf& in, PaintPixel& pixel, bool mixed)
+{
+  auto c = in.sgetc();
+  auto number = [&]<typename T>(T& value)
+  {
+    while (c == ' ' || c == '\t')
+      c = in.snextc();
+    if (c < '0' || c > '9')
+      throw std::runtime_error("Malformed pixel entry.");
+    uint64_t n = 0;
+    do
+    {
+      n = n * 10 + (c - '0');
+      if (n > std::numeric_limits<T>::max())
+        throw std::runtime_error("Pixel value out of range.");
+      c = in.snextc();
+    } while (c >= '0' && c <= '9');
+    value = n;
+  };
+  number(pixel.x);
+  number(pixel.y);
+  number(pixel.color);
+  if (mixed)
+  {
+    int kind;
+    number(kind);
+    if (kind > 1)
+      throw std::runtime_error("Invalid pixel color kind");
+    pixel.paletteIndex = kind == 1;
+  }
+  while (c == ' ' || c == '\t' || c == '\r')
+    c = in.snextc();
+  if (c == '\n')
+    in.sbumpc();
+  else if (c != std::char_traits<char>::eof())
+    throw std::runtime_error("Unexpected pixel data.");
+}
+
 PaintRequest readPaintRequest(std::istream& input)
 {
   PaintRequest req;
@@ -164,18 +206,8 @@ PaintRequest readPaintRequest(std::istream& input)
       if (!spec.layerPath.empty() && spec.layerPath.back() == '\r')
         spec.layerPath.pop_back();
       spec.pixels.resize(count);
-      for (int i = 0; i < count; ++i)
-      {
-        if (!(input >> spec.pixels[i].x >> spec.pixels[i].y >> spec.pixels[i].color))
-          throw std::runtime_error("Malformed pixel entry.");
-        if (firstToken == "V4")
-        {
-          int kind;
-          if (!(input >> kind) || (kind != 0 && kind != 1))
-            throw std::runtime_error("Invalid pixel color kind");
-          spec.pixels[i].paletteIndex = kind == 1;
-        }
-      }
+      for (auto& pixel : spec.pixels)
+        readPaintPixel(*input.rdbuf(), pixel, firstToken == "V4");
       batches.push_back(std::move(spec));
     }
   }
@@ -392,6 +424,19 @@ doc::color_t resolvePaintColor(const doc::Sprite* sprite, const doc::Layer* laye
   return index;
 }
 
+// Merge similarly sized regions. Appending individual scattered pixels
+// repeatedly scans the growing region and becomes quadratic. Preserve the
+// input order for duplicate pixels and for the inverse paint journal.
+static gfx::Region paintRegion(const PaintPixel* pixels, size_t count)
+{
+  if (count == 1)
+    return gfx::Region(gfx::Rect(pixels->x, pixels->y, 1, 1));
+  const auto mid = count / 2;
+  auto region = paintRegion(pixels, mid);
+  region |= paintRegion(pixels + mid, count - mid);
+  return region;
+}
+
 PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore, render::Render* viewport)
 {
   auto* ctx = &m_ctx;
@@ -415,6 +460,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     doc::Layer* layer = nullptr;
     gfx::Region region;
     std::vector<PaintPixel> pixels;
+    gfx::Rect bounds;
   };
   std::vector<ResolvedBatch> resolved;
   resolved.reserve(batches.size());
@@ -431,17 +477,18 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     if (!layer->isImage() || !layer->isVisibleHierarchy() || !layer->isEditableHierarchy())
       throw std::runtime_error("Choose a visible, unlocked image layer (check parent group visibility/lock).");
 
-    gfx::Region reg;
+    if (b.pixels.empty())
+      throw std::runtime_error("Empty paint batch");
+    gfx::Rect extent;
     auto pixels = b.pixels;
     for (auto& p : pixels)
     {
       if (p.x < 0 || p.y < 0 || p.x >= sprite->width() || p.y >= sprite->height())
         throw std::runtime_error("A pixel is outside the sprite.");
+      extent |= gfx::Rect(p.x, p.y, 1, 1);
       p.color = resolvePaintColor(sprite, layer, frame, p, request.nativePixels);
-      reg |= gfx::Region(gfx::Rect(p.x, p.y, 1, 1));
     }
-    totalRegion |= reg;
-    resolved.push_back(ResolvedBatch{layer, std::move(reg), std::move(pixels)});
+    resolved.push_back(ResolvedBatch{layer, {}, std::move(pixels), extent});
   }
 
   PaintResult result{frame, resolved.back().layer, {}};
@@ -463,19 +510,30 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     }
   }
   const auto cached = viewport ? viewport->cachedFrameKey(sprite, frame) : 0;
-  auto repaint = totalRegion.bounds();
+  gfx::Rect repaint;
   Transaction tx(ctx, "Workshop pixel edit");
-  for (const auto& rb : resolved)
+  for (auto& rb : resolved)
   {
     // Interior overwrites cannot change cel bounds. Avoid an entire
     // canvas expansion and trim for a tiny patch on a large image.
     const auto existing = rb.layer->cel(frame);
-    const auto bounds = rb.region.bounds();
-    if (existing && existing->bounds().contains(bounds) && int64_t(bounds.w) * bounds.h <= 262144 &&
-        std::none_of(rb.pixels.begin(), rb.pixels.end(),
-                     [&](const PaintPixel& p) { return p.color == existing->image()->maskColor(); }))
+    const auto bounds = rb.bounds;
+    repaint |= bounds;
+    const auto area = int64_t(bounds.w) * bounds.h;
+    const bool interior = existing && existing->bounds().contains(bounds) && area <= 262144 &&
+                          std::none_of(rb.pixels.begin(), rb.pixels.end(),
+                                       [&](const PaintPixel& p) { return p.color == existing->image()->maskColor(); });
+    // Copy gaps from the current cel for compact batches. Check at execution
+    // time since an earlier batch can grow, trim or delete the same cel.
+    const bool rectangularCopy = interior && rb.pixels.size() > 64 && area <= 8 * int64_t(rb.pixels.size());
+    rb.region = rectangularCopy ? gfx::Region(bounds) : paintRegion(rb.pixels.data(), rb.pixels.size());
+    totalRegion |= rb.region;
+    if (interior)
     {
       doc::ImageRef patch(doc::Image::create(sprite->pixelFormat(), bounds.w, bounds.h));
+      if (rectangularCopy)
+        patch->copy(existing->image(),
+                    gfx::Clip(0, 0, bounds.x - existing->x(), bounds.y - existing->y(), bounds.w, bounds.h));
       for (const auto& p : rb.pixels)
         put_pixel(patch.get(), p.x - bounds.x, p.y - bounds.y, p.color);
       auto local = rb.region;

@@ -13,6 +13,7 @@
 
 #include "render/render.h"
 
+#include "doc/blend_funcs.h"
 #include "doc/blend_mode.h"
 #include "doc/cel.h"
 #include "doc/context.h"
@@ -27,6 +28,31 @@
 
 using namespace doc;
 using namespace render;
+
+TEST(Render, NormalRgbRowsMatchClippedBlend)
+{
+  ImageRef src(Image::create(IMAGE_RGB, 257, 3));
+  ImageRef dst(Image::create(IMAGE_RGB, 259, 4));
+  const auto mask = rgba(1, 2, 3, 255);
+  src->setMaskColor(mask);
+  for (int y = 0; y < 3; ++y)
+    for (int x = 0; x < 257; ++x)
+      put_pixel(src.get(), x, y, x == 4 ? mask : rgba(17 + y, 24, 209, x & 255));
+
+  for (const int opacity : {0, 1, 128, 254, 255})
+    for (const int alpha : {0, 127, 255})
+    {
+      const auto bg = rgba(220, 57, 90, alpha);
+      clear_image(dst.get(), bg);
+      composite_image(dst.get(), src.get(), nullptr, -1, 2, opacity, BlendMode::NORMAL);
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 259; ++x)
+        {
+          const auto pixel = y >= 2 && x < 256 ? src->getPixel(x + 1, y - 2) : mask;
+          EXPECT_EQ(pixel == mask ? bg : rgba_blender_normal(bg, pixel, opacity), dst->getPixel(x, y));
+        }
+    }
+}
 
 template <typename T> class RenderAllModes : public testing::Test
 {
