@@ -387,7 +387,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (shared && !selectionOnly && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
           throw new Error('Use the document service for shared edits');
         if (shared && data.action === 'apply-commit') {
-          const bytes = new TextEncoder().encode(data.body);
+          const bytes = data.body instanceof Uint8Array ? data.body : new TextEncoder().encode(data.body);
           const ptr = Module._reserveSharedCommit(bytes.length);
           if (!ptr) throw new Error('Invalid shared commit size');
           liveHeapU8().set(bytes, ptr);
@@ -475,13 +475,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     connection.onmessage = handleHostMessage;
     if (ready) {
       publishWatchdogSharedMemory();
-      connection.postMessage({ type: 'ready', documentProtocol: 1 });
+      connection.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true });
     }
   });
   Module.projectFileReady = () => {
     ready = true;
     publishWatchdogSharedMemory();
-    connection?.postMessage({ type: 'ready', documentProtocol: 1 });
+    connection?.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true });
   };
   function sendSaveBufferToHost(bytes) {
     const id = ++serial;

@@ -119,6 +119,7 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
   e.Module.projectFileReady();
   e.attach(e.parent, e.origin);
   e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared: true } });
+  assert.equal(e.events.find(event => event.type === "ready").binaryCommits, true);
   e.events.length = 0;
   const send = body => e.port.onmessage({ data: { type: "editor-operation", id: "remote", action: "apply-commit", body } });
   const pan = () => e.listeners.pointermove({ buttons: 4 });
@@ -147,6 +148,16 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
   timeout();
   posted();
   check(large);
+  // A verified message is a subarray after a digest prefix. Only its
+  // UTF-8 body belongs in the editor, even with a non-ASCII layer name.
+  const binary = body => new TextEncoder().encode("f".repeat(64) + "\n" + body).subarray(65);
+  send(binary(small));
+  check(small);
+  send(binary(large));
+  timeout();
+  check(large);
+  send(binary(""));
+  assert.equal(e.events.pop().type, "operation-failed");
   send("");
   assert.equal(e.events.pop().type, "operation-failed");
 });
