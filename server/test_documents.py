@@ -144,6 +144,30 @@ async def check(worker, source):
                 await reopened.close()
             doc.reader.proc.kill()
             await doc.reader.proc.wait()
+            # A verified join must never have to read a mutable project file.
+            join = {"action": "join", "verified": True, "binary": True}
+            with patch.object(
+                Path, "read_bytes", side_effect=AssertionError("disk read")
+            ):
+                compact = await doc.request(None, ["read"], join)
+            assert compact["snapshotRevision"] == 4 and compact["revision"] == 5
+            assert compact["bytes"] == target.read_bytes()
+            assert compact["chain"] == doc.history[3]["chain"]
+            assert compact["changes"] == [doc.change(doc.history[4])]
+            assert compact["snapshotHash"] == doc.disk_hash
+
+            # A replacement render worker needs only the unsaved fifth edit.
+            with patch.object(doc.reader, "rpc", wraps=rpc) as observed:
+                await doc.query("a", ["read"], render, authorized)
+                paints = [
+                    c.args[0]
+                    for c in observed.call_args_list
+                    if c.args[0].startswith("paint ")
+                ]
+                assert len(paints) == 1
+            assert doc.reader.cursor == 5
+            assert await doc.reader.rpc("render 0") == await doc.rpc("render 0")
+
             # Revocation during file sync must prevent publication.
             original = target.read_bytes()
             stage = doc.stage_export
@@ -206,6 +230,7 @@ async def check(worker, source):
                     for i, (started, proceed) in enumerate(gates):
                         await asyncio.wait_for(started.wait(), 3)
                         assert doc.saved == 4 and subscriber.empty()
+                        assert await doc.request(None, ["read"], join) == compact
                         if i == 1:
                             save.cancel()
                             await asyncio.sleep(0)
@@ -222,6 +247,9 @@ async def check(worker, source):
                 else:
                     raise AssertionError("Cancelled save returned success")
             assert doc.saved == 5 and not doc.read_lock.locked()
+            final = await doc.request(None, ["read"], join)
+            assert final["snapshotRevision"] == 5 and not final["changes"]
+            assert final["bytes"] == target.read_bytes()
             assert subscriber.get_nowait() == {"type": "exported", "saved": 5}
             await doc.close()
             target.write_bytes(b"external change")

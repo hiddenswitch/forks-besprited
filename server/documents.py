@@ -17,6 +17,7 @@ from collections import defaultdict
 from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed
@@ -85,22 +86,29 @@ def require_int(n, limit):
     return n
 
 
+class RasterCheckpoint(NamedTuple):
+    revision: int
+    digest: str
+    data: bytes
+
+
 class NativeWorker:
     def __init__(self, worker, state, initial):
         self.worker = worker
         self.state = state
         self.initial = initial
+        self.initial_hash = digest(initial)
         self.proc = None
         self.cursor = 0
         self.last_response = None
         self.started_rpc = None
 
-    async def launch(self):
+    async def launch(self, checkpoint=None):
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.cursor = 0
+        self.cursor = checkpoint.revision if checkpoint else 0
         self.last_render = None
         source = self.state / "initial.aseprite"
-        source.write_bytes(self.initial)
+        source.write_bytes(checkpoint.data if checkpoint else self.initial)
         self.output = self.state / "export.aseprite"
         self.proc = await asyncio.create_subprocess_exec(
             self.worker,
@@ -118,7 +126,6 @@ class NativeWorker:
         )
 
         self.meta = await self.rpc("layers")
-        self.initial_hash = digest(self.initial)
         self.structure_revision = 0
         self.image_ids = {}
         self.layer_ids = [f"original-layer-{i}" for i in range(self.meta["layerCount"])]
@@ -199,9 +206,11 @@ class NativeWorker:
                     return result
         raise RuntimeError("Document worker exited")
 
-    async def follow(self, events, rev):
+    async def follow(self, events, rev, checkpoint=None):
         if not self.proc or self.proc.returncode is not None:
-            await self.launch()
+            await self.launch(
+                checkpoint if checkpoint and checkpoint.revision <= rev else None
+            )
         for e in events[self.cursor : rev]:
             if "structure" in e:
                 await self.rpc(e["structure"])
@@ -255,14 +264,19 @@ class Document(NativeWorker):
         ).fetchone()
         if source != str(self.path):
             raise ValueError("Journal belongs to another document")
+        self.first_structure = None
+        self.raster_checkpoint = None
         self.recover_export()
         super().__init__(worker, state, self.initial)
         self.reader = NativeWorker(worker, state / "reader", self.initial)
         self.read_lock = asyncio.Lock()
 
-    def recover_export(self, current=None):
-        if current is None:
-            current = digest(self.path.read_bytes())
+    def recover_export(self, published=None):
+        if published is None:
+            data = self.path.read_bytes()
+            current = digest(data)
+        else:
+            current, data = published
         row = self.db.execute(
             "SELECT revision FROM exports WHERE hash=? ORDER BY revision DESC LIMIT 1",
             (current,),
@@ -278,6 +292,12 @@ class Document(NativeWorker):
         self.saved = row[0]
         self.disk_hash = current
         self.exported_at = exported_at
+        # Readers can skip a saved raster prefix. Keep replaying all structural
+        # commands because later undo can refer to the native command stack.
+        if self.saved and (
+            self.first_structure is None or self.saved < self.first_structure
+        ):
+            self.raster_checkpoint = RasterCheckpoint(self.saved, current, data)
 
     def pixel_key(self, frame, layer, x, y):
         target = self.layer_ids[layer]
@@ -401,6 +421,14 @@ class Document(NativeWorker):
             (previous + "\n" + (event.get("structure") or encode(event))).encode()
         )
         self.history.append(event)
+        if "structure" in event and self.first_structure is None:
+            self.first_structure = event["revision"]
+            # On cold start the export was loaded before examining the journal.
+            if (
+                self.raster_checkpoint
+                and self.raster_checkpoint.revision >= self.first_structure
+            ):
+                self.raster_checkpoint = None
         for layer, x, y, _ in event["pixels"]:
             key = self.pixel_key(event["frame"], layer, x, y)
             self.touched[key] = event["revision"]
@@ -471,7 +499,7 @@ class Document(NativeWorker):
         tmp.flush()
         os.fchmod(tmp.fileno(), self.path.stat().st_mode & 0o777)
         os.fsync(tmp.fileno())
-        return digest(data)
+        return digest(data), data
 
     def sync_export(self):
         fd = os.open(self.path.parent, os.O_DIRECTORY)
@@ -487,7 +515,7 @@ class Document(NativeWorker):
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
-                new_hash = await asyncio.to_thread(self.stage_export, output, tmp)
+                new_hash, data = await asyncio.to_thread(self.stage_export, output, tmp)
             stamp = await asyncio.to_thread(self.check_source)
             if authorized and not await authorized():
                 raise ValueError("Access revoked")
@@ -503,7 +531,7 @@ class Document(NativeWorker):
             published = await asyncio.to_thread(self.sync_export)
             if published != new_hash:
                 raise ValueError("External edit detected")
-            self.recover_export(published)
+            self.recover_export((published, data))
             # New edits may already have committed beyond this checkpoint.
             self.broadcast(
                 {"type": "exported", "saved": self.saved}, self.export_watchers
@@ -686,7 +714,7 @@ class Document(NativeWorker):
                 # The captured list is append-only. A restart allocates a new one.
                 history = self.history
             try:
-                await self.reader.follow(history, rev)
+                await self.reader.follow(history, rev, self.raster_checkpoint)
                 if not await authorized():
                     raise ValueError("Access revoked")
                 return await self.read(self.reader, meta, rev, user, r, authorized)
@@ -721,13 +749,8 @@ class Document(NativeWorker):
                     raise ValueError("Invalid resume digest")
             elif r.get("headless"):
                 cursor = rev
-            elif r.get("verified") and self.saved and not self.structure_revision:
-                # A compact raster prefix needs no native structural undo commands.
-                candidate = self.path.read_bytes()
-                if digest(candidate) == self.disk_hash:
-                    cursor = self.saved
-                    source = candidate
-                    source_hash = self.disk_hash
+            elif r.get("verified") and self.raster_checkpoint:
+                cursor, source_hash, source = self.raster_checkpoint
             snapshot = b"" if resume or r.get("headless") else source
             return {
                 "snapshotRevision": cursor,

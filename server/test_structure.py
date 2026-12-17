@@ -64,6 +64,24 @@ async def check(worker):
                 await fresh.close()
             await doc.start()
             assert await doc.rpc("render 1") == a
+            # The last raster-only export is revision two. Replaying from it
+            # must preserve native structural undo, links, and layer/frame IDs.
+            join = await call("join", verified=True, binary=True)
+            assert join["snapshotRevision"] == min(len(doc.history), 2)
+            assert len(join["changes"]) == len(doc.history) - join["snapshotRevision"]
+
+            async def authorized():
+                return True
+
+            await doc.reader.close()
+            await doc.query(
+                "a",
+                ["read"],
+                {"action": "render", "generation": doc.generation},
+                authorized,
+            )
+            assert await doc.reader.rpc("render 1") == a
+            assert doc.reader.meta == doc.meta
 
         try:
             assert doc.meta["links"] == [[0, 1, 0]]
@@ -142,11 +160,26 @@ async def check(worker):
             recovered = bytes.fromhex(await doc.rpc("render 0"))
             assert recovered[36:40] == bytes([255] * 4)
             assert recovered[188:192] == bytes([0, 255, 0, 255])
+            # Cold restart after a structural export must replay from origin.
+            await call("save")
+            await doc.reader.close()
+            await doc.close()
+            doc.guard.close()
+            doc.db.close()
+            doc = Document(worker, file, root / "state")
+            await doc.start()
+            cold = await call("join", verified=True, binary=True)
+            assert cold["snapshotRevision"] == 0
+            assert cold["bytes"] == doc.initial
+            assert len(cold["changes"]) == len(doc.history)
+            assert bytes.fromhex(await doc.rpc("render 0")) == recovered
+            await call("undo")
             print("Multi-layer recovery, replay, atomic undo and redo passed")
             print(
                 "Linked erase, ABA safety, groups, flags, reparent, deletion, frame migration, replay and native undo passed"
             )
         finally:
+            await doc.reader.close()
             await doc.close()
 
 
