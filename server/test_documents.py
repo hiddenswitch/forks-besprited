@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from documents import Document
 
@@ -83,6 +84,40 @@ async def check(worker, source):
 
             async def authorized():
                 return True
+
+            async def revoked():
+                return False
+
+            render = {"action": "render", "generation": doc.generation}
+            # A short or wrongly framed response cannot be used as an image
+            # or leave the pipe misaligned for the next client.
+            for payload, message in [
+                (b'{"result":1}\n', "Invalid render length"),
+                (
+                    b'{"result":%d}\nabc'
+                    % (doc.meta["width"] * doc.meta["height"] * 4),
+                    "Incomplete render",
+                ),
+            ]:
+                await doc.reader.follow(doc.history, 4)
+                pipe = asyncio.StreamReader()
+                pipe.feed_data(payload)
+                pipe.feed_eof()
+                with patch.object(doc.reader.proc, "stdout", pipe):
+                    try:
+                        await doc.query("a", ["read"], render, authorized)
+                    except RuntimeError as error:
+                        assert message in str(error), error
+                    else:
+                        raise AssertionError("Accepted a corrupt render")
+                assert doc.reader.proc is None
+            image = await doc.query("a", ["read"], render, authorized)
+            assert image["revision"] == 4
+            await denied(doc.query("b", ["read"], render, revoked), "Access revoked")
+            with patch.object(
+                doc.reader, "rpc", side_effect=AssertionError("cache miss")
+            ):
+                assert await doc.query("b", ["read"], render, authorized) == image
 
             doc.reader.rpc = hold
             request = {"action": "save", "generation": doc.generation}

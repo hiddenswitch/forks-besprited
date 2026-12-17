@@ -164,14 +164,27 @@ int app_main(int argc, char** argv)
           out << hex[byte >> 4] << hex[byte & 15];
         out << "\"}";
       }
-      else if (op == "render")
+      else if (op == "render" || op == "render-rgba")
       {
         int frame;
         if (!(in >> frame) || frame < 0 || frame >= sprite->totalFrames())
           throw std::runtime_error("Invalid frame");
+        const auto size = int64_t(sprite->width()) * sprite->height() * 4;
+        if (op == "render-rgba" && size > 64 * 1024 * 1024)
+          throw std::runtime_error("Render exceeds 64 MiB");
         std::unique_ptr<doc::Image> image(doc::Image::create(doc::IMAGE_RGB, sprite->width(), sprite->height()));
         image->clear(0);
         render::Render().renderSprite(image.get(), sprite, frame, gfx::Clip(sprite->bounds()), render::Zoom(1, 1));
+        if (op == "render-rgba")
+        {
+          // The length line is followed by exactly that many raw bytes.
+          // Skip row padding and never delimit image data with newlines.
+          std::cout << "{\"result\":" << size << "}\n";
+          for (int y = 0; y < image->height(); ++y)
+            std::cout.write(reinterpret_cast<const char*>(image->getPixelAddress(0, y)), image->width() * 4);
+          std::cout.flush();
+          continue;
+        }
         constexpr char digits[] = "0123456789abcdef";
         out << '"';
         for (int y = 0; y < image->height(); ++y)

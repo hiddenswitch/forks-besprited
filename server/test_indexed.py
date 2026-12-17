@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-from documents import Document
+from documents import Document, png
 
 
 async def check(worker):
@@ -125,8 +126,31 @@ async def check(worker):
                 diff = (await call("inspect", query=dict(compare, frame=frame)))["data"]
                 (layer,) = diff["perLayerChanges"]
                 assert layer["changedPixels"] == diff["changedCompositePixels"] == count
-                assert layer["bounds"] == dict(x=0, y=0, width=width, height=height)
+                assert layer["bounds"] == {
+                    "x": 0,
+                    "y": 0,
+                    "width": width,
+                    "height": height,
+                }
+            # Include newline bytes from palette entry 9 and follow each
+            # binary response with a normal JSON operation on the same pipe.
+            images = []
+            for frame in range(3):
+                expected = bytes.fromhex(await doc.rpc(f"render {frame}"))
+                assert await doc.rpc(f"render-rgba {frame}") == expected
+                assert await doc.rpc("ping") is True
+                image = await call("render", frame=frame)
+                assert image == {"revision": 0, "png": png(8, 8, expected)}
+                images.append(image["png"])
+            assert len(set(images)) == 3
+            original_image = await call("render", frame=0)
+            with patch.object(doc, "rpc", side_effect=AssertionError("cache miss")):
+                assert await call("render", user="b", frame=0) == original_image
+                await reject("Invalid integer", "render", frame=-1)
             await call(frame=0, pixels=mixed, expectedRevision=0)
+            updated = await call("render", frame=0)
+            assert updated["revision"] == 1 and updated["png"] != original_image["png"]
+            await reject("Stale revision", "render", frame=0, expectedRevision=0)
             diff = (await call("inspect", query=compare))["data"]
             (layer,) = diff["perLayerChanges"]
             assert layer["changedPixels"] == diff["changedCompositePixels"] == 5
@@ -141,8 +165,10 @@ async def check(worker):
             assert await slots() == painted
             await call("undo")
             assert await slots() == original
+            assert (await call("render"))["png"] == original_image["png"]
             await call("redo")
             assert await slots() == painted
+            assert (await call("render"))["png"] == updated["png"]
             await call("save")
             await doc.close()
             doc = Document(worker, file, root / "reopened")

@@ -92,6 +92,7 @@ class NativeWorker:
     async def launch(self):
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cursor = 0
+        self.last_render = None
         source = self.state / "initial.aseprite"
         source.write_bytes(self.initial)
         self.output = self.state / "export.aseprite"
@@ -177,10 +178,19 @@ class NativeWorker:
             while raw := await self.proc.stdout.readline():
                 if raw.startswith((b'{"result":', b'{"error":')):
                     msg = json.loads(raw)
-                    self.last_response = time.monotonic()
                     if "error" in msg:
                         raise ValueError(msg["error"])
-                    return msg["result"]
+                    result = msg["result"]
+                    if line.startswith("render-rgba "):
+                        size = self.meta["width"] * self.meta["height"] * 4
+                        if type(result) is not int or result != size or size > 64 << 20:
+                            raise RuntimeError("Invalid render length")
+                        try:
+                            result = await self.proc.stdout.readexactly(size)
+                        except asyncio.IncompleteReadError as exc:
+                            raise RuntimeError("Incomplete render") from exc
+                    self.last_response = time.monotonic()
+                    return result
         raise RuntimeError("Document worker exited")
 
     async def follow(self, events, rev):
@@ -562,13 +572,18 @@ class Document(NativeWorker):
             }
         if action == "render":
             frame = require_int(r.get("frame", 0), meta["totalFrames"] - 1)
-            rgba = bytes.fromhex(await worker.rpc(f"render {frame}"))
-            return {
-                "revision": rev,
-                "png": await asyncio.to_thread(
+            # Save replies, spectators and explicit captures often request
+            # the same composite. Only reuse it after validating this read.
+            key = (rev, frame)
+            if worker.last_render and worker.last_render[0] == key:
+                encoded = worker.last_render[1]
+            else:
+                rgba = await worker.rpc(f"render-rgba {frame}")
+                encoded = await asyncio.to_thread(
                     png, meta["width"], meta["height"], rgba
-                ),
-            }
+                )
+                worker.last_render = (key, encoded) if len(encoded) <= 8 << 20 else None
+            return {"revision": rev, "png": encoded}
         if action == "save":
             if (
                 self.path.is_symlink()
