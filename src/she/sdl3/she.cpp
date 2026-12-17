@@ -61,6 +61,7 @@ float get_pen_pressure()
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/threading.h>
 namespace she
 {
 // Lock-free SharedArrayBuffer watchdog telemetry readable from JS/WebWorkers even if ChromeMain
@@ -1642,8 +1643,7 @@ public:
   ~SDL3System() override
   {
     shutdown = true;
-    sleeping = false;
-    sleeping.notify_one();
+    wakeWorker();
     if (mainThread.joinable())
       mainThread.join();
     SDL_Quit();
@@ -1657,9 +1657,19 @@ public:
   std::thread::id gfxThreadId;
   std::mutex gfxMutex;
   std::vector<std::function<void()>> gfxQueue;
-  std::atomic<bool> sleeping{false};
+  std::atomic<uint32_t> sleeping{0};
   std::atomic<bool> workerParked{false};
   bool refreshing = false;
+
+  void wakeWorker()
+  {
+    sleeping.store(0, std::memory_order_release);
+#ifdef __EMSCRIPTEN__
+    emscripten_futex_wake(&sleeping, 1);
+#else
+    sleeping.notify_one();
+#endif
+  }
 
   bool isGfxThread() override { return std::this_thread::get_id() == gfxThreadId; }
 
@@ -1714,7 +1724,7 @@ public:
 #endif
       // Arm the wait before publishing the park. A refresh can claim
       // the worker immediately and clear sleeping before we reach wait().
-      sleeping.store(true, std::memory_order_release);
+      sleeping.store(1, std::memory_order_release);
       workerParked.store(true, std::memory_order_release);
 #ifdef __EMSCRIPTEN__
       // An input pump can finish between the last dequeue and parking.
@@ -1723,10 +1733,19 @@ public:
       // before the worker resumes. A synchronous gfx call must always wait.
       if (!synchronousGfx && static_cast<SDL3EventQueue*>(EventQueue::instance())->hasQueuedEvents() &&
           workerParked.exchange(false, std::memory_order_acq_rel))
-        sleeping.store(false, std::memory_order_release);
+        sleeping.store(0, std::memory_order_release);
 #endif
       if (!shutdown.load(std::memory_order_acquire))
-        sleeping.wait(true);
+      {
+#ifdef __EMSCRIPTEN__
+        // libc++ uses timed polling for atomic::wait on this target. Park
+        // on the shared word so a browser input pump can wake us directly.
+        while (sleeping.load(std::memory_order_acquire))
+          emscripten_futex_wait(&sleeping, 1, 100);
+#else
+        sleeping.wait(1);
+#endif
+      }
       workerParked.store(false, std::memory_order_release);
 #ifdef __EMSCRIPTEN__
       g_bespritedWatchdogState[6].store(0u, std::memory_order_relaxed);
@@ -1845,8 +1864,7 @@ public:
       for (auto& entry : sdl::windowIdToDisplay)
         entry.second->present();
     // Wake the worker immediately to consume newly polled events.
-    sleeping.store(false, std::memory_order_release);
-    sleeping.notify_one();
+    wakeWorker();
   }
 
   void activateApp() override
