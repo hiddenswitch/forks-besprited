@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from documents import Document, png
+from documents import Document, UndoConflict, png
 
 
 async def check(worker):
@@ -185,6 +185,46 @@ async def check(worker):
             assert (await slots())[1] == 3
             diff = (await call("inspect", query=compare))["data"]
             assert not diff["perLayerChanges"] and not diff["changedCompositePixels"]
+
+            await reject(
+                "No conflicting", "recover", direction="undo", expectedRevision=1
+            )
+            await call(user="b", frame=0, pixels=[[0, 1, 0, {"paletteIndex": 7}]])
+            try:
+                await call("undo")
+            except UndoConflict as conflict:
+                assert conflict.revision == 2
+            else:
+                raise AssertionError("Overlapping undo accepted")
+            await call(user="b", frame=0, pixels=[[0, 3, 0, {"paletteIndex": 7}]])
+            await reject(
+                "Stale revision", "recover", direction="undo", expectedRevision=2
+            )
+            await reject("Invalid structural", "structure", kind="recover")
+            before = await slots()
+            recovery = {
+                "direction": "undo",
+                "expectedRevision": 3,
+                "id": "recover",
+                "base": 3,
+            }
+            result = await call("recover", **recovery)
+            assert result["revision"] == 4
+            assert (await call("recover", **recovery))["duplicate"]
+            assert await slots() == before
+            assert not doc.meta["layers"][1]["visible"]
+            await call("save")
+            await aseprite("recover")
+            await doc.start()
+            await call("undo")
+            assert doc.meta["layerCount"] == 1 and await slots() == before
+            await call("redo")
+            assert doc.meta["layerCount"] == 2 and await slots() == before
+            await call("save")
+            await aseprite("recover")
+            print(
+                "Hidden recovery preserved duplicate indices and other edits after replay"
+            )
         finally:
             await doc.close()
 

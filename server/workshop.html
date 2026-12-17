@@ -121,6 +121,23 @@ function error(name,err,draft){
   const line=document.createElement("div");
   line.textContent=name+" · "+err.message;
   alertBox.append(line);
+  if((draft?.action==="undo"||draft?.action==="redo")&&Number.isSafeInteger(err.recoveryRevision)){
+    const tab=sessions.get(name),button=document.createElement("button");
+    button.textContent="Recover "+draft.action+" on hidden layers";
+    button.onclick=async()=>{
+      if(!tab||tab!==sessions.get(name)||!tab.opened||tab.offline||!tab.canEdit){
+        button.disabled=true;
+        line.append(" Reopen the document and retry the original action.");
+        return;
+      }
+      button.disabled=true;
+      try{
+        const result=await tab.session.submit({action:"recover",direction:draft.action,expectedRevision:err.recoveryRevision});
+        line.textContent=name+" · Hidden recovery layers created at revision "+result.revision+". Show them in the timeline to compare.";
+      }catch{} // The session displays stale revision and permission errors.
+    };
+    line.append(" ",button);
+  }
   if(draft?.action==="paint"){
     const link=document.createElement("a");
     link.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));

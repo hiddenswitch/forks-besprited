@@ -20,6 +20,7 @@
 #include "doc/sprite.h"
 #include "render/render.h"
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 namespace app
@@ -235,6 +236,68 @@ PaintRequest readPaintRequest(std::istream& input)
 }
 // Structural changes are ordered by the document journal. Retain native inverse
 // commands by journal revision so replay also reconstructs destructive undo.
+// Recover the rejected inverse on independent, hidden layers. Keep current
+// pixels outside the inverse, including the off-canvas part of an offset cel.
+static void recoverLayers(DocumentApi& api, doc::Sprite* sprite, int revision, std::string body)
+{
+  std::replace(body.begin(), body.end(), '|', '\n');
+  std::istringstream stream(body);
+  const auto patch = readPaintRequest(stream);
+  if (!patch.nativePixels || patch.frame < 0 || patch.frame >= sprite->totalFrames())
+    throw std::runtime_error("Invalid recovery frame");
+  std::map<int, std::vector<PaintPixel>> groups;
+  for (const auto& batch : patch.batches)
+  {
+    auto& pixels = groups[batch.layerIndex];
+    pixels.insert(pixels.end(), batch.pixels.begin(), batch.pixels.end());
+  }
+
+  std::vector<doc::Layer*> layers;
+  sprite->getLayersList(layers);
+  if (layers.size() + groups.size() > 65535)
+    throw std::runtime_error("Too many recovery layers");
+  int64_t remaining = 16 * 1024 * 1024;
+  for (const auto& [index, pixels] : groups)
+  {
+    auto* source = dynamic_cast<doc::LayerImage*>(sprite->indexToLayer(doc::LayerIndex(index)));
+    if (!source)
+      throw std::runtime_error("Missing recovery source");
+    auto current = source->cel(patch.frame);
+    gfx::Rect bounds = current ? current->bounds() : gfx::Rect();
+    for (const auto& pixel : pixels)
+    {
+      if (!sprite->bounds().contains(gfx::Point(pixel.x, pixel.y)))
+        throw std::runtime_error("Invalid recovery pixel");
+      bounds |= gfx::Rect(pixel.x, pixel.y, 1, 1);
+    }
+    remaining -= int64_t(bounds.w) * bounds.h;
+    if (remaining < 0 || bounds.w > 65535 || bounds.h > 65535)
+      throw std::runtime_error("Recovery exceeds image budget");
+
+    doc::ImageRef image(doc::Image::create(sprite->pixelFormat(), bounds.w, bounds.h));
+    image->setMaskColor(sprite->transparentColor());
+    image->clear(sprite->transparentColor());
+    if (current)
+      doc::copy_image(image.get(), current->image(), current->x() - bounds.x, current->y() - bounds.y);
+    for (const auto& pixel : pixels)
+      put_pixel(image.get(), pixel.x - bounds.x, pixel.y - bounds.y,
+                resolvePaintColor(sprite, source, patch.frame, pixel, true));
+
+    auto layer = std::make_unique<doc::LayerImage>(sprite);
+    layer->setName("Recovery " + std::to_string(revision) + " - Layer " + std::to_string(index));
+    layer->setVisible(false);
+    layer->setOpacity(source->opacity());
+    layer->setBlendMode(source->blendMode());
+    auto cel = std::make_shared<doc::Cel>(patch.frame, image);
+    cel->setPosition(bounds.origin());
+    if (current)
+      cel->setOpacity(current->opacity());
+    layer->addCel(cel);
+    api.addLayer(sprite->folder(), layer.get(), sprite->folder()->getLastLayer());
+    layer.release();
+  }
+}
+
 std::string DocumentEngine::structure(std::istream& input, bool journaled, int* localFrame)
 {
   std::string version, op, name;
@@ -278,7 +341,9 @@ std::string DocumentEngine::structure(std::istream& input, bool journaled, int* 
       throw std::runtime_error("Repeated structure revision");
     Transaction tx(&m_ctx, "Document structure", journaled ? DoesntModifyDocument : ModifyDocument);
     DocumentApi api(doc, tx);
-    if (op == "insert-frame" || op == "delete-frame" || op == "move-frame")
+    if (op == "recover" && journaled)
+      recoverLayers(api, sprite, revision, name);
+    else if (op == "insert-frame" || op == "delete-frame" || op == "move-frame")
     {
       const int count = sprite->totalFrames();
       if (index < 0 || index > count || (index == count && op != "insert-frame"))

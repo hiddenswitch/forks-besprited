@@ -83,6 +83,13 @@ async def check(worker):
             await call("paint", frame=0, pixels=[[0, 6, 5, 4294967295]])
             await call("paint", user="b", frame=1, pixels=[[0, 6, 5, 4278255360]])
             await reject("Conflict", "undo")
+            # A linked edit from another frame blocks undo on this one.
+            await call("recover", direction="undo", expectedRevision=len(doc.history))
+            assert not doc.meta["layers"][-1]["visible"]
+            assert doc.meta["links"] == [[0, 1, 0]]
+            await verify()
+            await call("undo")
+            await verify()
             await call(kind="add-group", name="Kitchen", after=0)
             await call(kind="move-layer", index=0, parent=1)
             assert doc.meta["layers"][0]["path"] == "Kitchen/Layer 1"
@@ -109,6 +116,33 @@ async def check(worker):
             await call("undo")
             await call("undo")
             await verify()
+            # Recover a blocked redo with two sources in one transaction.
+            await call(kind="add-layer", name="Second", after=1, parent=2)
+            await call(
+                "paint", frame=0, pixels=[[1, 1, 1, 4294967295], [2, 7, 5, 4278255360]]
+            )
+            await call("undo")
+            await call("paint", user="b", frame=0, pixels=[[2, 7, 5, 4294967295]])
+            await reject("Conflict", "redo")
+            depth = doc.meta["layerCount"]
+            before = await doc.rpc("render 0")
+            await call("recover", direction="redo", expectedRevision=len(doc.history))
+            assert doc.meta["layerCount"] == depth + 2
+            assert not any(l["visible"] for l in doc.meta["layers"][-2:])
+            assert await doc.rpc("render 0") == before
+            await call("save")
+            await doc.start()
+            await call("undo")
+            assert doc.meta["layerCount"] == depth
+            assert await doc.rpc("render 0") == before
+            await call("redo")
+            assert doc.meta["layerCount"] == depth + 2
+            await call(kind="flags", index=depth, visible=True)
+            await call(kind="flags", index=depth + 1, visible=True)
+            recovered = bytes.fromhex(await doc.rpc("render 0"))
+            assert recovered[36:40] == bytes([255] * 4)
+            assert recovered[188:192] == bytes([0, 255, 0, 255])
+            print("Multi-layer recovery, replay, atomic undo and redo passed")
             print(
                 "Linked erase, ABA safety, groups, flags, reparent, deletion, frame migration, replay and native undo passed"
             )

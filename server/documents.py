@@ -23,6 +23,12 @@ from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
 
 
+class UndoConflict(ValueError):
+    def __init__(self, message, revision):
+        super().__init__(message)
+        self.revision = revision
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -275,11 +281,15 @@ class Document(NativeWorker):
         fid = self.frame_ids[frame]
         return (self.image_ids.get((target, fid), fid), target, x, y)
 
-    def structure(self, user, r, revision, target=None):
+    def structure(self, user, r, revision, target=None, recovery=None):
         action = r["action"]
         if r["base"] != revision:
             raise ValueError("Refresh before changing structure")
-        if target:
+        if recovery is not None:
+            original = revision + 1
+            body = encode(recovery).replace("\n", "|")
+            command = f"S1 {original} recover -1 -1 -1 -1 -1 -1 {body}"
+        elif target:
             original = target["source"]
             if any(e["author"] != user for e in self.history[target["revision"] :]):
                 raise ValueError("Conflict with a later author's edit")
@@ -357,7 +367,7 @@ class Document(NativeWorker):
                 for j, i in enumerate(permutation)
             ]
             frames = self.frame_ids.copy()
-            _, _, op, index, _, after, *_ = event["structure"].split()
+            _, _, op, index, _, after, *_ = event["structure"].split(maxsplit=6)
             if op == "insert-frame":
                 frames.insert(int(index), f"frame-{revision}")
             elif op == "delete-frame":
@@ -475,6 +485,11 @@ class Document(NativeWorker):
             type(r["expectedRevision"]) is not int or r["expectedRevision"] != revision
         ):
             raise ValueError("Stale revision")
+        recovering = action == "recover"
+        if recovering:
+            action = r.get("direction")
+            if action not in ("undo", "redo") or "expectedRevision" not in r:
+                raise ValueError("Recovery requires a direction and revision")
         if action in ("undo", "redo"):
             stack = (self.undo if action == "undo" else self.redo)[user]
             if not stack:
@@ -483,10 +498,17 @@ class Document(NativeWorker):
             if base != revision:
                 raise ValueError("Refresh before undo or redo")
             if "structure" in target:
+                if recovering:
+                    raise ValueError("Only pixel conflicts can be recovered")
                 return self.structure(user, r, revision, target)
+            indices = {layer: i for i, layer in enumerate(self.layer_ids)}
+            if target["frameId"] not in self.frame_ids or not set(
+                target["layerIds"].values()
+            ).issubset(indices):
+                raise ValueError("The original frame or layer no longer exists")
             frame = self.frame_ids.index(target["frameId"])
             pixels = [
-                [self.layer_ids.index(target["layerIds"][str(layer)]), x, y, color]
+                [indices[target["layerIds"][str(layer)]], x, y, color]
                 for layer, x, y, color in target["before"]
             ]
             native = True
@@ -533,7 +555,21 @@ class Document(NativeWorker):
             ):
                 continue
             if last > base:
-                raise ValueError(f"Conflict at layer {layer}, pixel {x},{y}")
+                message = f"Conflict at layer {layer}, pixel {x},{y}"
+                if recovering:
+                    # Only the author's journal preimage supplies pixels. Never
+                    # trust replacement values or a target layer from the client.
+                    return self.structure(
+                        user,
+                        r,
+                        revision,
+                        recovery={"pixels": pixels, "frame": frame, "native": True},
+                    )
+                if action in ("undo", "redo"):
+                    raise UndoConflict(message, revision)
+                raise ValueError(message)
+        if recovering:
+            raise ValueError("No conflicting pixels to recover")
         return {
             "action": action,
             "author": user,
@@ -992,6 +1028,11 @@ async def run(config, worker, state, port, config_path=None):
                         if not doc.proc or doc.proc.returncode is not None:
                             await doc.start()
                         result = await doc.request(user, rights, r)
+                    except UndoConflict as error:
+                        result = {
+                            "error": str(error),
+                            "recoveryRevision": error.revision,
+                        }
                     except (ValueError, KeyError, TypeError) as error:
                         result = {"error": str(error)}
                     except Exception:
