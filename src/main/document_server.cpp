@@ -5,6 +5,7 @@
 #include "app/document.h"
 #include "app/document_engine.h"
 #include "app/file/file.h"
+#include "doc/frame_tag.h"
 #include "doc/layer.h"
 #include "doc/site.h"
 #include "doc/sprite.h"
@@ -34,10 +35,25 @@ class WorkerContext final : public app::Context
   }
 };
 
+bool equivalentTag(const doc::FrameTag* a, const doc::FrameTag* b)
+{
+  if (a->fromFrame() != b->fromFrame() || a->toFrame() != b->toFrame() || a->name() != b->name() ||
+      a->color() != b->color() || a->aniDir() != b->aniDir() || a->repeat() != b->repeat())
+    return false;
+  // When only some tags carry metadata the writer fills missing slots
+  // with an empty flags word to keep subsequent chunks aligned.
+  const auto& bytes = b->aseUserData();
+  return a->aseUserData() == bytes || (a->aseUserData().empty() && bytes.size() == 4 &&
+                                       std::all_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte == 0; }));
+}
+
 bool equivalent(doc::Sprite* a, doc::Sprite* b)
 {
   if (a->pixelFormat() != b->pixelFormat() || a->transparentColor() != b->transparentColor() ||
       app::DocumentEngine::layers(a, nullptr, 0) != app::DocumentEngine::layers(b, nullptr, 0))
+    return false;
+  if (a->totalFrames() != b->totalFrames() || !std::equal(a->frameTags().begin(), a->frameTags().end(),
+                                                          b->frameTags().begin(), b->frameTags().end(), equivalentTag))
     return false;
   if (a->slices().size() != b->slices().size())
     return false;

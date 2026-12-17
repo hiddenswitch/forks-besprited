@@ -15,19 +15,23 @@ async def check(worker):
     with tempfile.TemporaryDirectory() as root:
         root = Path(root)
         file = root / "indexed.aseprite"
-        await asyncio.to_thread(
-            subprocess.run,
-            [
-                os.environ.get("ASEPRITE", "aseprite"),
-                "-b",
-                "--script-param",
-                f"dest={file}",
-                "--script",
-                Path(__file__).with_name("indexed.lua"),
-            ],
-            check=True,
-            timeout=10,
-        )
+
+        async def aseprite(param):
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    os.environ.get("ASEPRITE", "aseprite"),
+                    "-b",
+                    "--script-param",
+                    f"{param}={file}",
+                    "--script",
+                    Path(__file__).with_name("indexed.lua"),
+                ],
+                check=True,
+                timeout=10,
+            )
+
+        await aseprite("dest")
         doc = Document(worker, file, root / "state")
         await doc.start()
         counter = 0
@@ -171,6 +175,7 @@ async def check(worker):
             assert (await call("render"))["png"] == updated["png"]
             await call("save")
             await doc.close()
+            await aseprite("verify")
             doc = Document(worker, file, root / "reopened")
             await doc.start()
             assert await slots() == painted

@@ -93,7 +93,7 @@ See [portable hierarchy and text tags](../tools/layer-metadata.md) for the offli
 
 ### Animation tags
 
-The shared loader and the browser preserve each tag’s following ASE user-data chunk in file order, including its color, text and opaque property bytes. Tags retain repeat counts across export. Metadata is limited to 16 MiB per tag. Orphan user data and unsupported layer or cel property maps still fail strict import. The shared editor does not expose tag editing. Verify new animation sources on copies and reopen the exported files in Aseprite.
+The shared loader and the browser preserve each tag’s following ASE user-data chunk in file order, including its color, text and opaque property bytes. Tags retain repeat counts across export. Before publishing an export, the worker reopens it and compares frame counts, tag order, ranges, names, directions, repeats, colors and metadata bytes. A missing metadata slot may become a zero flags word when other tags carry metadata. Metadata is limited to 16 MiB per tag. Orphan user data and unsupported layer or cel property maps still fail strict import. The shared editor does not expose tag editing. Verify new animation sources on copies and reopen the exported files in Aseprite.
 
 ### Indexed paint
 
