@@ -182,16 +182,16 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
-  // Give the next pan sample priority over a large paint or replica update.
-  // Post a task so SDL can queue the whole input event before the edit.
+  // Let the worker finish a pan before starting a large paint or replica update.
+  // The flip notification can arrive while WASM holds a lock. Only post a task.
   // The timer also releases the edit if the pointer stops moving.
   let lastPan = -Infinity;
   let pendingCommit;
   window.addEventListener('pointermove', event => {
     if (event.buttons !== 4) return;
     lastPan = performance.now();
-    if (pendingCommit) pendingCommit();
   }, {passive: true});
+  Module._postPendingEdit = () => pendingCommit?.();
 
   function queueEdit(body) {
     const bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(body);

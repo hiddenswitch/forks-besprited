@@ -182,7 +182,7 @@ let opSeq = 0;
 if (!${process.env.BENCH_SHARED === "1"}) iframe.addEventListener("load", () => {
   const { port1, port2 } = new MessageChannel();
   window.__port = port1;
-  window.__runOperation = (payload) => new Promise((resolve, reject) => {
+  window.__runBespritedOperation = window.__runOperation = (payload) => new Promise((resolve, reject) => {
     const id = "bench-op-" + (++opSeq);
     const timer = setTimeout(() => reject(new Error("Operation timeout: " + id)), 60000);
     function onMsg({ data }) {
@@ -819,14 +819,16 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     await page.waitForTimeout(260);
 
     const useV4 = !authority && !!process.env.BESPRITED_MCP_DIR && await page.evaluate(() => window.__paintV4);
-    const hostPayload = useV4
-      ? require(path.resolve(process.env.BESPRITED_MCP_DIR, "dist/paint-transport.js")).hostPayload
-      : (body) => body.action === "paint" ? JSON.stringify(body) : body;
+    const transport = useV4
+      ? require(path.resolve(process.env.BESPRITED_MCP_DIR, "dist/paint-transport.js"))
+      : {};
+    const hostPayload = transport.hostPayload ??
+      ((body) => body.action === "paint" ? JSON.stringify(body) : body);
     const mcpTrafficPromise = (async () => {
       const execute = (body) =>
         authority ? authority.execute(body) : page.evaluate(
-          (op) => window.__runOperation(typeof op === "string" ? JSON.parse(op) : op),
-          hostPayload(body, useV4)
+          transport.runHostOperation ?? ((op) => window.__runOperation(typeof op === "string" ? JSON.parse(op) : op)),
+          hostPayload(body, useV4, !!transport.runHostOperation)
         );
       const mcpLatencies = [];
       for (let i = 0; i < 4; i++) {

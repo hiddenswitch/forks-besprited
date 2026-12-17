@@ -173,6 +173,9 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
   assert.equal(e.events.length, 0);
   pan();
   assert.equal(e.events.length, 0);
+  assert.equal(posted, undefined);
+  e.Module._postPendingEdit();
+  assert.equal(e.events.length, 0);
   posted();
   timeout();
   check(large);

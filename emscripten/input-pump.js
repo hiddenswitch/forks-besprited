@@ -348,6 +348,7 @@ if (typeof window !== 'undefined') {
     // while ChromeMain already holds a non-recursive mutex (such as m_presentMutex).
     // Schedule via MessageChannel so presentation always runs on a clean top-level macrotask turn.
     requestFastPresent(3);
+    Module._postPendingEdit?.();
   };
 
   const pumpNow = () => {
