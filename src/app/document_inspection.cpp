@@ -16,6 +16,7 @@
 #include "doc/palette.h"
 #include "doc/primitives.h"
 #include "doc/sprite.h"
+#include "gfx/region.h"
 #include "render/render.h"
 #include <JSON.hpp>
 #include <sstream>
@@ -246,18 +247,22 @@ void compositeFilteredNode(const doc::Sprite* sprite, const doc::Layer* node, do
     return;
   }
 
-  std::unique_ptr<doc::Image> slice(doc::Image::create(doc::IMAGE_RGB, crop.w, crop.h));
-  slice->clear(0);
+  // Patches may add pixels outside the existing cel. For other layers,
+  // only expand the visible portion of the cel to RGBA.
+  const auto area = patchIt == patches.end() ? crop.createIntersection(cel->bounds()) : crop;
+  if (area.isEmpty())
+    return;
+  std::unique_ptr<doc::Image> slice(doc::Image::create(doc::IMAGE_RGB, area.w, area.h));
   const bool hasRecolor = (recolorIt != recolors.end());
   const doc::color_t recolor = hasRecolor ? recolorIt->second : 0;
 
-  for (int dy = 0; dy < crop.h; ++dy)
+  for (int dy = 0; dy < area.h; ++dy)
   {
-    const int sy = crop.y + dy;
+    const int sy = area.y + dy;
     auto* row = reinterpret_cast<uint32_t*>(slice->getPixelAddress(0, dy));
-    for (int dx = 0; dx < crop.w; ++dx)
+    for (int dx = 0; dx < area.w; ++dx)
     {
-      const int sx = crop.x + dx;
+      const int sx = area.x + dx;
       doc::color_t px = cel ? sampleCelAsRgba(sprite, pal, cel.get(), sx, sy) : 0;
       if (patchIt != patches.end())
       {
@@ -276,7 +281,7 @@ void compositeFilteredNode(const doc::Sprite* sprite, const doc::Layer* node, do
   const int opacity = hasRecolor ? 255 : (imgLayer->isBackground() ? 255 : MUL_UN8(celOp, imgLayer->opacity(), t));
   const doc::BlendMode bm =
       hasRecolor ? doc::BlendMode::NORMAL : (imgLayer->isBackground() ? doc::BlendMode::NORMAL : imgLayer->blendMode());
-  render::composite_image(dstRgba, slice.get(), pal, 0, 0, opacity, bm);
+  render::composite_image(dstRgba, slice.get(), pal, area.x - crop.x, area.y - crop.y, opacity, bm);
 }
 
 void writeImageToRgbaBytes(const doc::Image* img, std::vector<uint8_t>& out, size_t dstOffset = 0)
@@ -321,6 +326,7 @@ void appendPaletteJson(std::ostringstream& os, const doc::Palette* pal)
 struct WorkshopLayerSnapshot
 {
   std::string path;
+  bool background = false;
   int celX = 0;
   int celY = 0;
   int opacity = 255;
@@ -1011,6 +1017,7 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
           continue;
         WorkshopLayerSnapshot ls;
         ls.path = l->fullPath();
+        ls.background = l->isBackground();
         if (const auto cel = l->cel(frame); cel && cel->image())
         {
           ls.celX = cel->x();
@@ -1077,6 +1084,10 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
         int changedPixels = 0;
         gfx::Rect bounds;
       };
+      bool samePalette = pal && size_t(pal->size()) == baseSnap.paletteEntries.size();
+      for (int i = 0; samePalette && i < pal->size(); ++i)
+        samePalette = pal->getEntry(i) == baseSnap.paletteEntries[i];
+
       std::vector<LayerDiffInfo> layerDiffs;
       std::vector<doc::Layer*> all;
       sprite->getLayersList(all);
@@ -1092,26 +1103,56 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
 
         int lChanged = 0;
         int lx0 = sprW, ly0 = sprH, lx1 = -1, ly1 = -1;
-        for (int y = 0; y < sprH; ++y)
+        // Outside both cels the samples are transparent. Use a union of
+        // rectangles so a translation does not scan the intervening canvas.
+        const auto* before = oldLs ? oldLs->image.get() : nullptr;
+        const auto* after = nowCel ? nowCel->image() : nullptr;
+        gfx::Region affected;
+        if (before)
+          affected |= gfx::Region(gfx::Rect(oldLs->celX, oldLs->celY, before->width(), before->height()));
+        if (after)
+          affected |= gfx::Region(nowCel->bounds());
+        affected &= gfx::Region(gfx::Rect(0, 0, sprW, sprH));
+
+        // Raw equality proves RGBA equality only with matching geometry
+        // and color interpretation. Different slots can still look equal.
+        const bool comparable =
+            before && after && before->pixelFormat() == after->pixelFormat() && before->width() == after->width() &&
+            before->height() == after->height() && oldLs->celX == nowCel->x() && oldLs->celY == nowCel->y() &&
+            (before->pixelFormat() == doc::IMAGE_RGB || before->pixelFormat() == doc::IMAGE_GRAYSCALE ||
+             (before->pixelFormat() == doc::IMAGE_INDEXED && samePalette && oldLs->background == l->isBackground() &&
+              before->maskColor() == after->maskColor()));
+        for (const auto& rect : affected)
         {
-          for (int x = 0; x < sprW; ++x)
+          for (int y = rect.y; y < rect.y2(); ++y)
           {
-            const doc::color_t oldPx = (oldLs && oldLs->image)
-                                           ? sampleImageAsRgba(pal, &baseSnap.paletteEntries, oldLs->image.get(),
-                                                               oldLs->celX, oldLs->celY, x, y)
-                                           : 0;
-            const doc::color_t newPx = nowCel ? sampleCelAsRgba(sprite, pal, nowCel.get(), x, y) : 0;
-            if (oldPx != newPx)
+            if (comparable)
             {
-              ++lChanged;
-              if (x < lx0)
-                lx0 = x;
-              if (y < ly0)
-                ly0 = y;
-              if (x > lx1)
-                lx1 = x;
-              if (y > ly1)
-                ly1 = y;
+              const int row = y - oldLs->celY;
+              const int col = rect.x - oldLs->celX;
+              if (std::memcmp(before->getPixelAddress(col, row), after->getPixelAddress(col, row),
+                              before->getRowStrideSize(rect.w)) == 0)
+                continue;
+            }
+            for (int x = rect.x; x < rect.x2(); ++x)
+            {
+              const doc::color_t oldPx = (oldLs && oldLs->image)
+                                             ? sampleImageAsRgba(pal, &baseSnap.paletteEntries, oldLs->image.get(),
+                                                                 oldLs->celX, oldLs->celY, x, y, oldLs->background)
+                                             : 0;
+              const doc::color_t newPx = nowCel ? sampleCelAsRgba(sprite, pal, nowCel.get(), x, y) : 0;
+              if (oldPx != newPx)
+              {
+                ++lChanged;
+                if (x < lx0)
+                  lx0 = x;
+                if (y < ly0)
+                  ly0 = y;
+                if (x > lx1)
+                  lx1 = x;
+                if (y > ly1)
+                  ly1 = y;
+              }
             }
           }
         }

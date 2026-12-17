@@ -10,4 +10,8 @@ local im = s.cels[1].image
 im:clear(42)
 im:drawPixel(0, 0, 9)
 im:drawPixel(3, 0, 3)
+-- The second frame moves the same two opaque pixels. The third is empty.
+local moved = s:newEmptyFrame()
+s:newCel(s.layers[1], moved, im:clone(), Point(2, 3))
+s:newEmptyFrame()
 s:saveAs(app.params.dest)

@@ -118,7 +118,19 @@ async def check(worker):
                 await reject("palette", frame=0, pixels=[mixed[0], [0, 1, 0, bad]])
                 await doc.start()
                 assert await slots() == original and not doc.history
+            await call("inspect", query={"mode": "snapshot-save"})
+            compare = {"mode": "snapshot-compare"}
+            assert not (await call("inspect", query=compare))["data"]["perLayerChanges"]
+            for frame, count, width, height in [(1, 4, 6, 4), (2, 2, 4, 1)]:
+                diff = (await call("inspect", query=dict(compare, frame=frame)))["data"]
+                (layer,) = diff["perLayerChanges"]
+                assert layer["changedPixels"] == diff["changedCompositePixels"] == count
+                assert layer["bounds"] == dict(x=0, y=0, width=width, height=height)
             await call(frame=0, pixels=mixed, expectedRevision=0)
+            diff = (await call("inspect", query=compare))["data"]
+            (layer,) = diff["perLayerChanges"]
+            assert layer["changedPixels"] == diff["changedCompositePixels"] == 5
+            assert layer["bounds"] == {"x": 0, "y": 0, "width": 5, "height": 1}
             await reject("Stale revision", frame=0, pixels=mixed, expectedRevision=0)
             painted = [42, 9, 7, 42, 3]
             assert await slots() == painted
@@ -136,6 +148,12 @@ async def check(worker):
             doc = Document(worker, file, root / "reopened")
             await doc.start()
             assert await slots() == painted
+            await call("inspect", query={"mode": "snapshot-save"})
+            # Different indices with identical RGBA are visually unchanged.
+            await call(frame=0, pixels=[[0, 1, 0, {"paletteIndex": 3}]])
+            assert (await slots())[1] == 3
+            diff = (await call("inspect", query=compare))["data"]
+            assert not diff["perLayerChanges"] and not diff["changedCompositePixels"]
         finally:
             await doc.close()
 
