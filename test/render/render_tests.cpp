@@ -550,3 +550,43 @@ TEST(Render, StrokeBlocksMatchFullPreviewAcrossEdits)
   compare(middle);
   compare(top);
 }
+
+TEST(Render, MagnifiedStripsMatchIndependentRows)
+{
+  Context ctx;
+  Sprite* sprite = ctx.documents().add(31, 23, ColorMode::RGB)->sprite();
+  auto* layer = new LayerImage(sprite);
+  sprite->folder()->addLayer(layer);
+  ImageRef image(Image::create(IMAGE_RGB, 31, 23));
+  clear_image(sprite->layer(0)->cel(0)->image(), 0);
+  for (int y = 0; y < 23; ++y)
+    for (int x = 0; x < 31; ++x)
+      put_pixel(image.get(), x, y, rgba(x * 7, y * 11, 60, (x % 3) * 110));
+  layer->addCel(std::make_shared<Cel>(frame_t(0), image));
+
+  Render renderer;
+  renderer.setFlatCacheEnabled(true);
+  renderer.setBgType(BgType::CHECKED);
+  renderer.setBgCheckedSize(gfx::Size(3, 5));
+  renderer.setBgColor1(rgba(23, 20, 30, 255));
+  renderer.setBgColor2(rgba(230, 230, 210, 255));
+  for (bool scaleChecker : {false, true})
+  {
+    renderer.setBgZoom(scaleChecker);
+    for (auto zoom : {Zoom(1, 1), Zoom(3, 1), Zoom(4, 1), Zoom(8, 1)})
+    {
+      ImageRef actual(Image::create(IMAGE_RGB, 31, 23));
+      ImageRef expected(Image::create(IMAGE_RGB, 31, 23));
+      clear_image(actual.get(), 1);
+      clear_image(expected.get(), 1);
+      const gfx::Rect strip(3, 4, 25, 17);
+      renderer.renderSprite(actual.get(), sprite, 0, gfx::Clip(2, 3, strip), zoom);
+      for (int y = 0; y < strip.h; ++y)
+        renderer.renderSprite(expected.get(), sprite, 0,
+                              gfx::Clip(2, 3 + y, gfx::Rect(strip.x, strip.y + y, strip.w, 1)), zoom);
+      for (int y = 0; y < 23; ++y)
+        for (int x = 0; x < 31; ++x)
+          ASSERT_EQ(expected->getPixel(x, y), actual->getPixel(x, y)) << x << ", " << y;
+    }
+  }
+}

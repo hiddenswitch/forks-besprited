@@ -1110,16 +1110,28 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
 
             const int offX = subArea.src.x + (dstRect.x - subArea.dst.x);
             const int offY = subArea.src.y + (dstRect.y - subArea.dst.y);
+            const uint32_t* previous = nullptr;
+            int previousY = 0, previousTile = 0;
             for (int dy = 0; dy < dstRect.h; ++dy)
             {
               const int sy = offY + dy;
               const int srcY = zoom.remove(sy);
+              uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
+              const int vTile = useChecker ? floor_div_pos(sy, tile.h) : 0;
+              // A magnified row repeats until the source or checker changes.
+              // Limit reuse to this clip so decorations and hover patches stay intact.
+              if (previous && srcY == previousY && vTile == previousTile)
+              {
+                std::memcpy(dstRow, previous, size_t(dstRect.w) * sizeof(uint32_t));
+                continue;
+              }
+              previous = dstRow;
+              previousY = srcY;
+              previousTile = vTile;
               const uint32_t* srcRow =
                   (srcY >= 0 && srcY < sprH)
                       ? reinterpret_cast<const uint32_t*>(m_flatCacheImage->getPixelAddress(0, srcY))
                       : nullptr;
-              uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstImage->getPixelAddress(dstRect.x, dstRect.y + dy));
-              const int vTile = useChecker ? floor_div_pos(sy, tile.h) : 0;
 
               for (int dx = 0; dx < dstRect.w; ++dx)
               {
