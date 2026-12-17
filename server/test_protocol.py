@@ -161,6 +161,18 @@ async def exercise(worker, source, root):
                 )
                 assert [c["revision"] for c in replayed["changes"]] == [4]
                 assert replayed["head"] == replayed["changes"][0]["chain"]
+                for invalid in (
+                    {},
+                    {"generation": "replaced", "revision": 3, "chain": "bad"},
+                    {"generation": generation, "revision": 5, "chain": "bad"},
+                    {"generation": generation, "revision": 3, "chain": "bad"},
+                ):
+                    try:
+                        await join(0, resume=invalid)
+                    except ConnectionClosed as error:
+                        assert error.code == 1008, error
+                    else:
+                        raise AssertionError("Invalid resume returned a checkpoint")
                 _, current = await join(2, headless=True)
                 assert (
                     current["revision"] == current["snapshotRevision"] == 4

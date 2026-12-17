@@ -809,7 +809,7 @@ class Document(NativeWorker):
             cursor = 0
             source = self.initial
             source_hash = self.initial_hash
-            if resume:
+            if resume is not None:
                 if resume["generation"] != self.generation:
                     raise ValueError("Document replaced")
                 cursor = require_int(resume["revision"], rev)
@@ -1177,14 +1177,11 @@ async def run(config, worker, state, port, config_path=None):
                         await doc.close()
                         raise
                     queue.put_nowait(dict(type="reply", id=r["id"], **result))
-        except (
-            TimeoutError,
-            ConnectionClosed,
-            ValueError,
-            KeyError,
-            TypeError,
-            asyncio.QueueFull,
-        ):
+        except (ValueError, KeyError, TypeError):
+            # A normal close asks established clients to renew. Never loop
+            # on an invalid generation, revision or resume digest.
+            await ws.close(1008, "Invalid document request")
+        except (TimeoutError, ConnectionClosed, asyncio.QueueFull):
             pass
         finally:
             if doc:
