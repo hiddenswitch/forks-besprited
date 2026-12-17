@@ -25,7 +25,7 @@ const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 
-const MCP_DIST = path.resolve(__dirname, "../../../besprited-mcp/dist");
+const MCP_DIST = path.resolve(process.env.BESPRITED_MCP_DIR || path.join(__dirname, "../../../besprited-mcp"), "dist");
 const {
   launchBespritedPlaywrightHost,
   callBespritedUnixSocket,
@@ -243,7 +243,7 @@ async function runMainFunctionalAndFreezeSuite() {
     const saveDuringCtrl = await callBespritedUnixSocket(sockPath, { action: "save" }, 4000);
     const saveMs0 = Date.now() - saveStart0;
     assert.ok(saveMs0 < 4000, `Save during Ctrl+click exceeded 4s: ${saveMs0}ms`);
-    assert.equal(saveDuringCtrl.revision, revBeforeCtrlSave + 1, "Save during Ctrl+click must increment revision");
+    assert.equal(saveDuringCtrl.revision, revBeforeCtrlSave, "Saving an unchanged selection must preserve the paint revision");
 
     // Release modifier mid-drag BEFORE releasing mouse button!
     await page.keyboard.up("Control");
