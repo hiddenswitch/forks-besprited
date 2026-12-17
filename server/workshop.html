@@ -47,6 +47,21 @@ output{margin-left:auto}main{flex:1;position:relative}main img{object-fit:contai
 const main=document.querySelector("main"),notice=document.querySelector("output"),alertBox=document.querySelector("aside");
 const tabs=[...document.querySelectorAll("[data-doc]")],sessions=new Map();
 const form=document.querySelector("form"),save=document.querySelector("#save");
+// Direct Menu links stay on the configured menu document. Access is
+// always authorized by the server, independently of the selected UI.
+const watchMenu=location.hash==="#watch=menu";
+if(watchMenu||location.hash==="#edit=menu"){
+  for(const tab of tabs.splice(1))tab.remove();
+  tabs[0].dataset.doc="menu";
+  tabs[0].textContent="Riviera Menu.aseprite";
+  document.title=tabs[0].textContent+" · Shared Workshop";
+  if(watchMenu){
+    const box=form.querySelector("#viewOnly");
+    box.defaultChecked=box.disabled=true;
+    save.hidden=true;
+    document.querySelector("#structure").hidden=true;
+  }
+}
 let token,active,viewOnly;
 const structure=document.querySelector("#structure"),dialog=document.querySelector("dialog"),controls=dialog.querySelector("form");
 const {kind,target,parentLayer,after,titleText}=controls.elements;
@@ -240,7 +255,7 @@ for(const tab of tabs)tab.onclick=()=>select(tab);
 form.onsubmit=e=>{
   e.preventDefault();
   token=form.querySelector("#key").value;
-  viewOnly=form.querySelector("#viewOnly").checked||!window.crossOriginIsolated||typeof SharedArrayBuffer==="undefined";
+  viewOnly=watchMenu||form.querySelector("#viewOnly").checked||!window.crossOriginIsolated||typeof SharedArrayBuffer==="undefined";
   form.reset();
   form.hidden=true;
   document.querySelector("header").hidden=false;
