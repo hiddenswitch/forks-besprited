@@ -102,6 +102,8 @@ async function main() {
   const upload = !shared && fs.existsSync(uploader)
     ? require(uploader).createCheckpointUploader.toString()
     : null;
+  const writerPath = path.resolve(extraModules, "../dist/checkpoint-writer.js");
+  const writer = !shared && fs.existsSync(writerPath) ? new (require(writerPath).CheckpointWriter)() : null;
   let diskSavesCompleted = 0;
 
   const hostHtml = `<!doctype html>
@@ -189,10 +191,16 @@ if (!${shared}) iframe.onload = () => {
           res.writeHead(422).end();
           return;
         }
-        fs.writeFileSync(scratchSaveTarget, buf);
-        diskSavesCompleted++;
-        res.statusCode = 200;
-        res.end(JSON.stringify({ revision: diskSavesCompleted }));
+        const saved = () => {
+          diskSavesCompleted++;
+          res.end(JSON.stringify({ revision: diskSavesCompleted }));
+        };
+        if (writer) {
+          writer.publish(scratchSaveTarget, buf, () => true, saved).catch(() => res.writeHead(500).end());
+        } else {
+          fs.writeFileSync(scratchSaveTarget, buf);
+          saved();
+        }
       });
       return;
     }
@@ -529,6 +537,7 @@ if (!${shared}) iframe.onload = () => {
       // Waiting for a CDP acknowledgment per sample throttles dispatch to
       // the compositor. Account for any moves coalesced before browser delivery.
       const pending = [];
+      const dispatchTimes = [];
       const positions = new Map();
       let dispatchError;
       let lastX = startX;
@@ -546,6 +555,7 @@ if (!${shared}) iframe.onload = () => {
         lastX = x;
         lastY = y;
 
+        dispatchTimes.push(performance.now());
         pending.push(
           cdp.send("Input.dispatchMouseEvent", {
             type: "mouseMoved",
@@ -697,8 +707,22 @@ if (!${shared}) iframe.onload = () => {
       const uploads = raw.webglPresents.filter(p => p.t <= releaseTime).flatMap(p => p.rects);
       const uploadTimes = uploads.map(r => r.durationMs).sort((a, b) => a - b);
       delivery.sort((a, b) => a - b);
+      // Separate host scheduling jitter from browser delivery and rendering.
+      // Keep every sample in the latency and deadline counts, including bursts.
+      function gaps(times) {
+        const intervals = times.slice(1).map((t, i) => t - times[i]).sort((a, b) => a - b);
+        return {
+          minMs: percentile(intervals, 0),
+          medianMs: percentile(intervals, 50),
+          maxMs: percentile(intervals, 100),
+          belowHalfFrame: intervals.filter(t => t < FRAME_BUDGET_120HZ_MS / 2).length,
+        };
+      }
       return {
         glRenderer: raw.glRenderer,
+        dispatchGaps: gaps(dispatchTimes),
+        eventGaps: gaps(raw.inputs.map(input => input.stamp)),
+        deliveryGaps: gaps(raw.inputs.map(input => input.t)),
         browserDelivery: {
           p50Ms: percentile(delivery, 50),
           p95Ms: percentile(delivery, 95),
@@ -767,6 +791,7 @@ if (!${shared}) iframe.onload = () => {
       glRenderer: cursorIdle.glRenderer || inkIdle.glRenderer,
       transport: shared ? "network" : "in-process",
       checkpointTransport: shared ? "authority" : upload ? "managed" : "direct",
+      checkpointWriter: shared ? "authority" : writer ? "staged" : "sync",
       diskSavesCompleted: shared ? undefined : diskSavesCompleted,
       cursorIdle,
       cursorUnderMcpLoad,
@@ -784,6 +809,7 @@ if (!${shared}) iframe.onload = () => {
     await authority?.close();
     await browser.close();
     server.close();
+    await writer?.drain();
     fs.rmSync(scratchSaveDir, { recursive: true, force: true });
   }
 }
