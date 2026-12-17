@@ -24,10 +24,25 @@ from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
 
 
-class UndoConflict(ValueError):
-    def __init__(self, message, revision):
-        super().__init__(message)
+class PixelConflict(ValueError):
+    def __init__(self, revision, frame, points):
+        layer, y, x = points[0]
+        super().__init__(f"Conflict at layer {layer}, pixel {x},{y}")
         self.revision = revision
+        self.frame = frame
+        self.ranges = []
+        # Each run is [layer, y, x, length]. Sort only rejected operations.
+        for layer, y, x in sorted(points):
+            if self.ranges:
+                last = self.ranges[-1]
+                if last[0] == layer and last[1] == y and last[2] + last[3] == x:
+                    last[3] += 1
+                    continue
+            self.ranges.append([layer, y, x, 1])
+
+
+class UndoConflict(PixelConflict):
+    pass
 
 
 def digest(data):
@@ -578,7 +593,14 @@ class Document(NativeWorker):
             base = target["revision"]
         elif action == "structure":
             return self.structure(user, r, revision)
-        elif action == "paint":
+        elif action in ("paint", "recover-stroke"):
+            if action == "recover-stroke":
+                if "expectedRevision" not in r or r.get("native") is not True:
+                    raise ValueError(
+                        "Stroke recovery requires native pixels and revision"
+                    )
+                if require_int(r["draftBase"], revision) < self.structure_revision:
+                    raise ValueError("Structure changed since the draft")
             if base < self.structure_revision:
                 raise ValueError("Structure changed. Refresh the target")
             frame = require_int(r["frame"], self.meta["totalFrames"] - 1)
@@ -588,6 +610,7 @@ class Document(NativeWorker):
         if not isinstance(pixels, list) or not 1 <= len(pixels) <= 32768:
             raise ValueError("Invalid patch size")
         seen = set()
+        conflicts = []
         for point in pixels:
             if not isinstance(point, list) or len(point) != 4:
                 raise ValueError("Bad pixel")
@@ -618,7 +641,6 @@ class Document(NativeWorker):
             ):
                 continue
             if last > base:
-                message = f"Conflict at layer {layer}, pixel {x},{y}"
                 if recovering:
                     # Only the author's journal preimage supplies pixels. Never
                     # trust replacement values or a target layer from the client.
@@ -628,9 +650,19 @@ class Document(NativeWorker):
                         revision,
                         recovery={"pixels": pixels, "frame": frame, "native": True},
                     )
-                if action in ("undo", "redo"):
-                    raise UndoConflict(message, revision)
-                raise ValueError(message)
+                conflicts.append((layer, y, x))
+        if conflicts:
+            error = UndoConflict if action in ("undo", "redo") else PixelConflict
+            raise error(revision, frame, conflicts)
+        if action == "recover-stroke":
+            # A draft is an explicit edit on a new hidden copy. It cannot
+            # substitute for journal preimages used by undo/redo recovery.
+            return self.structure(
+                user,
+                r,
+                revision,
+                recovery={"pixels": pixels, "frame": frame, "native": True},
+            )
         if recovering:
             raise ValueError("No conflicting pixels to recover")
         return {
@@ -727,6 +759,11 @@ class Document(NativeWorker):
             raise ValueError("Wrong generation")
         if r["action"] == "save" and "export" not in rights:
             raise ValueError("Export denied")
+        if (
+            "draftBase" in r
+            and require_int(r["draftBase"], rev) < self.structure_revision
+        ):
+            raise ValueError("Structure changed since the draft")
         if require_int(r.get("expectedRevision", rev), 2**53 - 1) != rev:
             raise ValueError("Stale revision")
         if require_int(r.get("minimumRevision", 0), 2**53 - 1) > rev:
@@ -1093,11 +1130,15 @@ async def run(config, worker, state, port, config_path=None):
                         if not doc.proc or doc.proc.returncode is not None:
                             await doc.start()
                         result = await doc.request(user, rights, r)
-                    except UndoConflict as error:
+                    except PixelConflict as error:
                         result = {
                             "error": str(error),
-                            "recoveryRevision": error.revision,
+                            "revision": error.revision,
+                            "frame": error.frame,
+                            "conflictRanges": error.ranges,
                         }
+                        if isinstance(error, UndoConflict):
+                            result["recoveryRevision"] = error.revision
                     except (ValueError, KeyError, TypeError) as error:
                         result = {"error": str(error)}
                     except Exception:

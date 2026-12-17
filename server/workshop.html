@@ -16,6 +16,9 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
 #copy-dialog form{grid-template-columns:repeat(2,minmax(0,1fr));min-width:0}
 #copy-dialog input,#copy-dialog select{width:100%;min-width:0}
 #copy-dialog .wide{grid-column:1/-1;overflow-wrap:anywhere}
+#compare{max-width:96vw;max-height:92dvh}
+#compare div{display:flex;gap:1em;overflow:auto;max-height:56dvh;margin:1em 0}
+#compare figure{margin:0}#compare canvas{image-rendering:pixelated;background:repeating-conic-gradient(#78767d 0 25%,#5e5c64 0 50%) 0/16px 16px}
 </style>
 <form id="login">
   <label>Workshop access token <input id="key" type="password" required minlength="32" autocomplete="off"></label>
@@ -63,6 +66,12 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
     <div class="wide">Replace up to 32,768 pixels with the visible composite. Transparent pixels clear the destination. One undo step.</div>
     <button type="submit">Replace pixels</button><button type="button">Cancel</button>
   </form>
+</dialog>
+<dialog id="compare" aria-labelledby="compare-title">
+  <strong id="compare-title"></strong>
+  <div></div>
+  <button type="button" id="keep">Recover on hidden layers</button>
+  <button type="button" id="back">Close</button>
 </dialog>
 <dialog id="switch" aria-labelledby="switch-title">
   <h2 id="switch-title"></h2>
@@ -220,6 +229,21 @@ function error(name,err,draft){
   const line=document.createElement("div");
   line.textContent=name+" · "+err.message;
   alertBox.append(line);
+  if(err.conflictRanges?.length){
+    const details=document.createElement("details"),summary=document.createElement("summary");
+    const count=err.conflictRanges.reduce((sum,run)=>sum+run[3],0);
+    summary.textContent=count+" conflicting pixel"+(count===1?"":"s")+" · Frame "+(err.frame+1)+" · Revision "+err.revision;
+    details.append(summary);
+    details.ontoggle=()=>{
+      if(!details.open||details.childElementCount>1)return;
+      const box=document.createElement("div");
+      box.style.whiteSpace="pre-wrap";
+      box.textContent=err.conflictRanges.map(([layer,y,x,n])=>
+        "Layer "+layer+" · y "+y+" · x "+x+(n===1?"":"–"+(x+n-1))).join("\n");
+      details.append(box);
+    };
+    line.append(details);
+  }
   if((draft?.action==="undo"||draft?.action==="redo")&&Number.isSafeInteger(err.recoveryRevision)){
     const tab=sessions.get(name),button=document.createElement("button");
     button.textContent="Recover "+draft.action+" on hidden layers";
@@ -297,6 +321,28 @@ async function preview(name,frame,url){
     close:()=>{closed=true;rpc.close()}
   };
 }
+const compare=document.querySelector("#compare"),panels=compare.querySelector("div");
+const keep=document.querySelector("#keep");
+document.querySelector("#back").onclick=()=>compare.close();
+compare.onclose=()=>{panels.replaceChildren();keep.onclick=null};
+function compareDraft(view,apply){
+  const {x,y,width,height,before,after,revision,onlyLayers,frame}=view;
+  const zoom=Math.max(1,Math.min(12,Math.floor(380/Math.max(width,height))));
+  document.querySelector("#compare-title").textContent="Revision "+revision+" · Frame "+(frame+1)+" · Isolated layers "+onlyLayers.join(", ")+" · ("+x+", "+y+") · "+width+" × "+height;
+  for(const [title,pixels] of [["Current",before],["With stroke",after]]){
+    const figure=document.createElement("figure"),caption=document.createElement("figcaption");
+    const canvas=document.createElement("canvas");
+    caption.textContent=title;
+    canvas.width=width;
+    canvas.height=height;
+    canvas.style.width=width*zoom+"px";
+    canvas.getContext("2d").putImageData(new ImageData(pixels,width,height),0,0);
+    figure.append(caption,canvas);
+    panels.append(figure);
+  }
+  keep.onclick=()=>{compare.close();apply(revision)};
+  compare.showModal();
+}
 const draftItems=new Map();
 async function select(tab){
   const name=tab.dataset.doc;
@@ -345,11 +391,51 @@ async function select(tab){
         download.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));
         download.download=name+"-"+draft.id+".json";
         download.textContent="Download stroke";
+        const recover=document.createElement("button");
+        recover.textContent="Recover stroke on hidden layers";
+        recover.hidden=!draft.intent.native;
+        const preview=document.createElement("button");
+        preview.textContent="Compare stroke";
+        preview.hidden=recover.hidden;
+        preview.onclick=async()=>{
+          const tab=sessions.get(name);
+          if(active!==name||!tab?.opened||tab.offline){
+            error(name,new Error("Open this document before comparing the stroke."));
+            return;
+          }
+          preview.disabled=true;
+          try{
+            const view=await tab.session.previewDraft(draft);
+            if(tab===sessions.get(name)&&active===name&&draftItems.get(key)===item)
+              compareDraft(view,apply);
+          }catch(err){error(name,err)}finally{preview.disabled=false}
+        };
+        const apply=async revision=>{
+          const tab=sessions.get(name);
+          if(!tab?.opened||!tab.canEdit||tab.offline||active!==name){
+            error(name,new Error("Open this document with edit access before recovering the stroke."));
+            return;
+          }
+          preview.disabled=clear.disabled=recover.disabled=true;
+          try{
+            const result=await tab.session.recoverDraft(draft,revision??tab.session.editor.getRevision());
+            if(draftItems.get(key)!==item)return;
+            download.remove();
+            URL.revokeObjectURL(download.href);
+            draftItems.delete(key);
+            item.textContent=name+" · Stroke recovered on hidden layers at revision "+result.revision+". Show them in the timeline to compare.";
+            try{await discard()}catch{error(name,new Error("Recovered draft remains in local storage."))}
+          }catch{
+            // The session reports a failed recovery and keeps the draft.
+            preview.disabled=clear.disabled=recover.disabled=false;
+          }
+        };
+        recover.onclick=()=>apply();
         clear.textContent="Discard draft";
         clear.onclick=async()=>{
-          clear.disabled=true;
+          preview.disabled=clear.disabled=recover.disabled=true;
           try{await discard()}catch{
-            clear.disabled=false;
+            preview.disabled=clear.disabled=recover.disabled=false;
             error(name,new Error("Could not discard the draft. Reopen the document and retry."));
             return;
           }
@@ -360,7 +446,7 @@ async function select(tab){
           alertBox.hidden=!alertBox.children.length;
         };
         draftItems.set(key,item);
-        item.append(download,clear);
+        item.append(download,preview,recover,clear);
         alertBox.append(item);
         alertBox.hidden=false;
       },

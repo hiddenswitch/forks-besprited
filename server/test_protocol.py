@@ -134,13 +134,18 @@ async def exercise(worker, source, root):
                 assert (
                     "denied" in (await submit(3, "reader", 3, [[0, 5, 2, 1]]))["error"]
                 )
-                assert (
-                    "Conflict"
-                    in (await submit(1, "batch", 0, [[0, 5, 2, 1], [0, 1, 2, 1]]))[
-                        "error"
-                    ]
+                rejected = await submit(
+                    1, "batch", 0, [[0, x, 2, 1] for x in (5, 3, 1, 2)]
                 )
+                assert "Conflict" in rejected["error"]
+                assert rejected["revision"] == 3 and rejected["frame"] == 0
+                assert rejected["conflictRanges"] == [[0, 2, 1, 3]]
+                assert "recoveryRevision" not in rejected
                 assert (await submit(2, "next", 0, [[0, 5, 2, 1]]))["revision"] == 4
+                rejected = await submit(
+                    1, "gaps", 0, [[0, x, 2, 1] for x in (5, 4, 2, 1)]
+                )
+                assert rejected["conflictRanges"] == [[0, 2, 1, 2], [0, 2, 5, 1]]
                 assert (await submit(2, "first", 0, [[0, 3, 2, 1]]))["duplicate"]
                 for i, malformed in enumerate(
                     [[], [[0, 1, 2, True]], [[0, 1, 2, 1], [0, 1, 2, 1]]]

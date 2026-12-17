@@ -201,7 +201,8 @@ async def check(worker):
             try:
                 await call("undo")
             except UndoConflict as conflict:
-                assert conflict.revision == 2
+                assert conflict.revision == 2 and conflict.frame == 0
+                assert conflict.ranges == [[0, 0, 1, 1]]
             else:
                 raise AssertionError("Overlapping undo accepted")
             await call(user="b", frame=0, pixels=[[0, 3, 0, {"paletteIndex": 7}]])
@@ -230,6 +231,34 @@ async def check(worker):
             assert doc.meta["layerCount"] == 2 and await slots() == before
             await call("save")
             await aseprite("recover")
+            revision = len(doc.history)
+            draft = {
+                "id": "draft",
+                "base": revision,
+                "expectedRevision": revision,
+                "draftBase": revision,
+                "frame": 0,
+                "native": True,
+                "pixels": [[0, 1, 0, 9]],
+            }
+            await reject("Structure changed", "layers", draftBase=0)
+            await reject(
+                "Structure changed", "recover-stroke", **dict(draft, draftBase=0)
+            )
+            await reject("native pixels", "recover-stroke", **dict(draft, native=False))
+            await reject(
+                "Stale revision", "recover-stroke", **dict(draft, expectedRevision=0)
+            )
+            result = await call("recover-stroke", **draft)
+            assert result["revision"] == revision + 1
+            assert doc.meta["layerCount"] == 3 and not doc.meta["layers"][2]["visible"]
+            assert await slots() == before
+            await call("save")
+            await doc.start()
+            assert (await call("recover-stroke", **draft))["duplicate"]
+            await reject("Operation ID reused", "paint", **draft)
+            await call("undo")
+            assert doc.meta["layerCount"] == 2 and await slots() == before
             print(
                 "Hidden recovery preserved duplicate indices and other edits after replay"
             )
