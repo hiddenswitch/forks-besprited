@@ -912,8 +912,15 @@ void Editor::drawGrid(Graphics* g, const gfx::Rect& spriteBounds, const Rect& gr
   if (firstX < spanX1)
     firstX += ((spanX1 - firstX + grid.w - 1) / grid.w) * grid.w;
   const int maxGridX = std::min(x2, clip.x + clip.w - 1);
-  for (int c = firstX; c <= maxGridX; c += grid.w)
-    g->drawVLine(grid_color, c, spanY1, spanY2 - spanY1);
+  if (firstX <= maxGridX)
+  {
+    const int lastX = firstX + (maxGridX - firstX) / grid.w * grid.w;
+    const gfx::Rect columns(firstX + g->getInternalDeltaX(), spanY1 + g->getInternalDeltaY(), lastX - firstX + 1,
+                            spanY2 - spanY1);
+    auto* surface = g->getInternalSurfaceForWrite(columns);
+    she::SurfaceLock lock(surface);
+    surface->drawVLines(grid_color, columns.x, columns.y, columns.w, columns.h, grid.w);
+  }
 
   if (x2 - 1 >= spanX1 && x2 - 1 < spanX2)
     g->drawVLine(grid_color, x2 - 1, spanY1, spanY2 - spanY1);

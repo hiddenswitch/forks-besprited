@@ -368,6 +368,40 @@ void SDL3Surface::drawHLine(gfx::Color color, int x, int y, int w)
     SDL_LockSurface(m_bmp);
 }
 
+void SDL3Surface::drawVLines(gfx::Color color, int x, int y, int w, int h, int step)
+{
+  if (step <= 0 || w <= 0 || h <= 0)
+    return;
+  const auto clip = getClipBounds();
+  if (drawMode != DrawMode::Solid || fmt()->bytes_per_pixel != 4 || x < clip.x || y < clip.y ||
+      x > clip.x + clip.w - w || y > clip.y + clip.h - h)
+  {
+    Surface::drawVLines(color, x, y, w, h, step);
+    return;
+  }
+
+  // Walk rows once instead of revisiting the same cache lines for every column.
+  // Match drawVLine's separate truncations before addition, including alpha 255.
+  const unsigned a = gfx::geta(color);
+  const unsigned ia = 255 - a;
+  const unsigned sr = gfx::getr(color) * a >> 8;
+  const unsigned sg = gfx::getg(color) * a >> 8;
+  const unsigned sb = gfx::getb(color) * a >> 8;
+  restoreRows(y, h);
+  auto* row = getData(x, y);
+  for (int j = 0; j < h; ++j)
+  {
+    auto* pixels = row + j * m_bmp->pitch;
+    for (int i = 0; i < w; i += step)
+    {
+      auto* p = pixels + 4 * i;
+      p[0] = (p[0] * ia >> 8) + sr;
+      p[1] = (p[1] * ia >> 8) + sg;
+      p[2] = (p[2] * ia >> 8) + sb;
+    }
+  }
+}
+
 void SDL3Surface::drawVLine(gfx::Color color, int x, int y, int h)
 {
   SDL_Rect clip;

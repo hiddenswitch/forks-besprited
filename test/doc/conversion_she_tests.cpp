@@ -270,3 +270,34 @@ TEST(ConvertImageToSurface, DirectCompositeMatchesOpaqueBlitThroughClip)
             << "offset " << offset << " at (" << x << "," << y << ")";
   }
 }
+
+TEST(SurfaceGrid, BatchedColumnsMatchIndividualLines)
+{
+  for (auto mode : {she::DrawMode::Solid, she::DrawMode::Checked, she::DrawMode::Xor})
+    for (int step : {1, 4, 8, 40})
+      for (int alpha : {0, 1, 127, 254, 255})
+        for (bool clipped : {false, true})
+        {
+          auto batch = makeSurface(37, 19);
+          auto single = makeSurface(37, 19);
+          she::SurfaceLock lockBatch(batch.get());
+          she::SurfaceLock lockSingle(single.get());
+          for (auto* surface : {batch.get(), single.get()})
+          {
+            for (int y = 0; y < 19; ++y)
+              for (int x = 0; x < 37; ++x)
+                *reinterpret_cast<uint32_t*>(surface->getData(x, y)) = gfx::rgba(x * 7, y * 13, 255 - x, x + y);
+            if (clipped)
+              surface->setClipBounds(gfx::Rect(5, 3, 21, 11));
+            surface->setDrawMode(mode, 5);
+          }
+          auto color = gfx::rgba(239, 66, 129, alpha);
+          batch->drawVLines(color, 2, 1, 33, 17, step);
+          for (int x = 2; x < 35; x += step)
+            single->drawVLine(color, x, 1, 17);
+          batch->setDrawMode(she::DrawMode::Solid, 0);
+          for (int y = 0; y < 19; ++y)
+            for (int x = 0; x < 37; ++x)
+              EXPECT_EQ(single->getPixel(x, y), batch->getPixel(x, y));
+        }
+}

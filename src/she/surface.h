@@ -60,6 +60,13 @@ public:
 
   virtual void drawHLine(gfx::Color color, int x, int y, int w) = 0;
   virtual void drawVLine(gfx::Color color, int x, int y, int h) = 0;
+  // Draw equally spaced columns starting at x within a width of w pixels.
+  virtual void drawVLines(gfx::Color color, int x, int y, int w, int h, int step)
+  {
+    if (step > 0)
+      for (int offset = 0; offset < w; offset += step)
+        drawVLine(color, x + offset, y, h);
+  }
   virtual void drawLine(gfx::Color color, const gfx::Point& a, const gfx::Point& b) = 0;
 
   virtual void drawRect(gfx::Color color, const gfx::Rect& rc) = 0;

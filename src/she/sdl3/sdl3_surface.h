@@ -59,6 +59,7 @@ public:
   void putPixel(gfx::Color color, int x, int y) override;
   void drawHLine(gfx::Color color, int x, int y, int w) override;
   void drawVLine(gfx::Color color, int x, int y, int h) override;
+  void drawVLines(gfx::Color color, int x, int y, int w, int h, int step) override;
   void drawLine(gfx::Color color, const gfx::Point& a, const gfx::Point& b) override;
   void drawRect(gfx::Color color, const gfx::Rect& rc) override;
   void fillRect(gfx::Color color, const gfx::Rect& rc) override;
