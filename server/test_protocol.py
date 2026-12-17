@@ -161,6 +161,34 @@ async def exercise(worker, source, root):
                     current["revision"] == current["snapshotRevision"] == 4
                     and not current["changes"]
                 )
+                watcher, joined = await join(3, watchExports=True)
+                assert joined["watchExports"] and joined["saved"] == 0
+                writer, legacy = await join(2, headless=True)
+                assert not legacy["watchExports"]
+                for op in ("export", "repeat"):
+                    request = {
+                        "id": op,
+                        "generation": generation,
+                        "base": 4,
+                        "action": "save",
+                    }
+                    await writer.send(json.dumps(request))
+                    reply = json.loads(await writer.recv())
+                    assert (
+                        reply["id"] == op and reply["saved"] == reply["revision"] == 4
+                    )
+                assert json.loads(await watcher.recv()) == {
+                    "type": "exported",
+                    "saved": 4,
+                }
+                await watcher.send(
+                    json.dumps(dict(request, id="state", action="status"))
+                )
+                status = json.loads(await watcher.recv())
+                assert status["id"] == "state" and status["pending"] == 0
+                assert status["revision"] == 4 and status["head"] == current["head"]
+                _, restored = await join(3, watchExports=True, headless=True)
+                assert restored["saved"] == restored["revision"] == 4
                 await peers[3][0].send("{")
                 try:
                     while True:

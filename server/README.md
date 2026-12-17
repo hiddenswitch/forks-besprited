@@ -77,6 +77,12 @@ The structure dialog supports adding, moving, renaming and deleting layers and g
 
 One native writer per document stages operations before a SQLite WAL commit with full synchronization. A failed commit discards the writer. Restart replays the journal and checks preimages. A separate native reader follows a pinned revision for renders, inspection and exports. New writes can proceed during compression. Save reopens the ASE output, checks layers, palette and pixels, syncs a sibling file, journals an export intent and atomically renames it. Check the returned saved revision because a newer edit can be pending. If external changes are detected, preserve both the file and entire state directory and reconcile on copies. Never reuse a state directory for a different source or discard it while unexported changes remain.
 
+### Reading the editor status
+
+Each editing tab shows its committed revision, the revision saved to the project file and the number of committed changes pending export. For example, if revision 5 arrives while revision 4 is being saved, the line reads `Revision 5 · Saved 4 · 1 pending`. This count excludes unsubmitted strokes and rejected drafts. The line disappears while offline and refreshes on reconnect. A peer can save your committed work even while your tab is hidden.
+
+The optional `watchExports: true` join flag subscribes to `{"type":"exported","saved":4}` messages on that document. The join reply confirms the flag and includes the current saved revision. Only a newly published checkpoint emits this event. It consumes no revision and leaves the edit digest unchanged. Clients without this option continue to use `status`.
+
 ## Verification
 
 Set TMPDIR to a private writable scratch directory. Run the following for each project copy. The test creates a disposable copy, exercises two authors, forces replay and verifies an external modification blocks export and startup.

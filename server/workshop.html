@@ -9,7 +9,8 @@ header,form{display:flex;align-items:center;gap:.7em;flex-wrap:wrap;padding:.6em
 dialog{background:#302f36;color:inherit;border:1px solid #65636e;border-radius:8px}dialog form{display:grid;min-width:18em}dialog label{display:grid;gap:.3em}dialog::backdrop{background:#0009}
 button,input,select{font:inherit;padding:.5em .8em;color:inherit;background:#45424b;border:1px solid #65636e;border-radius:4px}
 button:enabled{cursor:pointer}button:disabled{opacity:.6}button[aria-pressed=true]{color:#252428;background:#ffda93}
-output{margin-left:auto}main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixelated}iframe,main img{position:absolute;inset:0;width:100%;height:100%;border:0}
+header>div{margin-left:auto}#revisions{font-variant-numeric:tabular-nums;color:#ffda93}
+main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixelated}iframe,main img{position:absolute;inset:0;width:100%;height:100%;border:0}
 [hidden]{display:none}aside{padding:.65em;background:#62382b}a{color:inherit;margin-left:1em}
 </style>
 <form id="login">
@@ -22,7 +23,7 @@ output{margin-left:auto}main{flex:1;position:relative}main img{object-fit:contai
   <button data-doc="components">Italian-components.aseprite</button>
   <button id="structure" disabled>Layers and frames</button>
   <button id="save" disabled>Save to project</button>
-  <output aria-live="polite"></output>
+  <div><output aria-live="polite"></output><div id="revisions" hidden></div></div>
 </header>
 <aside hidden role="alert"></aside>
 <main></main>
@@ -63,6 +64,16 @@ if(watchMenu||location.hash==="#edit=menu"){
   }
 }
 let token,active,viewOnly;
+const revisions=document.querySelector("#revisions");
+function showProgress(tab){
+  const progress=tab.progress;
+  revisions.hidden=!progress||tab.offline||!tab.opened;
+  if(revisions.hidden)return;
+  const {revision,saved,pending}=progress;
+  revisions.textContent="Revision "+revision+" · Saved "+saved+" · "+pending+" pending";
+  if(notice.textContent.startsWith("Saved revision ")||notice.textContent.startsWith("Edited revision "))
+    notice.textContent="Connected";
+}
 const structure=document.querySelector("#structure"),dialog=document.querySelector("dialog"),controls=dialog.querySelector("form");
 const {kind,target,parentLayer,after,titleText}=controls.elements;
 structure.onclick=async()=>{
@@ -202,6 +213,7 @@ async function select(tab){
   const name=tab.dataset.doc;
   active=name;
   form.hidden=true;
+  revisions.hidden=true;
   for(const line of alertBox.querySelectorAll("[data-startup]"))
     if(line.dataset.startup===name)line.remove();
   alertBox.hidden=!alertBox.children.length;
@@ -224,6 +236,12 @@ async function select(tab){
     const url=new URL("documents",location.href);
     url.protocol=location.protocol==="https:"?"wss:":"ws:";
     const ready=viewOnly?preview(name,frame,url):loaded.then(()=>exports.connectSharedIframe(frame,{url:String(url),document:name,token,
+      onProgress:progress=>{
+        const tab=sessions.get(name);
+        if(tab?.frame!==frame)return;
+        tab.progress=progress;
+        if(active===name)showProgress(tab);
+      },
       onDraft:(draft,discard)=>{
         const item=document.createElement("div"),download=document.createElement("a"),clear=document.createElement("button");
         item.textContent=name+" · Unsent stroke from revision "+draft.base;
@@ -243,10 +261,12 @@ async function select(tab){
       },
       onConnection:(state,terminal)=>{
         const tab=sessions.get(name);
-        if(!tab)return;
+        if(tab?.frame!==frame)return;
         tab.offline=state==="offline";
+        if(tab.offline)tab.progress=undefined;
         tab.terminal=terminal;
         if(active!==name||!tab.opened)return;
+        showProgress(tab);
         structure.disabled=tab.offline||!tab.canEdit;
         save.disabled=tab.offline||!tab.canSave;
         notice.textContent=terminal?"Disconnected · select the tab to reopen":
@@ -266,6 +286,7 @@ async function select(tab){
     current.canSave=session.canSave;
     if(active!==name)return;
     if(viewOnly){await session.show();return}
+    showProgress(current);
     frame.contentWindow.focus();
     notice.textContent=current.offline?"Offline · reconnecting…":"Shared · brush and eraser";
     structure.disabled=!!current.offline||!current.canEdit;

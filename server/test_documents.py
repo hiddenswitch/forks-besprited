@@ -120,6 +120,9 @@ async def check(worker, source):
                 assert await doc.query("b", ["read"], render, authorized) == image
 
             doc.reader.rpc = hold
+            subscriber = asyncio.Queue()
+            doc.clients.add(subscriber)
+            doc.export_watchers.add(subscriber)
             request = {"action": "save", "generation": doc.generation}
             save = asyncio.create_task(doc.query("a", ["export"], request, authorized))
             await asyncio.wait_for(exporting.wait(), 5)
@@ -128,6 +131,9 @@ async def check(worker, source):
             release.set()
             assert (await save)["saved"] == 4
             assert doc.saved == 4
+            assert subscriber.get_nowait()["revision"] == 5
+            assert subscriber.get_nowait() == {"type": "exported", "saved": 4}
+            assert subscriber.empty()
             reopened = Document(worker, target, Path(root) / "second")
             try:
                 await reopened.start()
@@ -137,9 +143,11 @@ async def check(worker, source):
             doc.reader.proc.kill()
             await doc.reader.proc.wait()
             assert (await doc.query("a", ["export"], request, authorized))["saved"] == 5
+            assert subscriber.get_nowait() == {"type": "exported", "saved": 5}
             await doc.close()
             target.write_bytes(b"external change")
             await denied(edit("a", "a5", 4, 1, "save"), "External edit detected")
+            assert subscriber.empty()
             doc.db.close()
             doc.guard.close()
             try:

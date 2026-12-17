@@ -233,6 +233,7 @@ class Document(NativeWorker):
         fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.lock = asyncio.Lock()
         self.clients = set()
+        self.export_watchers = set()
         self.db = sqlite3.connect(state / "journal.db")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -631,6 +632,11 @@ class Document(NativeWorker):
                 if authorized and not await authorized():
                     raise ValueError("Access revoked")
                 self.publish(rev, worker.output)
+                # An export can finish after newer edits have committed.
+                # Publish only the durable file revision, never a new edit.
+                self.broadcast(
+                    {"type": "exported", "saved": self.saved}, self.export_watchers
+                )
             return {"revision": rev, "saved": self.saved}
 
     async def query(self, user, rights, r, authorized):
@@ -761,8 +767,8 @@ class Document(NativeWorker):
         self.broadcast(self.change(event))
         return {"revision": rev + 1}
 
-    def broadcast(self, event):
-        for queue in self.clients:
+    def broadcast(self, event, subscribers=None):
+        for queue in self.clients if subscribers is None else subscribers:
             if queue.full():
                 while not queue.empty():
                     queue.get_nowait()
@@ -960,6 +966,7 @@ async def run(config, worker, state, port, config_path=None):
                     dict(
                         type="joined",
                         rights=rights,
+                        watchExports=first.get("watchExports") is True,
                         **await doc.request(
                             None,
                             rights,
@@ -975,6 +982,8 @@ async def run(config, worker, state, port, config_path=None):
                     )
                 )
                 doc.clients.add(queue)
+                if first.get("watchExports") is True:
+                    doc.export_watchers.add(queue)
             async for raw in ws:
                 if time.monotonic() - window >= 1:
                     window = time.monotonic()
@@ -1051,6 +1060,7 @@ async def run(config, worker, state, port, config_path=None):
         finally:
             if doc:
                 doc.clients.discard(queue)
+                doc.export_watchers.discard(queue)
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
