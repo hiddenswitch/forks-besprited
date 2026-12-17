@@ -1135,6 +1135,97 @@ class AseValidPixels : public AsePixelPayload,
 };
 } // namespace
 
+TEST_F(AsePixelPayload, KeepsUnchangedCompressedCelsAcrossLargeLayerStacks)
+{
+  ASSERT_NO_FATAL_FAILURE(makeFile());
+  // Use a different zlib level so a recompressed cel cannot pass unnoticed.
+  std::vector<uint8_t> pixels(16, 255);
+  uLongf size = compressBound(pixels.size());
+  std::vector<uint8_t> original(size);
+  ASSERT_EQ(Z_OK, compress2(original.data(), &size, pixels.data(), pixels.size(), Z_NO_COMPRESSION));
+  original.resize(size);
+  setPixels(original, true);
+  writeWholeFile(filename, bytes);
+  std::unique_ptr<app::Document> loaded(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, loaded);
+  auto* sprite = loaded->sprite();
+  for (int i = 1; i < 277; ++i)
+    addImageLayer(sprite, sprite->folder(), "Extra", doc::rgba(i % 256, 1, 2, 255));
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    ASSERT_EQ(0, save_document(&ctx, loaded.get()));
+    const auto saved = readWholeFile(filename);
+    const auto offset = findChunk(saved, 0x2005);
+    ASSERT_NE(0u, offset);
+    const auto end = offset + getU32LE(saved, offset);
+    ASSERT_LE(end, saved.size());
+    ASSERT_GE(end, offset + 26);
+    EXPECT_EQ(original, std::vector<uint8_t>(saved.begin() + offset + 26, saved.begin() + end));
+  }
+  loaded->close();
+}
+
+TEST_F(AsePixelPayload, ReusedImageIdAndVersionCannotReturnOldPixels)
+{
+  ASSERT_NO_FATAL_FAILURE(makeFile());
+  std::unique_ptr<app::Document> loaded(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, loaded);
+  auto cel = loaded->sprite()->folder()->getFirstLayer()->cel(0);
+  const auto old = cel->imageRef();
+  doc::ImageRef replacement(doc::Image::createCopy(old.get()));
+  const auto color = doc::rgba(10, 25, 100, 255);
+  doc::put_pixel(replacement.get(), 0, 0, color);
+  const auto id = old->id();
+  old->setId(doc::NullId);
+  replacement->setId(id);
+  replacement->setVersion(old->version());
+  cel->data()->setImage(replacement);
+  ASSERT_EQ(0, save_document(&ctx, loaded.get()));
+  loaded->close();
+  std::unique_ptr<app::Document> reopened(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, reopened);
+  EXPECT_EQ(color, doc::get_pixel(reopened->sprite()->folder()->getFirstLayer()->cel(0)->image(), 0, 0));
+  reopened->close();
+}
+
+TEST_F(AsePixelPayload, EvictedAndModifiedCelsReopenWithCurrentPixels)
+{
+  // Exceed the entry budget, then refresh a recently cached frame as well
+  // as the oldest frame before saving the animation again.
+  constexpr int frames = 2050;
+  std::unique_ptr<doc::Document> document(ctx.documents().add(1, 1, doc::ColorMode::RGB));
+  document->setFilename(filename);
+  auto* sprite = document->sprite();
+  sprite->setTotalFrames(frames);
+  auto* layer = static_cast<doc::LayerImage*>(sprite->folder()->getFirstLayer());
+  for (int i = 1; i < frames; ++i)
+  {
+    doc::ImageRef image(doc::Image::create(sprite->pixelFormat(), 1, 1));
+    image->clear(doc::rgba(i % 256, i / 256, 0, 255));
+    layer->addCel(std::make_shared<doc::Cel>(i, image));
+  }
+  ASSERT_EQ(0, save_document(&ctx, document.get()));
+  for (const int i : {frames - 1, 0})
+  {
+    auto* image = layer->cel(i)->image();
+    image->clear(doc::rgba(7, 8, 9, 255));
+    image->incrementVersion();
+  }
+  ASSERT_EQ(0, save_document(&ctx, document.get()));
+  document->close();
+  std::unique_ptr<app::Document> reopened(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(frames, reopened->sprite()->totalFrames());
+  for (int i = 0; i < frames; ++i)
+  {
+    auto cel = reopened->sprite()->folder()->getFirstLayer()->cel(i);
+    ASSERT_NE(nullptr, cel);
+    const auto expected = (i == 0 || i == frames - 1) ? doc::rgba(7, 8, 9, 255) : doc::rgba(i % 256, i / 256, 0, 255);
+    EXPECT_EQ(expected, doc::get_pixel(cel->image(), 0, 0)) << i;
+  }
+  reopened->close();
+}
+
 TEST_P(AseValidPixels, LoadsExactPixelBytes)
 {
   const int format = GetParam() % 3;

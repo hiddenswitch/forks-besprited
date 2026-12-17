@@ -32,6 +32,8 @@
 #include <array>
 #include <cstdio>
 #include <deque>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1448,50 +1450,67 @@ template <typename ImageTraits> static void write_raw_image(FILE* f, const Image
 // Compressed Image
 //////////////////////////////////////////////////////////////////////
 
+// Undo can give a replacement image the same object ID and version.
+// Track the lifetime of the actual image without keeping its pixels alive.
 struct CompressedCelCacheEntry
 {
-  doc::ObjectId id = 0;
-  doc::ObjectVersion version = 0;
-  int width = 0;
-  int height = 0;
-  int format = 0;
+  std::weak_ptr<Image> image;
+  doc::ObjectVersion version;
   std::shared_ptr<const std::vector<uint8_t>> payload;
 };
 
+using CelCache = std::list<CompressedCelCacheEntry>;
 static std::mutex g_compressedCelCacheMutex;
-static std::deque<CompressedCelCacheEntry> g_compressedCelCache;
+static CelCache g_compressedCelCache;
+static std::map<std::weak_ptr<Image>, CelCache::iterator, std::owner_less<>> g_compressedCelIndex;
 static size_t g_compressedCelCacheBytes = 0;
+
+static std::shared_ptr<const std::vector<uint8_t>> findCompressedCel(const ImageRef& image)
+{
+  std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
+  auto found = g_compressedCelIndex.find(image);
+  if (found == g_compressedCelIndex.end() || found->second->version != image->version())
+    return {};
+  g_compressedCelCache.splice(g_compressedCelCache.end(), g_compressedCelCache, found->second);
+  return found->second->payload;
+}
 
 static void storeCompressedCelCache(CompressedCelCacheEntry entry, std::shared_ptr<std::vector<uint8_t>> encoded)
 {
-  if (entry.id == doc::NullId || !encoded || encoded->empty() || encoded->size() > (8u * 1024u * 1024u))
+  if (entry.image.expired() || !encoded || encoded->empty() || encoded->size() > (8u * 1024u * 1024u))
     return;
-  constexpr size_t kMaxCacheEntries = 128;
+
+  // The checkpoint compressor reserves compressBound(raw size). Charge
+  // retained capacity, even if the allocator declines to shrink the block.
+  if (encoded->capacity() - encoded->size() > 4096)
+    encoded->shrink_to_fit();
+  constexpr size_t kMaxCacheEntries = 2048;
   constexpr size_t kMaxCacheBytes = 32u * 1024u * 1024u;
+  if (encoded->capacity() > kMaxCacheBytes)
+    return;
+
   std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
-  for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
+  auto remove = [](CelCache::iterator it)
   {
-    if (it->id == entry.id)
-    {
-      g_compressedCelCacheBytes -= it->payload->size();
-      g_compressedCelCache.erase(it);
-      break;
-    }
-  }
-  while (!g_compressedCelCache.empty() &&
-         (g_compressedCelCache.size() >= kMaxCacheEntries || g_compressedCelCacheBytes + encoded->size() > kMaxCacheBytes))
-  {
-    g_compressedCelCacheBytes -= g_compressedCelCache.front().payload->size();
-    g_compressedCelCache.pop_front();
-  }
-  g_compressedCelCacheBytes += encoded->size();
+    g_compressedCelCacheBytes -= it->payload->capacity();
+    g_compressedCelIndex.erase(it->image);
+    g_compressedCelCache.erase(it);
+  };
+  if (auto found = g_compressedCelIndex.find(entry.image); found != g_compressedCelIndex.end())
+    remove(found->second);
+  while (g_compressedCelCache.size() >= kMaxCacheEntries ||
+         g_compressedCelCacheBytes + encoded->capacity() > kMaxCacheBytes)
+    remove(g_compressedCelCache.begin());
+
   entry.payload = std::move(encoded);
-  g_compressedCelCache.push_back(std::move(entry));
+  auto it = g_compressedCelCache.insert(g_compressedCelCache.end(), std::move(entry));
+  g_compressedCelCacheBytes += it->payload->capacity();
+  g_compressedCelIndex.emplace(it->image, it);
 }
 
-static CompressedCelCacheEntry cacheKey(const Image* image)
+static CompressedCelCacheEntry cacheKey(const ImageRef& image)
 {
-  return {image->id(), image->version(), image->width(), image->height(), int(image->pixelFormat()), nullptr};
+  return {image, image->version(), nullptr};
 }
 
 #ifdef __EMSCRIPTEN__
@@ -1547,7 +1566,7 @@ void AseSnapshot::finish()
 #endif
 
 template <typename ImageTraits>
-static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_Header* header)
+static void read_compressed_image(AseReader& f, const ImageRef& image, FileOp* fop, ASE_Header* header)
 {
   z_stream stream{};
   if (inflateInit(&stream) != Z_OK)
@@ -1562,7 +1581,7 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
   std::array<uint8_t, 4096> input;
   std::vector<uint8_t> row(ImageTraits::getRowStrideBytes(image->width()));
   std::shared_ptr<std::vector<uint8_t>> rawCompressed;
-  if (image->id() != doc::NullId && f.remaining() <= (8u * 1024u * 1024u))
+  if (f.remaining() <= (8u * 1024u * 1024u))
   {
     rawCompressed = std::make_shared<std::vector<uint8_t>>();
     rawCompressed->reserve(f.remaining());
@@ -1633,53 +1652,33 @@ static void read_compressed_image(AseReader& f, Image* image, FileOp* fop, ASE_H
 }
 
 template <typename ImageTraits>
-static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader* frame, const ChunkWriter& chunk)
+static void write_compressed_image(FILE* f, const ImageRef& image, ASE_FrameHeader* frame, const ChunkWriter& chunk)
 {
-  const bool canCache = (image->id() != doc::NullId);
-  if (canCache)
+  if (auto hit = findCompressedCel(image))
   {
-    std::shared_ptr<const std::vector<uint8_t>> hit;
-    {
-      std::lock_guard<std::mutex> lock(g_compressedCelCacheMutex);
-      for (auto it = g_compressedCelCache.begin(); it != g_compressedCelCache.end(); ++it)
-      {
-        if (it->id == image->id() && it->version == image->version() && it->width == image->width() &&
-            it->height == image->height() && it->format == int(image->pixelFormat()))
-        {
-          hit = it->payload;
-          auto entry = *it;
-          g_compressedCelCache.erase(it);
-          g_compressedCelCache.push_back(std::move(entry));
-          break;
-        }
-      }
-    }
-    if (hit && !hit->empty())
-    {
 #ifdef __EMSCRIPTEN__
-      if (frame->snapshot)
-      {
-        // Pin the immutable compressed bytes through cache eviction. Let the
-        // checkpoint worker assemble these alongside newly compressed cels.
-        frame->snapshot->payloads.push_back(
-            {frame->size, uint32_t(chunk.start()), uint32_t(ftell(f)), [hit] { return hit; }});
-        return;
-      }
-#endif
-      if ((fwrite(hit->data(), 1, hit->size(), f) != hit->size()) || ferror(f))
-        throw base::Exception("Error writing compressed image pixels.\n");
+    if (frame->snapshot)
+    {
+      // Pin the immutable compressed bytes through cache eviction. Let the
+      // checkpoint worker assemble these alongside newly compressed cels.
+      frame->snapshot->payloads.push_back(
+          {frame->size, uint32_t(chunk.start()), uint32_t(ftell(f)), [hit] { return hit; }});
       return;
     }
+#endif
+    if ((fwrite(hit->data(), 1, hit->size(), f) != hit->size()) || ferror(f))
+      throw base::Exception("Error writing compressed image pixels.\n");
+    return;
   }
 
 #ifdef __EMSCRIPTEN__
   if (frame->snapshot)
   {
-    // The WASM pixel layouts are already little-endian ASE scanlines.
-    const auto stride = ImageTraits::getRowStrideBytes(image->width());
-    std::vector<uint8_t> pixels(size_t(stride) * image->height());
-    for (int y = 0; y < image->height(); ++y)
-      std::memcpy(pixels.data() + size_t(y) * stride, image->getPixelAddress(0, y), stride);
+    // ImageImpl stores contiguous, tightly packed rows. On WASM these
+    // already have ASE byte order. Snapshot once before the next edit.
+    const auto* first = image->getPixelAddress(0, 0);
+    const size_t size = size_t(image->getRowStrideSize()) * image->height();
+    std::vector<uint8_t> pixels(first, first + size);
     frame->snapshot->payloads.push_back(
         {frame->size, uint32_t(chunk.start()), uint32_t(ftell(f)), [key = cacheKey(image), pixels = std::move(pixels)]()
          {
@@ -1713,9 +1712,7 @@ static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader*
 
   std::vector<uint8_t> scanline(ImageTraits::getRowStrideBytes(image->width()));
   std::vector<uint8_t> compressed(16384);
-  std::shared_ptr<std::vector<uint8_t>> encoded;
-  if (canCache)
-    encoded = std::make_shared<std::vector<uint8_t>>();
+  auto encoded = std::make_shared<std::vector<uint8_t>>();
 
   for (y = 0; y < image->height(); y++)
   {
@@ -1742,8 +1739,7 @@ static void write_compressed_image(FILE* f, const Image* image, ASE_FrameHeader*
       {
         if ((fwrite(&compressed[0], 1, output_bytes, f) != (size_t)output_bytes) || ferror(f))
           throw base::Exception("Error writing compressed image pixels.\n");
-        if (encoded)
-          encoded->insert(encoded->end(), compressed.begin(), compressed.begin() + output_bytes);
+        encoded->insert(encoded->end(), compressed.begin(), compressed.begin() + output_bytes);
       }
     } while (zstream.avail_out == 0);
   }
@@ -1881,15 +1877,15 @@ static Cel* ase_file_read_cel_chunk(AseReader& f, Sprite* sprite, const std::vec
         {
 
         case IMAGE_RGB:
-          read_compressed_image<RgbTraits>(f, image.get(), fop, header);
+          read_compressed_image<RgbTraits>(f, image, fop, header);
           break;
 
         case IMAGE_GRAYSCALE:
-          read_compressed_image<GrayscaleTraits>(f, image.get(), fop, header);
+          read_compressed_image<GrayscaleTraits>(f, image, fop, header);
           break;
 
         case IMAGE_INDEXED:
-          read_compressed_image<IndexedTraits>(f, image.get(), fop, header);
+          read_compressed_image<IndexedTraits>(f, image, fop, header);
           break;
         }
       }
@@ -1987,7 +1983,7 @@ static void ase_file_write_cel_chunk(FILE* f, ASE_FrameHeader* frame_header, con
 
   case ASE_FILE_COMPRESSED_CEL:
   {
-    const Image* image = cel->image();
+    const auto image = cel->imageRef();
 
     if (image)
     {
