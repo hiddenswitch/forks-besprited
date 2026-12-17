@@ -48,7 +48,10 @@ public:
     UseModifiedRegionAsUndoInfo = 2,
   };
 
-  ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& undo, Flags flags);
+  // A fixed, non-tiled edit can supply its complete footprint in sprite
+  // coordinates. Interactive tools leave it empty to allow free movement.
+  ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& undo, Flags flags,
+                  const gfx::Rect& editBounds = gfx::Rect());
   ~ExpandCelCanvas();
 
   // Commit changes made in getDestCanvas() in the cel's image. Adds

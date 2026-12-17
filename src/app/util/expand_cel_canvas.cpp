@@ -62,7 +62,8 @@ static void create_buffers()
 namespace app
 {
 
-ExpandCelCanvas::ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& transaction, Flags flags)
+ExpandCelCanvas::ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& transaction, Flags flags,
+                                 const gfx::Rect& editBounds)
   : m_document(static_cast<app::Document*>(site.document()))
   , m_sprite(site.sprite())
   , m_layer(layer)
@@ -107,7 +108,10 @@ ExpandCelCanvas::ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, T
 
   if (tiledMode == TiledMode::NONE)
   { // Non-tiled
-    m_bounds = celBounds.createUnion(spriteBounds);
+    if (!editBounds.isEmpty() && spriteBounds.contains(editBounds) && m_layer && !m_layer->isBackground())
+      m_bounds = editBounds;
+    else
+      m_bounds = celBounds.createUnion(spriteBounds);
   }
   else
   { // Tiled

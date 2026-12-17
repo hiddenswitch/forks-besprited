@@ -463,6 +463,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     }
   }
   const auto cached = viewport ? viewport->cachedFrameKey(sprite, frame) : 0;
+  auto repaint = totalRegion.bounds();
   Transaction tx(ctx, "Workshop pixel edit");
   for (const auto& rb : resolved)
   {
@@ -482,16 +483,21 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
       tx.execute(new cmd::CopyRegion(existing->image(), patch.get(), local, bounds.origin() - existing->position()));
       continue;
     }
-    // Expansion or trimming can change cel geometry outside the patch.
-    viewport = nullptr;
+    // Growth and trimming can change the cel's footprint. Include both
+    // extents when repairing the cached frame, including the last erase.
+    if (cached && existing)
+      repaint |= existing->bounds().createIntersection(sprite->bounds());
     auto site = *writer.site();
     site.layer(rb.layer);
     site.frame(frame);
-    ExpandCelCanvas cel(site, rb.layer, filters::TiledMode::NONE, tx, ExpandCelCanvas::NeedsSource);
+    ExpandCelCanvas cel(site, rb.layer, filters::TiledMode::NONE, tx, ExpandCelCanvas::NeedsSource, bounds);
     cel.validateDestCanvas(rb.region);
     for (const auto& p : rb.pixels)
       put_pixel(cel.getDestCanvas(), p.x - cel.getCel()->x(), p.y - cel.getCel()->y(), p.color);
     cel.commit();
+    if (cached)
+      if (const auto current = rb.layer->cel(frame))
+        repaint |= current->bounds().createIntersection(sprite->bounds());
   }
   bool journaled = recordBefore;
 #ifdef __EMSCRIPTEN__
@@ -502,7 +508,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
   else
     tx.commit();
   if (viewport && cached)
-    viewport->notePixelEdit(sprite, frame, cached, totalRegion.bounds());
+    viewport->notePixelEdit(sprite, frame, cached, repaint);
   document->notifySpritePixelsModified(sprite, totalRegion, frame);
   for (const auto& batch : resolved)
     if (const auto cel = batch.layer->cel(frame); cel && cel->links())
