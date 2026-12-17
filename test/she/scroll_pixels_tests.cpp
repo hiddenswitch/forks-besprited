@@ -166,3 +166,31 @@ TEST(ScrollPixels, KeepsStationaryRowsAcrossPansAndPartialWrites)
     ASSERT_EQ(expected, std::vector<uint32_t>(view, view + w * h)) << step;
   }
 }
+
+TEST(ScrollPixels, CopiesAdjacentMarginsWithoutCrossingBandEdges)
+{
+  constexpr int pitch = 29, height = 11, margin = pitch * 3;
+  for (int rows : {1, 2, 7})
+    for (int left : {1, 5, 14})
+      for (int right : {2, 8, 13})
+      {
+        gfx::Region spans(gfx::Rect(0, 2, left, rows));
+        spans |= gfx::Region(gfx::Rect(pitch - right, 2, right, rows));
+        for (int shift = -margin; shift <= margin; ++shift)
+        {
+          std::vector<uint32_t> pixels(pitch * height + 2 * margin);
+          std::iota(pixels.begin(), pixels.end(), 1u);
+          auto expected = pixels;
+          for (const auto& span : spans)
+            for (int y = span.y; y < span.y2(); ++y)
+              for (int x = span.x; x < span.x2(); ++x)
+              {
+                const int index = margin + y * pitch + x;
+                expected[index + shift] = pixels[index];
+              }
+          auto* src = pixels.data() + margin;
+          she::copyStationaryPixels(src, src + shift, pitch, spans);
+          ASSERT_EQ(expected, pixels) << rows << ", " << left << ", " << right << ", " << shift;
+        }
+      }
+}

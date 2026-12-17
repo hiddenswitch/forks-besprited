@@ -33,6 +33,21 @@ inline void copyStationaryPixels(uint32_t* src, uint32_t* dst, int pitch, const 
       const auto offset = ptrdiff_t(band.y) * pitch;
       std::memmove(dst + offset, src + offset, size_t(band.h) * pitch * sizeof(*src));
     }
+    else if (end == i + 2 && rect(reverse ? i + 1 : i).x == 0 && rect(reverse ? i : i + 1).x2() == pitch)
+    {
+      // Along a wide viewport the right margin and the next row's
+      // left margin are contiguous. Copy them together in address order.
+      const int left = rect(reverse ? i + 1 : i).w;
+      const int right = rect(reverse ? i : i + 1).w;
+      for (int y = 0; y <= band.h; ++y)
+      {
+        const int boundary = reverse ? band.y2() - y : band.y + y;
+        const int before = boundary == band.y ? 0 : right;
+        const int after = boundary == band.y2() ? 0 : left;
+        const auto offset = ptrdiff_t(boundary) * pitch - before;
+        std::memmove(dst + offset, src + offset, size_t(before + after) * sizeof(*src));
+      }
+    }
     else
     {
       for (int y = 0; y < band.h; ++y)
