@@ -334,7 +334,9 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       return [paletteIndex,1];
     }
     if (rgba === undefined) return fallback;
-    if (!Array.isArray(rgba) || rgba.length !== 4 || !rgba.every(n => integer(n,0,255)))
+    if (!Array.isArray(rgba) || rgba.length !== 4 ||
+        !integer(rgba[0],0,255) || !integer(rgba[1],0,255) ||
+        !integer(rgba[2],0,255) || !integer(rgba[3],0,255))
       throw new Error('Invalid RGBA pixel');
     return [(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0,0];
   }
@@ -347,13 +349,17 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     const points = batch.pixels;
     if (!Array.isArray(points) || !points.length || points.length > 16384) throw new Error('Invalid pixel batch');
     const shared = paintColor(batch, fallback, integer);
-    const lines = points.map(point => {
-      const [x,y] = Array.isArray(point) ? point : [point.x,point.y];
+    const lines = new Array(points.length);
+    for (let i = 0; i < points.length; ++i) {
+      const point = points[i];
+      const pair = Array.isArray(point);
+      const x = pair ? point[0] : point.x;
+      const y = pair ? point[1] : point.y;
       const color = paintColor(point, shared, integer);
-      if (!integer(x,0,65535) || !integer(y,0,65535) || !color || (Array.isArray(point) && point.length !== 2))
+      if (!integer(x,0,65535) || !integer(y,0,65535) || !color || (pair && point.length !== 2))
         throw new Error('Invalid pixel');
-      return [x,y,...color].join(' ');
-    });
+      lines[i] = x + ' ' + y + ' ' + color[0] + ' ' + color[1];
+    }
     return { header: layer + ' ' + lines.length, layerPath, lines };
   }
 
@@ -426,6 +432,15 @@ if (typeof window !== 'undefined' && window.parent !== window) {
           if (queryJson.length > 2 * 1024 * 1024) throw new Error('Inspect query payload too large');
           FS.writeFile('/tmp/workshop-inspect', queryJson);
           dispatch('/tmp/workshop-inspect');
+        } else if (data.action === 'paint' && data.paintV4 !== undefined) {
+          // Only standalone hosts may send pre-encoded paints. Restrict the
+          // shared command file to V4 so this cannot dispatch structure or
+          // bypass palette checks with the native replay format.
+          if (typeof data.paintV4 !== 'string' || !data.paintV4.startsWith('V4 ') ||
+              data.paintV4.length > 2 * 1024 * 1024)
+            throw Error('Invalid V4 paint');
+          FS.writeFile('/tmp/workshop-paint', data.paintV4);
+          dispatch('/tmp/workshop-paint');
         } else if (data.action === 'paint') {
           const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
           const frame = data.frame ?? -1;
@@ -441,7 +456,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
             const enc = encodePaintBatch(b, integer, fallback);
             totalPixels += enc.lines.length;
             if (totalPixels > 32768) throw new Error('Total pixels in transaction exceeds 32768');
-            outLines.push(enc.header, enc.layerPath, ...enc.lines);
+            outLines.push(enc.header, enc.layerPath, enc.lines.join('\n'));
           }
           FS.writeFile('/tmp/workshop-paint', outLines.join('\n'));
           dispatch('/tmp/workshop-paint');
@@ -495,13 +510,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     connection.onmessage = handleHostMessage;
     if (ready) {
       publishWatchdogSharedMemory();
-      connection.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true });
+      connection.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true, paintV4: true });
     }
   });
   Module.projectFileReady = () => {
     ready = true;
     publishWatchdogSharedMemory();
-    connection?.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true });
+    connection?.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true, paintV4: true });
   };
   function sendSaveBufferToHost(bytes) {
     const id = ++serial;

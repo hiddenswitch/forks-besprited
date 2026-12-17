@@ -11,6 +11,7 @@
 //   PAN_FRONT=1 paints the topmost layer to exercise unobscured changes.
 //   PAN_WAKE=1 adds a standalone worker wake regression before timing. Use PAN_5K=1.
 //   PAN_BURST=1 checks queued scroll uploads after timing. Use standalone PAN_5K=1 PAN_VERIFY=1.
+//   BESPRITED_MCP_DIR points at the matching built MCP package for standalone V4 paint delivery.
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
@@ -207,6 +208,7 @@ if (!${process.env.BENCH_SHARED === "1"}) iframe.addEventListener("load", () => 
     }
     if (data.type === "ready") {
       window.__ready = true;
+      window.__paintV4 = data.paintV4 === true;
       const bytes = await (await fetch("/fixture.aseprite")).arrayBuffer();
       port1.postMessage({ type: "open", name: "riviera_1280x720.aseprite", bytes }, [bytes]);
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -623,6 +625,9 @@ async function runPanSequence(frame, {
         uniformCenterMisses: st.uniformCenterMisses,
         effectivePresentedFps: Number(((st.pixelShifts * 1000) / totalElapsedMs).toFixed(2)),
         dispatchTimes,
+        // Long host tasks can delay the next input itself. Input-to-draw
+        // latency alone cannot see that interruption.
+        inputIntervals: st.inputs.slice(1).map((t, i) => t - st.inputs[i]),
         presentDeltas,
         rafDeltas,
         inputLatencies: st.inputLatencies,
@@ -810,9 +815,16 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     await page.keyboard.press("Shift+C");
     await page.waitForTimeout(260);
 
+    const useV4 = !authority && !!process.env.BESPRITED_MCP_DIR && await page.evaluate(() => window.__paintV4);
+    const hostPayload = useV4
+      ? require(path.resolve(process.env.BESPRITED_MCP_DIR, "dist/paint-transport.js")).hostPayload
+      : (body) => body.action === "paint" ? JSON.stringify(body) : body;
     const mcpTrafficPromise = (async () => {
       const execute = (body) =>
-        authority ? authority.execute(body) : page.evaluate((op) => window.__runOperation(op), body);
+        authority ? authority.execute(body) : page.evaluate(
+          (op) => window.__runOperation(typeof op === "string" ? JSON.parse(op) : op),
+          hostPayload(body, useV4)
+        );
       const mcpLatencies = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
@@ -891,6 +903,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       totalElapsedMs: raw.totalElapsedMs,
       effectivePresentedFps: raw.effectivePresentedFps,
       batchDispatchMs: stats(raw.dispatchTimes),
+      inputIntervalMs: stats(raw.inputIntervals),
       presentFrameTimeMs: stats(raw.presentDeltas),
       rafIntervalMs: stats(raw.rafDeltas),
       inputToPresentLatencyMs: stats(raw.inputLatencies),
@@ -916,6 +929,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
         paintLayer,
         pixelsPerPaint: largePatch ? 9295 : 2,
         mcpRoundTripMs: stats(mcpLatencies),
+        transport: authority ? "shared" : useV4 ? "V4" : "JSON",
       },
     };
   } finally {

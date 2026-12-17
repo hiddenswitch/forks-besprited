@@ -192,6 +192,8 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
   assert.equal(e.events.pop().type, "operation-failed");
   send("");
   assert.equal(e.events.pop().type, "operation-failed");
+  e.port.onmessage({ data: { type: "editor-operation", id: "packed", action: "paint", paintV4: "V4 0 1" } });
+  assert.equal(e.events.pop().type, "operation-failed");
 });
 
 test("Editor operations dispatch capture, paint, undo, redo, and save", async () => {
@@ -246,6 +248,18 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
   e.Module.workshopFrame(0, 2, 2, 1);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(e.events.pop().id, "mixed");
+
+  for (const paintV4 of ["S1 1 delete-layer", "V3 0 1", "V4 " + "x".repeat(2 ** 21)]) {
+    e.port.onmessage({ data: { type: "editor-operation", id: "bad", action: "paint", paintV4 } });
+    assert.equal(e.events.pop().type, "operation-failed");
+  }
+
+  // Sparse channel arrays must not silently encode a missing byte as zero.
+  e.port.onmessage({ data: {
+    type: "editor-operation", id: "missing-alpha", action: "paint", layer: 0,
+    pixels: [{ x: 0, y: 0, rgba: [1, 2, 3, ,] }],
+  } });
+  assert.equal(e.events.pop().type, "operation-failed");
 
   e.port.onmessage({
     data: {
