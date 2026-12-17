@@ -1381,6 +1381,17 @@ void Timeline::onAfterLayerChanged(Editor* editor)
   if (m_fromTimeline)
     return;
 
+  if (editor == m_editor && !m_range.enabled() && !hasCapture())
+  {
+    m_layer = editor->layer();
+    const auto previous = viewScroll();
+    showCurrentCel();
+    // A scroll already invalidated the affected rows.
+    if (viewScroll() == previous)
+      invalidateLayerRows(previous);
+    return;
+  }
+
   setLayer(editor->layer());
 
   if (!hasCapture())
@@ -2873,6 +2884,27 @@ void Timeline::setViewScroll(const gfx::Point& pt)
 
   m_hbar.setPos(newScroll.x);
   m_vbar.setPos(newScroll.y);
+  invalidateLayerRows(oldScroll);
+}
+
+void Timeline::invalidateLayerRows(const gfx::Point& previous)
+{
+  // The padding to the right of the last frame stays fixed during a
+  // vertical reveal if the bottom edge stays below both viewports.
+  const auto scroll = viewScroll();
+  if (m_sprite && !m_layers.empty() && previous.x == scroll.x && m_state == STATE_STANDBY && !hasCapture() &&
+      !m_range.enabled() && !m_dropRange.enabled() && !m_clipboard_timer.isRunning())
+  {
+    const auto last = getPartBounds(Hit(PART_CEL, firstLayer(), lastFrame()));
+    auto dirty = clientBounds();
+    if (last.y2() - MAX(0, previous.y - scroll.y) >= dirty.y2())
+    {
+      const int right = MAX(m_separator_x + m_separator_w, last.x2()) + OUTLINE_WIDTH;
+      dirty.w = MIN(dirty.w, right - dirty.x);
+      invalidateRect(dirty.offset(origin()));
+      return;
+    }
+  }
   invalidate();
 }
 

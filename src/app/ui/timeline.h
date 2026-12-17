@@ -238,6 +238,7 @@ private:
   gfx::Rect getCelsBounds() const;
   gfx::Rect getPartBounds(const Hit& hit) const;
   gfx::Rect getRangeBounds(const Range& range) const;
+  void invalidateLayerRows(const gfx::Point& previous);
   void invalidateHit(const Hit& hit);
   void regenerateLayers();
   void updateScrollBars();
