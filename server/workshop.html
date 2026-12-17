@@ -132,17 +132,24 @@ function error(name,err,draft){
 // The preview never starts WASM or requests the original file. Collapse
 // notifications while a full composite is in flight or the tab is hidden.
 async function preview(name,frame,url){
-  let revision=0,shown=-1,running=false,offline=false;
+  let revision=0,shown=-1,running=false,offline=false,closed=false;
+  const showStatus=()=>{
+    if(active!==name||closed)return;
+    notice.textContent=offline?"View only · disconnected":
+      shown<0?"View only · loading…":"View only · frame 1 · revision "+shown;
+  };
   const refresh=async()=>{
-    if(running||offline||frame.hidden||shown>=revision)return;
+    if(closed||running||offline||frame.hidden||shown>=revision)return;
     running=true;
     try{
       const image=await rpc.request({action:"render",frame:0},revision);
+      if(closed)return;
       frame.src="data:image/png;base64,"+image.png;
+      await frame.decode();
       shown=image.revision;
-      if(active===name)notice.textContent="View only · frame 1 · revision "+shown;
+      showStatus();
     }catch(err){
-      if(!offline)error(name,err);
+      if(!offline&&!closed)error(name,err);
       return;
     }finally{running=false}
     if(shown<revision)setTimeout(refresh,100);
@@ -151,21 +158,27 @@ async function preview(name,frame,url){
     url:String(url),document:name,token,
     onConnection:state=>{
       offline=state==="offline";
-      if(offline&&active===name)notice.textContent="View only · disconnected";
+      showStatus();
       if(!offline&&shown>=0)void refresh();
     }
   },event=>{
     revision=event.revision;
     void refresh();
-  },err=>{frame.removeAttribute("src");error(name,err)},true);
+  },err=>{
+    closed=true;
+    frame.removeAttribute("src");
+    const tab=sessions.get(name);
+    if(tab)tab.terminal=true;
+    error(name,err);
+  },true);
   const initial=await rpc.ready;
   revision=Math.max(revision,initial.revision);
   return {
     async show(){
-      notice.textContent=offline?"View only · disconnected":"View only · frame 1 · revision "+revision;
+      showStatus();
       await refresh();
     },
-    close:()=>rpc.close()
+    close:()=>{closed=true;rpc.close()}
   };
 }
 async function select(tab){
