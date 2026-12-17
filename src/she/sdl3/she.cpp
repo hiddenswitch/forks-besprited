@@ -1677,13 +1677,15 @@ public:
       gfxQueue.emplace_back(std::move(func));
     }
     if (sleep)
-      this->sleep();
+      waitForRefresh(true);
   }
 
   using Timestamp = std::chrono::high_resolution_clock::time_point;
   Timestamp start = std::chrono::high_resolution_clock::now();
 
-  void sleep() override
+  void sleep() override { waitForRefresh(false); }
+
+  void waitForRefresh(bool synchronousGfx)
   {
     using namespace std::chrono_literals;
     if (shutdown)
@@ -1710,8 +1712,19 @@ public:
       g_bespritedWatchdogState[3].fetch_add(1u, std::memory_order_relaxed);
       g_bespritedWatchdogState[6].store(1u, std::memory_order_relaxed);
 #endif
-      workerParked.store(true, std::memory_order_release);
+      // Arm the wait before publishing the park. A refresh can claim
+      // the worker immediately and clear sleeping before we reach wait().
       sleeping.store(true, std::memory_order_release);
+      workerParked.store(true, std::memory_order_release);
+#ifdef __EMSCRIPTEN__
+      // An input pump can finish between the last dequeue and parking.
+      // Recheck after publishing sleep. Only one thread may claim this
+      // park, so a refresh that already owns it finishes all gfx work
+      // before the worker resumes. A synchronous gfx call must always wait.
+      if (!synchronousGfx && static_cast<SDL3EventQueue*>(EventQueue::instance())->hasQueuedEvents() &&
+          workerParked.exchange(false, std::memory_order_acq_rel))
+        sleeping.store(false, std::memory_order_release);
+#endif
       if (!shutdown.load(std::memory_order_acquire))
         sleeping.wait(true);
       workerParked.store(false, std::memory_order_release);
@@ -1789,7 +1802,7 @@ public:
       return;
     base::ScopedValue<bool> guard(refreshing, true, false);
     static_cast<SDL3EventQueue*>(EventQueue::instance())->refresh();
-    if (!sleeping.load(std::memory_order_acquire) || !workerParked.load(std::memory_order_acquire))
+    if (!workerParked.exchange(false, std::memory_order_acq_rel))
     {
       if (presentFrame)
       {

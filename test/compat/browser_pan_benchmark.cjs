@@ -7,6 +7,7 @@
 //   2. Panning at 4x (400%) and 8x (800%) with Pixel Grid enabled
 //   3. Panning at 4x while concurrent MCP paint + capture operations run over MessageChannel
 //   4. Backing-resolution, CSS image-rendering, and screenshot crispness audit across DPR 1, 1.25, 1.5, 2.0
+//   PAN_WAKE=1 adds a standalone worker wake regression before timing. Use PAN_5K=1.
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
@@ -193,6 +194,8 @@ if (!${process.env.BENCH_SHARED === "1"}) iframe.addEventListener("load", () => 
   });
   port1.onmessage = async ({ data }) => {
     if (!data) return;
+    if (data.type === "watchdog-memory")
+      window.__ticks = new Uint32Array(data.sharedBuffer, data.byteOffset, 32);
     if (data.type === "save" || data.type === "save-copy") {
       port1.postMessage({ type: "saved", id: data.id });
       return;
@@ -398,9 +401,9 @@ function webglProbeInitScript(extended) {
   };
 }
 
-async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3 } = {}) {
+async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3, checkWake = false } = {}) {
   return await frame.evaluate(
-    async ({ frames, coalescedPerFrame, stepX, stepY, paced, sustained }) => {
+    async ({ frames, coalescedPerFrame, stepX, stepY, paced, sustained, checkWake }) => {
       const canvas = document.getElementById("canvas");
       const rect = canvas.getBoundingClientRect();
       const startX = Math.round(rect.left + rect.width * 0.52);
@@ -493,6 +496,9 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       st.measuring = true;
       const t0 = performance.now();
       const rafTimestamps = [];
+      const ticks = checkWake && window.parent.__ticks;
+      if (checkWake && !ticks) throw Error("Expected shared watchdog memory");
+      let wakeChecks = 0;
       let curX = startX;
       let curY = startY;
 
@@ -510,10 +516,33 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
         curX = Math.round(samples[samples.length - 1].x);
         curY = Math.round(samples[samples.length - 1].y);
 
+        const consumed = ticks && Atomics.load(ticks, 4);
         st.inputs.push(performance.now());
         dispatchCoalescedPointerMove(samples, 4);
         dispatchMouse("mousemove", curX, curY, 4, 1);
 
+        if (checkWake) {
+          // Keep the browser on this task so rAF cannot rescue a lost wake.
+          // Wait for the first dequeue, then let the worker start painting.
+          const until = performance.now() + 5;
+          while (Atomics.load(ticks, 4) === consumed && performance.now() < until) {}
+          const delay = performance.now() + 0.15;
+          while (performance.now() < delay) {}
+          const before = Atomics.load(ticks, 4);
+          const queued = Atomics.load(ticks, 2);
+          if (before !== consumed && Atomics.load(ticks, 6) === 0) {
+            dispatchCoalescedPointerMove([{ x: curX + 1, y: curY }], 4);
+            if (Atomics.load(ticks, 2) !== queued) {
+              const end = performance.now() + 20;
+              while (Atomics.load(ticks, 4) === before && performance.now() < end) {}
+              if (Atomics.load(ticks, 4) !== before) wakeChecks++;
+              else if (Atomics.load(ticks, 6) === 1) throw Error("Worker parked with a drag queued");
+            }
+          }
+          await waitRaf();
+          await waitRaf();
+          continue;
+        }
         if (paced) {
           const remaining = t0 + ((f + 1) * 1000) / 120 - performance.now();
           await new Promise((resolve) => setTimeout(resolve, Math.max(0, remaining)));
@@ -563,6 +592,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       }
 
       return {
+        wakeChecks,
         dispatchedFrames: frames,
         totalElapsedMs: Number(totalElapsedMs.toFixed(2)),
         presentedFrames: st.presents.length,
@@ -582,6 +612,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       coalescedPerFrame,
       stepX,
       stepY,
+      checkWake,
       paced: process.env.PAN_120HZ === "1",
       sustained: process.env.PAN_SUSTAINED === "1",
     }
@@ -632,6 +663,14 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     await page.keyboard.press("1");
     await page.keyboard.press("Shift+C");
     await page.waitForTimeout(250);
+
+    if (process.env.PAN_WAKE === "1") {
+      assert.ok(!authority, "PAN_WAKE requires the standalone test host");
+      const probe = await runPanSequence(frame, { frames: 24, checkWake: true });
+      assert.ok(probe.wakeChecks >= 6, "Insufficient overlapping drag samples");
+      console.log("Queued drags consumed without another refresh", probe.wakeChecks);
+      await page.waitForTimeout(250);
+    }
 
     // Warmup 10-frame pan
     await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 3, stepY: 2 });
