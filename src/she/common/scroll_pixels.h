@@ -48,4 +48,25 @@ inline void copyStationaryPixels(uint32_t* src, uint32_t* dst, int pitch, const 
   }
 }
 
+// Keep the screen origin inside its reserved rows. On a long drag, pay
+// for one full copy at the boundary instead of moving the viewport on
+// every subsequent input. Recenter before copying stationary spans.
+inline uint32_t* shiftScreenPixels(uint32_t* base, uint32_t* src, int pitch, int height, int spareRows, ptrdiff_t delta,
+                                   const gfx::Region& stationary)
+{
+  const ptrdiff_t limit = ptrdiff_t(spareRows) * pitch;
+  const ptrdiff_t middle = limit / 2;
+  if (delta < middle - limit || delta > middle)
+    return nullptr;
+  const ptrdiff_t offset = src - base - delta;
+  if (offset < 0 || offset > limit)
+  {
+    std::memmove(base + middle, src, size_t(pitch) * height * sizeof(*src));
+    src = base + middle;
+  }
+  auto* dst = src - delta;
+  copyStationaryPixels(src, dst, pitch, stationary);
+  return dst;
+}
+
 } // namespace she

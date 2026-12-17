@@ -31,6 +31,11 @@ const outDir = path.resolve(
 );
 const label = process.argv[4] || path.basename(outDir);
 const display = process.env.BENCH_DISPLAY === "1";
+const extended = process.env.PAN_EXTENDED === "1";
+if (extended) {
+  assert.ok(process.env.PAN_5K === "1" && process.env.PAN_120HZ === "1" && process.env.PAN_SUSTAINED === "1",
+    "Extended pans require PAN_5K=1 PAN_120HZ=1 PAN_SUSTAINED=1");
+}
 const perfOnly = process.argv.includes("--perf-only");
 const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
 const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
@@ -255,7 +260,7 @@ function startServer(fixtureBytes) {
 
 // Injects lightweight WebGL presentation instrumentation into the iframe window
 // so we measure exact SDL_RenderPresent (gl.drawArrays) timestamps and pixel-shift latencies.
-function webglProbeInitScript() {
+function webglProbeInitScript(extended) {
   if (window === window.top) return;
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   window.__glStats = {
@@ -294,7 +299,9 @@ function webglProbeInitScript() {
       // At 1× the sprite edge can cross the center of the window because
       // the timeline occupies the bottom. Sample inside the editor too.
       const strip = 64;
-      const probeWidth = 2 * strip;
+      // Longer drags can leave both central strips on the blank pasteboard.
+      const rows = extended ? [0.5, 0.65, 0.7] : [0.5, 0.6];
+      const probeWidth = rows.length * strip;
       const probeBuf = new Uint8Array(probeWidth * 4);
       // Store one row per draw on the GPU. WebGL 1 has no pixel pack buffers,
       // and synchronous per-draw readPixels dominates 5K timings.
@@ -325,8 +332,9 @@ function webglProbeInitScript() {
         const h = ctx.drawingBufferHeight;
         if (w < strip || h < 80) throw Error("Pan viewport too small");
         const x = (w >> 1) - strip / 2;
-        ctx.readPixels(x, h >> 1, strip, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf);
-        ctx.readPixels(x, Math.floor(h * 0.6), strip, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf.subarray(strip * 4));
+        rows.forEach((y, i) => {
+          ctx.readPixels(x, Math.floor(h * y), strip, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, probeBuf.subarray(i * strip * 4));
+        });
         st.centerSig = center(probeBuf);
         st.centerShifts = 0;
         st.uniformCenterMisses = 0;
@@ -376,8 +384,9 @@ function webglProbeInitScript() {
           useSamples(() => {
             const x = (ctx.drawingBufferWidth >> 1) - strip / 2;
             const h = ctx.drawingBufferHeight;
-            ctx.copyTexSubImage2D(ctx.TEXTURE_2D, 0, 0, timings.length, x, h >> 1, strip, 1);
-            ctx.copyTexSubImage2D(ctx.TEXTURE_2D, 0, strip, timings.length, x, Math.floor(h * 0.6), strip, 1);
+            rows.forEach((y, i) => {
+              ctx.copyTexSubImage2D(ctx.TEXTURE_2D, 0, i * strip, timings.length, x, Math.floor(h * y), strip, 1);
+            });
           });
           timings.push([now, st.inputs.length]);
         }
@@ -569,7 +578,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       };
     },
     {
-      frames: process.env.PAN_120HZ === "1" && frames === 60 ? 120 : frames,
+      frames: process.env.PAN_120HZ === "1" && frames === 60 ? (extended ? 192 : 120) : frames,
       coalescedPerFrame,
       stepX,
       stepY,
@@ -584,7 +593,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     viewport: process.env.PAN_5K ? { width: 2502, height: 1321 } : { width: 1280, height: 800 },
     deviceScaleFactor: process.env.PAN_5K ? 2 : 1,
   });
-  await context.addInitScript(webglProbeInitScript);
+  await context.addInitScript(webglProbeInitScript, extended);
   const page = await context.newPage();
 
   try {
@@ -993,6 +1002,7 @@ async function main() {
       verifiedRepaint: !!process.env.PAN_VERIFY,
       sustained: process.env.PAN_SUSTAINED === "1",
       targetRefreshHz: process.env.PAN_120HZ === "1" ? 120 : undefined,
+      extended,
       webDir,
       timestamp: new Date().toISOString(),
       document: { width: 1280, height: 720, layers: 16, bytes: fixtureBytes.length },

@@ -46,6 +46,37 @@ TEST(ScrollPixels, MatchesSnapshotForClippedPans)
   }
 }
 
+TEST(ScrollPixels, RecentersOnLongDragsAndReversals)
+{
+  constexpr int w = 83, h = 61, margin = 10 * w;
+  std::vector<uint32_t> storage(w * h + 2 * margin);
+  std::iota(storage.begin(), storage.end(), 1u);
+  auto* src = storage.data() + margin;
+  gfx::Region stationary(gfx::Rect(0, 0, w, h));
+  gfx::Region moved(gfx::Rect(4, 6, w - 9, h - 11));
+  moved -= gfx::Region(gfx::Rect(8, 21, 5, 19));
+  stationary -= moved;
+  for (const int direction : {1, -1})
+  {
+    const int delta = direction * (3 * w + 2);
+    for (int step = 0; step < 30; ++step)
+    {
+      std::vector<uint32_t> expected(src, src + w * h);
+      for (const auto& rect : moved)
+        for (int y = rect.y; y < rect.y2(); ++y)
+          for (int x = rect.x; x < rect.x2(); ++x)
+            expected[y * w + x] = src[y * w + x - delta];
+      src = she::shiftScreenPixels(storage.data(), src, w, h, 20, delta, stationary);
+      ASSERT_NE(nullptr, src);
+      ASSERT_EQ(expected, std::vector<uint32_t>(src, src + w * h)) << direction << ", " << step;
+      std::iota(src, src + w * h, unsigned(step + 2));
+    }
+  }
+  const auto original = storage;
+  ASSERT_EQ(nullptr, she::shiftScreenPixels(storage.data(), src, w, h, 20, margin + 1, stationary));
+  ASSERT_EQ(original, storage);
+}
+
 TEST(ChangedPixels, HonorsClipAndIndependentRowPitches)
 {
   constexpr int srcWidth = 107, mirrorWidth = 113, height = 49;

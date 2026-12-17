@@ -650,16 +650,14 @@ bool SDL3Surface::shiftScreen(const gfx::Region& region, const gfx::Point& delta
 
   auto* base = static_cast<uint32_t*>(m_storage->pixels);
   auto* src = static_cast<uint32_t*>(m_bmp->pixels);
-  const auto offset = (src - base) - delta.y * width() - delta.x;
-  if (offset < 0 || offset > (m_storage->h - height()) * width())
-    return false;
-
   gfx::Region moved(region);
   moved.offset(delta);
   gfx::Region stationary(screen);
   stationary -= moved;
-  auto* dst = base + offset;
-  copyStationaryPixels(src, dst, width(), stationary);
+  auto* dst = shiftScreenPixels(base, src, width(), height(), m_storage->h - height(),
+                                ptrdiff_t(delta.y) * width() + delta.x, stationary);
+  if (!dst)
+    return false;
   m_bmp->pixels = dst;
   return true;
 }
