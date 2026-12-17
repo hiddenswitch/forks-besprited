@@ -599,10 +599,13 @@ if (!${shared}) iframe.onload = () => {
       const raw = await edFrame.evaluate(() => {
         const t = window.__benchTrace;
         t.active = false;
+        const press = t.press;
+        t.press = null;
         return {
           glRenderer: t.glRenderer,
           inputEvents: t.inputEvents,
-          pressMs: t.press?.drawMs,
+          pressMs: press?.drawMs,
+          pressBeforeMotion: press?.drawMs != null && press.start + press.drawMs < t.inputs[0]?.stamp,
           inputs: t.inputs,
           webglPresents: t.webglPresents,
           overlayCommits: t.overlayCommits,
@@ -619,13 +622,16 @@ if (!${shared}) iframe.onload = () => {
         previous = index;
       }
       let inkChangedPixels = 0;
+      let snapshotCompareMs;
       if (mode === "ink") {
+        const comparisonStarted = performance.now();
         const cmp = await page.evaluate(() =>
           window.__op({
             action: "inspect-document",
             query: { mode: "snapshot-compare", name: "bench-ink-pre", x: 0, y: 0, width: 1, height: 1 },
           })
         );
+        snapshotCompareMs = Number((performance.now() - comparisonStarted).toFixed(2));
         inkChangedPixels = cmp.data?.perLayerChanges?.reduce((s, l) => s + l.changedPixels, 0) || 0;
         assert.ok(inkChangedPixels > 20, `Expected freehand stroke to paint >20 sprite pixels, got ${inkChangedPixels}`);
         // Revert painted benchmark stroke cleanly via MCP undo (without saving) or Ctrl+Z
@@ -718,6 +724,8 @@ if (!${shared}) iframe.onload = () => {
             }
           : {
               pressToCoveringDrawMs: raw.pressMs == null ? null : Number(raw.pressMs.toFixed(2)),
+              pressBeforeMotion: raw.pressBeforeMotion,
+              snapshotCompareMs,
               inkChangedSpritePixels: inkChangedPixels,
               visibleInk: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }),
@@ -737,6 +745,18 @@ if (!${shared}) iframe.onload = () => {
     const inkUnderMcpLoad = await runPhase({ mode: "ink", withMcpLoad: true });
     console.error("[bench] inkUnderMcpLoad done:", JSON.stringify(inkUnderMcpLoad.visibleInk));
 
+    // Repeated strokes expose delayed redraws after undo. Keep the first
+    // pair in the original report fields for existing consumers.
+    const pairs = Number(process.env.BENCH_INK_PAIRS ?? 1);
+    assert.ok(Number.isInteger(pairs) && pairs >= 1 && pairs <= 100, "Expected 1–100 ink pairs");
+    const additionalInkPairs = [];
+    for (let i = 1; i < pairs; i++) {
+      additionalInkPairs.push({
+        inkIdle: await runPhase({ mode: "ink", withMcpLoad: false }),
+        inkUnderMcpLoad: await runPhase({ mode: "ink", withMcpLoad: true }),
+      });
+    }
+
     const report = {
       timestamp: new Date().toISOString(),
       fixture: path.basename(fixtureSource),
@@ -752,6 +772,7 @@ if (!${shared}) iframe.onload = () => {
       cursorUnderMcpLoad,
       inkIdle,
       inkUnderMcpLoad,
+      additionalInkPairs,
     };
 
     if (outJsonPath) {

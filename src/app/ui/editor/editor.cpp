@@ -760,10 +760,18 @@ void Editor::drawSpriteClipped(const gfx::Region& updateRegion, bool onlyChanged
   getDrawableRegion(screenRegion, kCutTopWindows);
 
   ScreenGraphics screenGraphics;
+#ifndef __EMSCRIPTEN__
   GraphicsPtr editorGraphics = getGraphics(clientBounds());
+#endif
 
   for (const Rect& updateRect : updateRegion)
   {
+#ifdef __EMSCRIPTEN__
+    // Graphics accumulates one dirty bounding box until destruction.
+    // Keep distant hover patches separate so moving the brush does not
+    // upload the entire rectangle between the old and new positions.
+    GraphicsPtr editorGraphics = getGraphics(clientBounds());
+#endif
     // The stroke changed pixels in this sprite rectangle. Leave the viewport
     // background and decorations outside it in the existing framebuffer.
     // Tiled mode also draws translated copies beyond the central sprite.

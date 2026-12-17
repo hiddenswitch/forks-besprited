@@ -105,6 +105,37 @@ async function paintRawCurve(page, canvas, points) {
     points.slice(1).map(({x,y}) => [x,y]), 'one ordered delivery per captured mouse sample');
 }
 
+// The two brush footprints on a jump should not dirty the pixels in between.
+async function checkHoverJump(page, canvas, origin) {
+  const from = {x:origin.x+14,y:origin.y+18};
+  const to = {x:origin.x+104,y:origin.y+107};
+  await canvas.evaluate(() => {
+    window.hoverUploads = [];
+    for (const context of [WebGLRenderingContext,WebGL2RenderingContext]) {
+      const proto = context.prototype;
+      const upload = proto.texSubImage2D;
+      proto.texSubImage2D = function(...args) {
+        const [, , x,y,w,h] = args;
+        hoverUploads.push({x,y,w,h});
+        return upload.apply(this,args);
+      };
+    }
+  });
+  const move = async point => {
+    await page.mouse.move(point.x,point.y);
+    await page.waitForFunction(({x,y}) =>
+      document.querySelector('iframe').contentWindow.hoverUploads.some(r =>
+        r.x<=x && x<r.x+r.w && r.y<=y && y<r.y+r.h),point,{timeout:5000});
+  };
+  await move(from);
+  await canvas.evaluate(()=>window.hoverUploads.length=0);
+  await move(to);
+  const uploads = await canvas.evaluate(()=>window.hoverUploads);
+  const covers = (r,p) => r.x<=p.x && p.x<r.x+r.w && r.y<=p.y && p.y<r.y+r.h;
+  assert.ok(uploads.some(r=>covers(r,from)), 'old brush footprint cleared');
+  assert.ok(!uploads.some(r=>covers(r,from) && covers(r,to)), 'distant footprints uploaded separately');
+}
+
 async function checkBrush(browser, kind) {
   const page = await browser.newPage({viewport:{width:800,height:650}});
   try {
@@ -125,7 +156,10 @@ async function checkBrush(browser, kind) {
     const points = Array.from({length:90}, (_,i) => ({
       x:origin.x+14+i, y:origin.y+64+Math.round(Math.sin(i/4)*18)
     }));
-    if (kind === 'raw') await paintRawCurve(page, canvas, points);
+    if (kind === 'raw') {
+      await checkHoverJump(page, canvas, origin);
+      await paintRawCurve(page, canvas, points);
+    }
     else await canvas.evaluate(async (canvas, {points,kind}) => {
       const mouse = (type,p,buttons) => canvas.dispatchEvent(new MouseEvent(type,{
         clientX:p.x,clientY:p.y,buttons,button:0,bubbles:true,view:window

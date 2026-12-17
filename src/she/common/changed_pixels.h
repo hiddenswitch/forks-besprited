@@ -14,25 +14,33 @@
 
 namespace she
 {
-// Coordinate indicators can repaint an entire field for a single digit.
-// Limit comparisons to medium-sized patches of two matching 32-bit surfaces.
+// Coordinate indicators repaint an entire field for a single digit. Undo
+// can also invalidate an unchanged timeline or most of a 5K viewport.
 inline gfx::Rect changedPixelBounds(const void* src, int srcPitch, const void* mirror, int mirrorPitch,
                                     const gfx::Rect& area)
 {
   const auto pixels = int64_t(area.w) * area.h;
-  if (pixels < 2048 || pixels > 524288)
+  if (pixels < 2048 || pixels > 16 * 1024 * 1024)
     return area;
-  int left = area.w, right = 0, top = area.y2(), bottom = area.y;
-  for (int y = area.y; y < area.y2(); ++y)
+  auto row = [&area](const void* data, int pitch, int y)
+  { return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data) + ptrdiff_t(y) * pitch) + area.x; };
+  auto equal = [&](int y)
+  { return std::memcmp(row(src, srcPitch, y), row(mirror, mirrorPitch, y), size_t(area.w) * sizeof(uint32_t)) == 0; };
+
+  int top = area.y, bottom = area.y2();
+  while (top < bottom && equal(top))
+    ++top;
+  if (top == bottom)
+    return gfx::Rect();
+  while (bottom > top + 1 && equal(bottom - 1))
+    --bottom;
+
+  // Dense repaints frequently span the full width on the first changed row.
+  int left = area.w, right = 0;
+  for (int y = top; y < bottom && (left > 0 || right < area.w); ++y)
   {
-    auto row = [y, &area](const void* data, int pitch)
-    { return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data) + ptrdiff_t(y) * pitch) + area.x; };
-    const auto* a = row(src, srcPitch);
-    const auto* b = row(mirror, mirrorPitch);
-    if (std::memcmp(a, b, size_t(area.w) * sizeof(uint32_t)) == 0)
-      continue;
-    top = std::min(top, y);
-    bottom = y + 1;
+    const auto* a = row(src, srcPitch, y);
+    const auto* b = row(mirror, mirrorPitch, y);
     int x = 0;
     while (x < left && a[x] == b[x])
       ++x;
@@ -42,8 +50,6 @@ inline gfx::Rect changedPixelBounds(const void* src, int srcPitch, const void* m
       --x;
     right = x;
   }
-  if (bottom <= top)
-    return gfx::Rect();
   return gfx::Rect(area.x + left, top, right - left, bottom - top);
 }
 } // namespace she

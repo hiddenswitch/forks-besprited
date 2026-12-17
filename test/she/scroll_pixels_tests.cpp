@@ -74,3 +74,21 @@ TEST(ChangedPixels, HonorsClipAndIndependentRowPitches)
   src[(patch.y2() - 1) * srcWidth + patch.x2() - 1] = 0;
   ASSERT_EQ(patch, changes());
 }
+
+TEST(ChangedPixels, TrimsTimelineAndDenseRepaints)
+{
+  const int w = 3357, h = 494;
+  const gfx::Rect panel(0, 0, w, h);
+  std::vector<uint32_t> src(w * h, 0xff202020);
+  auto mirror = src;
+  const auto changes = [&]() { return she::changedPixelBounds(src.data(), w * 4, mirror.data(), w * 4, panel); };
+  ASSERT_TRUE(changes().isEmpty());
+  src[23 * w + 54] = 0;
+  src[467 * w + 20] = 0;
+  ASSERT_EQ(gfx::Rect(20, 23, 35, 445), changes());
+  src[27 * w] = 0;
+  src[28 * w - 1] = 0;
+  ASSERT_EQ(gfx::Rect(0, 23, w, 445), changes());
+  std::fill(src.begin(), src.end(), 1);
+  ASSERT_EQ(panel, changes());
+}
