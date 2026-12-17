@@ -170,6 +170,17 @@ function cropUpscaledNearest(png, x0, y0, w, h, zoom = 4) {
   return out;
 }
 
+// Playwright drops raw ArrayBuffers returned by page.evaluate. Send the same
+// PNG string as the managed host, including the browser-side conversion cost.
+const encodeCapture = process.env.BESPRITED_MCP_DIR
+  ? require(path.resolve(process.env.BESPRITED_MCP_DIR, "dist/browser.js")).arrayBufferToPngBase64
+  : async (bytes) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([bytes]));
+    });
+
 const hostHtml = () => `<!doctype html>
 <meta charset="utf-8">
 <style>*{margin:0}html,body,iframe{width:100vw;height:100vh;border:0;overflow:hidden;display:block;background:#202020}</style>
@@ -182,7 +193,12 @@ let opSeq = 0;
 if (!${process.env.BENCH_SHARED === "1"}) iframe.addEventListener("load", () => {
   const { port1, port2 } = new MessageChannel();
   window.__port = port1;
-  window.__runBespritedOperation = window.__runOperation = (payload) => new Promise((resolve, reject) => {
+  const encodeCapture = ${encodeCapture.toString()};
+  window.__runBespritedOperation = async payload => {
+    const { bytes, ...reply } = await window.__runOperation(payload);
+    return { ...reply, png: await encodeCapture(bytes) };
+  };
+  window.__runOperation = (payload) => new Promise((resolve, reject) => {
     const id = "bench-op-" + (++opSeq);
     const timer = setTimeout(() => reject(new Error("Operation timeout: " + id)), 60000);
     function onMsg({ data }) {
@@ -824,12 +840,18 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       : {};
     const hostPayload = transport.hostPayload ??
       ((body) => body.action === "paint" ? JSON.stringify(body) : body);
+    const pngSizes = [];
     const mcpTrafficPromise = (async () => {
-      const execute = (body) =>
-        authority ? authority.execute(body) : page.evaluate(
-          transport.runHostOperation ?? ((op) => window.__runOperation(typeof op === "string" ? JSON.parse(op) : op)),
+      const execute = async (body) => {
+        const reply = await (authority ? authority.execute(body) : page.evaluate(
+          transport.runHostOperation ?? ((op) => window.__runBespritedOperation(typeof op === "string" ? JSON.parse(op) : op)),
           hostPayload(body, useV4, !!transport.runHostOperation)
-        );
+        ));
+        const png = Buffer.from(reply.png, "base64");
+        assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+        assert.equal(png.subarray(-8).toString("hex"), "49454e44ae426082");
+        pngSizes.push(png.length);
+      };
       const mcpLatencies = [];
       for (let i = 0; i < 4; i++) {
         const t0 = performance.now();
@@ -934,6 +956,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
         paintLayer,
         pixelsPerPaint: largePatch ? 9295 : 2,
         mcpRoundTripMs: stats(mcpLatencies),
+        pngSizes,
         transport: authority ? "shared" : useV4 ? "V4" : "JSON",
       },
     };
