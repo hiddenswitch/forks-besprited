@@ -5,6 +5,47 @@
 // and drive a deadline-bounded MessageChannel present poller so rendered frames
 // blit to WebGL at 120+ Hz without waiting for 60 Hz requestAnimationFrame.
 if (typeof window !== 'undefined') {
+  // On touch WebKit even a tiny WebGL present can delay the next input
+  // by a frame. Publish dirty RGBA rectangles directly on the SDL canvas.
+  Module._initTouchCanvas = () => {
+    if (navigator.vendor !== 'Apple Computer, Inc.' || !navigator.maxTouchPoints) return false;
+    const ctx = Module.canvas.getContext('2d', {alpha: false});
+    if (!ctx) return false;
+    const tiles = new Map();
+    let scratch;
+    Module._putTouchPixels = (ptr, pitch, x, y, w, h, scale) => {
+      // ImageData cannot wrap the shared WASM heap. Keep at most 1 MiB
+      // of small reusable tiles plus the most recent large update.
+      const key = w * h > 16384 ? 'large' : w + ':' + h;
+      let image = tiles.get(key);
+      if (!image || image.width !== w || image.height !== h) {
+        image = ctx.createImageData(w, h);
+        if (key === 'large' || tiles.size < 16) tiles.set(key, image);
+      }
+      const start = ptr + y * pitch + x * 4;
+      const stride = w * 4;
+      if (stride === pitch) {
+        image.data.set(HEAPU8.subarray(start, start + stride * h));
+      } else {
+        for (let row = 0, pos = start; row < h; ++row, pos += pitch)
+          image.data.set(HEAPU8.subarray(pos, pos + stride), row * stride);
+      }
+      if (scale === 1) {
+        ctx.putImageData(image, x, y);
+      } else {
+        // putImageData ignores transforms. Scale through an offscreen
+        // tile so input coordinates still use the full backing size.
+        if (!scratch) scratch = document.createElement('canvas');
+        if (scratch.width < w) scratch.width = w;
+        if (scratch.height < h) scratch.height = h;
+        scratch.getContext('2d', {alpha: false}).putImageData(image, 0, 0);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(scratch, 0, 0, w, h, x * scale, y * scale, w * scale, h * scale);
+      }
+    };
+    return true;
+  };
+
   let lastMouseX = -1;
   let lastMouseY = -1;
   let pointerInside = false;

@@ -101,6 +101,8 @@ private:
   bool m_isFullscreen = false;
   bool m_dirty = true;
 #ifdef __EMSCRIPTEN__
+  bool m_canvas2D = false;
+  int m_mirrorScale = 1;
   mutable std::mutex m_presentMutex;
   std::atomic<bool> m_hasPendingPresent{true};
   std::atomic<bool> m_immediatePresentScheduled{false};

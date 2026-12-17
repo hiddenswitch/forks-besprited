@@ -136,9 +136,13 @@ async function checkHoverJump(page, canvas, origin) {
   assert.ok(!uploads.some(r=>covers(r,from) && covers(r,to)), 'distant footprints uploaded separately');
 }
 
-async function checkBrush(browser, kind) {
+async function checkBrush(browser, kind, touchCanvas = false) {
   const page = await browser.newPage({viewport:{width:800,height:650}});
   try {
+    if (touchCanvas) await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'vendor', {value:'Apple Computer, Inc.'});
+      Object.defineProperty(navigator, 'maxTouchPoints', {value:5});
+    });
     await page.goto('http://127.0.0.1:' + server.address().port);
     const canvas = page.frameLocator('iframe').locator('canvas');
     let origin;
@@ -200,6 +204,30 @@ async function checkBrush(browser, kind) {
       return [0,1,2].every(c => sprite.data[idx+c]===255);
     }).length;
     assert.equal(count,points.length,kind+' saved curve');
+    if (touchCanvas) {
+      assert.ok(await canvas.evaluate(c => !!c.getContext('2d')));
+      const checkCurve = async () => {
+        const screen = PNG.sync.read(await canvas.screenshot());
+        const isColor = (x,y,color) => color.every((v,c) => screen.data[4*(screen.width*y+x)+c]===v);
+        for (let y=100; y<450; ++y) for (let x=180; x<550; ++x) {
+          if (!isColor(x,y,red)) continue;
+          for (const p of points)
+            assert.ok(isColor(x+p.x-origin.x,y+p.y-origin.y,[255,255,255,255]),'touch curve visible');
+          return {x,y};
+        }
+        assert.fail('fixture no longer visible');
+      };
+      await checkCurve();
+      await page.setViewportSize({width:840,height:690});
+      await page.waitForFunction(() => document.querySelector('iframe').contentDocument.querySelector('canvas').width===840);
+      const before = await checkCurve();
+      await page.mouse.move(before.x+25,before.y+25);
+      await page.mouse.down({button:'middle'});
+      await page.mouse.move(before.x+53,before.y+32,{steps:6});
+      await page.mouse.up({button:'middle'});
+      await page.mouse.move(30,30);
+      assert.deepEqual(await checkCurve(),{x:before.x+28,y:before.y+7});
+    }
     console.log(kind+': '+count+'/'+points.length+' saved curve samples');
   } finally { await page.close(); }
 }
@@ -255,6 +283,7 @@ async function checkEditorOperations(browser) {
       args:['--enable-unsafe-swiftshader']});
     await checkEditorOperations(browser);
     for (const kind of ['mouse','raw','pen','touch']) await checkBrush(browser,kind);
+    await checkBrush(browser,'touch',true);
   } finally {
     if (browser) await browser.close();
     server.close();

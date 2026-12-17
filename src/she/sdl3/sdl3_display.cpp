@@ -84,7 +84,12 @@ SDL3Display::SDL3Display(int width, int height, int scale)
         if (!m_window)
           throw DisplayCreationException(SDL_GetError());
 
-        if (gpu)
+        bool createRenderer = gpu;
+#ifdef __EMSCRIPTEN__
+        m_canvas2D = EM_ASM_INT({ return Module._initTouchCanvas(); }) != 0;
+        createRenderer = gpu && !m_canvas2D;
+#endif
+        if (createRenderer)
           m_renderer = SDL_CreateRenderer(m_window, nullptr);
 
         sdl::windowIdToDisplay[static_cast<int>(SDL_GetWindowID(m_window))] = this;
@@ -241,6 +246,7 @@ void SDL3Display::recreateSurface()
     }
     m_scrolls.clear();
     m_doublebuffer = newDoublebuffer;
+    m_mirrorScale = m_scale;
     m_staleBounds = gfx::Rect();
     m_fullFlip.store(false, std::memory_order_release);
     m_dirty = true;
@@ -368,6 +374,23 @@ bool SDL3Display::tryPresentMainThread()
   m_dirty = false;
   m_hasPendingPresent.store(false, std::memory_order_release);
 
+  if (m_canvas2D)
+  {
+    // flipScroll needs a texture. Without one the worker has already
+    // copied every changed pixel into the CPU mirror, including pans.
+    auto* bitmap = static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle());
+    for (const auto& r : m_dirtyRegion)
+    {
+      EM_ASM(
+          { Module._putTouchPixels($0, $1, $2, $3, $4, $5, $6); }, bitmap->pixels, bitmap->pitch, r.x, r.y, r.w, r.h,
+          m_mirrorScale);
+    }
+    m_dirtyRegion.clear();
+    lock.unlock();
+    bespritedWatchdogBumpPresent();
+    return true;
+  }
+
   SDL_Texture* texture = nullptr;
   gfx::Region oldDirtyToFreeOutsideLock;
   if (m_renderer)
@@ -460,7 +483,11 @@ void SDL3Display::present()
 
 void SDL3Display::flip(const gfx::Rect& bounds)
 {
-  if (!she::instance()->isGfxThread())
+  bool useMirror = !she::instance()->isGfxThread();
+#ifdef __EMSCRIPTEN__
+  useMirror |= m_canvas2D;
+#endif
+  if (useMirror)
   {
 #ifdef __EMSCRIPTEN__
     {
