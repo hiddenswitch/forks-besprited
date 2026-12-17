@@ -360,6 +360,8 @@ if (typeof window !== 'undefined') {
     scheduleChaseTimer(80);
   };
 
+  Module._pumpDirectInput = pumpNow;
+
   const capturedPointers = new Set();
   let lastDragSample;
   const bindCanvasPointerCapture = () => {

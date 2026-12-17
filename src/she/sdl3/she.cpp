@@ -392,6 +392,9 @@ EM_JS(void, setup_touch_and_typing, (), {
     for (const sample of (moves?.length ? moves : [event]))
       touch(types[event.type], event.pointerId, event.pointerType == 'pen' ? 1 : 0, (sample.clientX - r.left) * sx,
             (sample.clientY - r.top) * sy, sample.pressure);
+    // Touch and pen stop here, before the window's input pump. Wake the
+    // worker once after queuing every coalesced point of this event.
+    Module._pumpDirectInput();
   };
   for (const type in types)
     canvas.addEventListener(type, listener, {capture : true});

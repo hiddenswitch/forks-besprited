@@ -9,7 +9,7 @@
 //   4. Backing-resolution, CSS image-rendering, and screenshot crispness audit across DPR 1, 1.25, 1.5, 2.0
 //   PAN_LARGE_PATCH=1 scatters 9,295 edits across a 256 by 128 pixel area per paint.
 //   PAN_FRONT=1 paints the topmost layer to exercise unobscured changes.
-//   PAN_WAKE=1 adds a standalone worker wake regression before timing. Use PAN_5K=1.
+//   PAN_WAKE=1 checks mouse, touch and pen wakeups in standalone mode. Use PAN_5K=1.
 //   PAN_BURST=1 checks queued scroll uploads after timing. Use standalone PAN_5K=1 PAN_VERIFY=1.
 //   BESPRITED_MCP_DIR points at the matching built MCP package for standalone V4 paint delivery.
 
@@ -422,6 +422,53 @@ function webglProbeInitScript(extended) {
     }
     return ctx;
   };
+}
+
+// These pointers stop at the canvas. Check that the complete batch reaches
+// the queue before one pump, without relying on the next animation frame.
+async function checkDirectInput(frame) {
+  await frame.evaluate(() => {
+    const canvas = document.querySelector("#canvas");
+    const ticks = window.parent.__ticks;
+    const original = Module._pumpBrowserInput;
+    const calls = [];
+    Module._pumpBrowserInput = () => {
+      calls.push(Atomics.load(ticks, 2));
+      original();
+    };
+    function send(type, id, dx, points = 1) {
+      const x = canvas.clientWidth / 2 + dx;
+      const y = canvas.clientHeight * 0.4 + (id === 21 ? 28 : -28);
+      const event = new PointerEvent(type, {
+        pointerId: id, pointerType: id === 22 ? "pen" : "touch", bubbles: true,
+        cancelable: true, clientX: x, clientY: y, buttons: id === 22 ? 0 : 1,
+      });
+      if (points > 1) {
+        Object.defineProperty(event, "getCoalescedEvents", {
+          value: () => Array.from({ length: points }, (_, i) => ({
+            clientX: x + i - points + 1, clientY: y, pressure: 0,
+          })),
+        });
+      }
+      const before = Atomics.load(ticks, 2);
+      calls.length = 0;
+      canvas.dispatchEvent(event);
+      if (calls.length !== 1 || (type === "pointermove" && calls[0] - before < points))
+        throw Error(`Expected one pump after ${points} ${event.pointerType} samples on ${type}`);
+    }
+    try {
+      send("pointerdown", 20, 0);
+      send("pointerdown", 21, 0);
+      send("pointermove", 20, 30);
+      send("pointermove", 21, 30);
+      send("pointercancel", 20, 30);
+      send("pointercancel", 21, 30);
+      send("pointermove", 22, 20, 4);
+    } finally {
+      Module._pumpBrowserInput = original;
+    }
+  });
+  console.log("Touch and coalesced pen events pumped directly");
 }
 
 async function runPanSequence(frame, {
@@ -920,6 +967,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     for (const phase of [pan1xRaw, pan4xRaw, pan8xRaw, panDuringMcpRaw]) {
       assert.ok(phase.inputLatencies.length, "No changed pan draw observed");
     }
+    if (process.env.PAN_WAKE === "1") await checkDirectInput(frame);
     const summarize = (raw) => ({
       dispatchedFrames: raw.dispatchedFrames,
       uploadedMegapixels: raw.uploadedMegapixels,
