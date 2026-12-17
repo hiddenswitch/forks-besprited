@@ -53,6 +53,7 @@
 #include "ui/scroll_helper.h"
 #include "ui/ui.h"
 
+#include <algorithm>
 #include <format>
 
 // Size of the thumbnail in the screen (width x height), the really
@@ -1462,7 +1463,9 @@ void Timeline::getDrawableFrames(ui::Graphics* g, frame_t* first_frame, frame_t*
   int availW = (clientBounds().w - m_separator_x);
 
   *first_frame = frame_t(viewScroll().x / FRMSIZE);
-  *last_frame = *first_frame + frame_t(availW / FRMSIZE) + ((availW % FRMSIZE) > 0 ? 1 : 0);
+  // The padding covers everything beyond the final frame. Avoid drawing
+  // hidden numbered headers and empty cels across wide timelines.
+  *last_frame = std::min(lastFrame(), *first_frame + frame_t(availW / FRMSIZE) + ((availW % FRMSIZE) > 0 ? 1 : 0));
 }
 
 void Timeline::drawPart(ui::Graphics* g, const gfx::Rect& bounds, const char* text, Style* style, bool is_active,

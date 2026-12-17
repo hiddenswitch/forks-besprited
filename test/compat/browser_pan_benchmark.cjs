@@ -711,6 +711,9 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       const regions = [[0.2, 0.2, 0.6, 0.4]];
       if (process.env.PAN_5K) {
         regions.push([0.74, 0.75, 0.22, 0.18]);
+        // Check the timeline rows and the padding past the last frame
+        // after layer changes and window resizes.
+        regions.push([0, 0.78, 1, 0.19]);
         // The zoom label should change only on zoom, never on a pan.
         regions.push([0.957, 0.974, 0.036, 0.022]);
       }
