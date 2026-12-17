@@ -239,19 +239,17 @@ void SDL3Display::recreateSurface()
   Surface* oldDoublebuffer = nullptr;
   {
     std::lock_guard<std::mutex> lock(m_presentMutex);
-    if (m_doublebuffer)
-    {
-      newSurface->blitTo(newDoublebuffer, 0, 0, 0, 0, width(), height());
-      oldDoublebuffer = m_doublebuffer;
-    }
+    oldDoublebuffer = m_doublebuffer;
     m_scrolls.clear();
     m_doublebuffer = newDoublebuffer;
     m_mirrorScale = m_scale;
     m_staleBounds = gfx::Rect();
-    m_fullFlip.store(false, std::memory_order_release);
-    m_dirty = true;
-    m_dirtyRegion = gfx::Rect(0, 0, newDoublebuffer->width(), newDoublebuffer->height());
-    m_hasPendingPresent.store(true, std::memory_order_release);
+    // The previous surface still has the old layout. Wait for the UI
+    // worker to paint the resized window before exposing the new mirror.
+    m_fullFlip.store(true, std::memory_order_release);
+    m_dirty = false;
+    m_dirtyRegion.clear();
+    m_hasPendingPresent.store(false, std::memory_order_release);
   }
   if (oldDoublebuffer)
     oldDoublebuffer->dispose();
@@ -344,7 +342,7 @@ bool SDL3Display::tryPresentMainThread()
     return false;
 
   m_immediatePresentScheduled.store(false, std::memory_order_release);
-  if (!m_doublebuffer)
+  if (!m_doublebuffer || needsFullFlip())
   {
     m_hasPendingPresent.store(false, std::memory_order_release);
     return false;

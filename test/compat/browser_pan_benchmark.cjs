@@ -403,6 +403,10 @@ function webglProbeInitScript(extended) {
       };
       ctx.drawArrays = function (mode, first, count) {
         const ret = origDrawArrays(mode, first, count);
+        if (!target && ctx.drawingBufferWidth === window.__resizeWidth) {
+          window.__resizeWidth = null;
+          window.__firstResizeFrame = window.__sampleRegions();
+        }
         if (st.measuring && !target) {
           const now = performance.now();
           st.presents.push(now);
@@ -766,7 +770,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
     await runPanSequence(frame, { frames: 10, coalescedPerFrame: 4, stepX: 3, stepY: 2 });
     await page.waitForTimeout(260);
 
-    const verifyPan = async () => {
+    const verifyPan = async (resizeWidth) => {
       if (!process.env.PAN_VERIFY) return;
       await page.waitForTimeout(350);
       // Include the independently scrolling mini-preview and the area
@@ -780,8 +784,8 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
         // The zoom label should change only on zoom, never on a pan.
         regions.push([0.957, 0.974, 0.036, 0.022]);
       }
-      const sample = () =>
-        frame.evaluate(async (regions) => {
+      await frame.evaluate((regions) => {
+        window.__sampleRegions = () => {
           const canvas = document.querySelector("#canvas");
           const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
           return Promise.all(regions.map(async ([x, y, width, height]) => {
@@ -795,7 +799,9 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
             );
             return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
           }));
-        }, regions);
+        };
+      }, regions);
+      const sample = () => frame.evaluate(() => window.__sampleRegions());
       const capture = () =>
         page.evaluate(async (regions) => {
           const execute = window.__op || window.__runOperation;
@@ -814,7 +820,17 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
             bitmap.close();
           }
         }, regions);
-      const before = await sample();
+      if (resizeWidth) {
+        // Capture the very first draw at the new size. A later draw can
+        // conceal a frame copied from the previous window layout.
+        await frame.evaluate((width) => {
+          window.__firstResizeFrame = null;
+          window.__resizeWidth = width * devicePixelRatio;
+        }, resizeWidth);
+        await page.setViewportSize({ ...page.viewportSize(), width: resizeWidth });
+        await frame.waitForFunction(() => !!window.__firstResizeFrame, null, { timeout: 5000 });
+      }
+      const before = resizeWidth ? await frame.evaluate(() => window.__firstResizeFrame) : await sample();
       const beforeCapture = await capture();
       await page.evaluate(async () => {
         const execute = window.__op || window.__runOperation;
@@ -955,13 +971,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       // Resize while the texture holds pixels absent from the upload buffer.
       const size = page.viewportSize();
       for (const width of [size.width - 32, size.width]) {
-        await page.setViewportSize({ ...size, width });
-        await frame.waitForFunction(
-          (width) => document.querySelector("#canvas").width === width * devicePixelRatio,
-          width,
-          { timeout: 5000 }
-        );
-        await verifyPan();
+        await verifyPan(width);
       }
     }
     for (const phase of [pan1xRaw, pan4xRaw, pan8xRaw, panDuringMcpRaw]) {
