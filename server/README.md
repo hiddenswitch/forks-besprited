@@ -53,6 +53,8 @@ For an isolated Menu trial use `"documents": {"menu": "/private/Riviera Menu.ase
 - Open `http://127.0.0.1:18792/#edit=menu` with an artist token for the single Menu tab. Use the exact HTTPS origin and same fragment for an authenticated remote deployment.
 - In a matching MCP checkout set `BESPRITED_DOCUMENT_URL=ws://127.0.0.1:18792/documents`, `BESPRITED_DOCUMENT_ID=menu` and `BESPRITED_DOCUMENT_TOKEN` in the agent environment. Start `node dist/cli.js mcp`. Check status, preview and apply a small patch and confirm the same revision and pixels in the viewer. Use WSS through HTTPS ingress.
 
+Opening a different workshop link in the same browser tab changes the session. An active editor asks before leaving. Choose **Stay in editor** to keep the current session, finish a stroke or download rejected drafts. **Continue** closes the editor and opens a fresh sign-in for the requested mode. Switching from the viewer to the editor also requires a new sign-in. Use a separate browser tab to keep both open.
+
 This watches committed document revisions. It does not mirror a separate watch socket, cursor, viewport, uncommitted stroke or timeline playback. Before switching a real file, reconcile the latest saved bytes and any unsaved edits and transfer sole writer ownership to the service. Do not point two writers at one file.
 
 ## Persistence and boundaries

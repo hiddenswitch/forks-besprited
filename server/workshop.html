@@ -42,6 +42,13 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
     <button>Apply change</button><button type="button">Cancel</button>
   </form>
 </dialog>
+<dialog id="switch" aria-labelledby="switch-title">
+  <h2 id="switch-title"></h2>
+  <p>Switching closes the editor and asks you to sign in again.</p>
+  <p>Committed edits are kept. Finish any strokes and download unsent drafts before leaving.</p>
+  <button type="button" autofocus>Stay in editor</button>
+  <button type="button" id="switch-confirm">Continue</button>
+</dialog>
 <script>var exports = {};</script>
 <script src="bridge.js"></script>
 <script>
@@ -64,6 +71,26 @@ if(watchMenu||location.hash==="#edit=menu"){
   }
 }
 let token,active,viewOnly;
+// Same-page fragment navigation does not reload the host. Never keep an
+// interactive editor behind a viewer URL or reuse its sign-in as a viewer.
+const initialHash=location.hash;
+const route=hash=>["#watch=menu","#edit=menu"].includes(hash)?hash:"";
+const switchDialog=document.querySelector("#switch");
+function stay(){
+  history.replaceState(history.state,"",location.pathname+location.search+initialHash);
+  switchDialog.close();
+}
+switchDialog.oncancel=e=>{e.preventDefault();stay()};
+switchDialog.querySelector("button").onclick=stay;
+document.querySelector("#switch-confirm").onclick=()=>location.reload();
+window.addEventListener("hashchange",()=>{
+  const next=route(location.hash);
+  if(next===route(initialHash)){switchDialog.close();return}
+  if(viewOnly||!sessions.size){location.reload();return}
+  document.querySelector("#switch-title").textContent=next==="#watch=menu"?
+    "Switch to the Menu viewer?":next?"Open the Menu editor?":"Open the workshop?";
+  if(!switchDialog.open)switchDialog.showModal();
+});
 const revisions=document.querySelector("#revisions");
 function showProgress(tab){
   const progress=tab.progress;
