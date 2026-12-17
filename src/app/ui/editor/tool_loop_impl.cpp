@@ -528,7 +528,12 @@ tools::ToolLoop* create_tool_loop(Editor* editor, Context* context)
     return nullptr;
   }
 
-  // Create the new tool loop
+  // Erase the hover patch before ExpandCelCanvas borrows the cel position.
+  // The current composite still matches the document at this point.
+  auto& preview = editor->brushPreview();
+  const bool restorePreview = preview.onScreen();
+  const auto previewPosition = preview.screenPosition();
+  preview.hide();
   try
   {
     return new ToolLoopImpl(editor, layer, context, current_tool, current_ink, editor->document(),
@@ -536,6 +541,8 @@ tools::ToolLoop* create_tool_loop(Editor* editor, Context* context)
   }
   catch (const std::exception& ex)
   {
+    if (restorePreview)
+      preview.show(previewPosition);
     Alert::show(PACKAGE "<<Error drawing ink:"
                         "<<%s"
                         "||&Close",

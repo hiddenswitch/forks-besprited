@@ -496,3 +496,57 @@ TEST(Render, HoverPatchPreservesSurroundingComposite)
     if (x != 15)
       EXPECT_EQ(original->getPixel(x, 0), hover->getPixel(x, 0)) << x;
 }
+
+TEST(Render, StrokeBlocksMatchFullPreviewAcrossEdits)
+{
+  Context ctx;
+  constexpr int w = 99, h = 67;
+  Sprite* sprite = ctx.documents().add(w, h, ColorMode::RGB)->sprite();
+  auto* bottom = sprite->layer(0);
+  clear_image(bottom->cel(0)->image(), rgba(20, 35, 70, 255));
+  auto addLayer = [&](int dx, int dy)
+  {
+    auto* layer = new LayerImage(sprite);
+    sprite->folder()->addLayer(layer);
+    ImageRef image(Image::create(IMAGE_RGB, w, h));
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x)
+        put_pixel(image.get(), x, y, rgba(x * 2, y * 3, 90, 135));
+    auto cel = std::make_shared<Cel>(frame_t(0), image);
+    cel->setPosition(dx, dy);
+    layer->addCel(cel);
+    return layer;
+  };
+  auto* middle = addLayer(3, 4);
+  auto* top = addLayer(-5, 6);
+  ImageRef brush(Image::create(IMAGE_RGB, w, h));
+  clear_image(brush.get(), rgba(160, 30, 80, 180));
+  Render partial;
+  partial.setFlatCacheEnabled(true);
+  auto compare = [&](Layer* target)
+  {
+    Render full;
+    full.setFlatCacheEnabled(true);
+    for (auto* renderer : {&partial, &full})
+      renderer->setPreviewImage(target, 0, brush.get(), gfx::Point(0, 0), BlendMode::NORMAL);
+    ImageRef expected(Image::create(IMAGE_RGB, w, h));
+    full.renderSprite(expected.get(), sprite, 0);
+    for (const gfx::Rect& rect :
+         {gfx::Rect(96, 64, 3, 3), gfx::Rect(31, 31, 34, 4), gfx::Rect(7, 4, 35, 42), gfx::Rect(0, 0, w, h)})
+    {
+      ImageRef result(Image::create(IMAGE_RGB, rect.w, rect.h));
+      partial.renderSprite(result.get(), sprite, 0, gfx::Clip(0, 0, rect));
+      for (int y = 0; y < rect.h; ++y)
+        for (int x = 0; x < rect.w; ++x)
+          ASSERT_EQ(expected->getPixel(rect.x + x, rect.y + y), result->getPixel(x, y)) << x << ", " << y;
+    }
+  };
+  compare(middle);
+  clear_image(bottom->cel(0)->image(), rgba(200, 210, 110, 255));
+  bottom->cel(0)->image()->incrementVersion();
+  compare(middle);
+  compare(bottom);
+  top->setBlendMode(BlendMode::MULTIPLY);
+  compare(middle);
+  compare(top);
+}

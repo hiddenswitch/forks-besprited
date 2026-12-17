@@ -18,6 +18,7 @@
 #include "doc/pixel_format.h"
 #include "gfx/point.h"
 #include "gfx/rect.h"
+#include "gfx/region.h"
 #include "gfx/size.h"
 #include "render/extra_type.h"
 #include "render/onionskin_position.h"
@@ -192,6 +193,7 @@ private:
   doc::ImageBufferPtr m_flatCacheBuffer;
   std::unique_ptr<doc::Image> m_flatCacheImage;
 
+  gfx::Region m_sandwichValid;
   std::uint64_t m_sandwichKey = 0;
   std::uint64_t m_sandwichLayerId = 0;
   bool m_sandwichAboveAllNormal = false;

@@ -70,13 +70,20 @@ const server = http.createServer((req, res) => {
 async function paintRawCurve(page, canvas, points) {
   await canvas.evaluate(c => {
     window.dragSamples = [];
+    window.rawDelivery = { seen: false, regularMoves: 0 };
+    window.addEventListener('pointerrawupdate', event => {
+      if (event.buttons === 1 && c.hasPointerCapture(event.pointerId)) rawDelivery.seen = true;
+    }, { capture: true });
     const send = c.sdlEventHandlerPointerGeneric;
     c.sdlEventHandlerPointerGeneric = event => {
       if (event.buttons === 1) dragSamples.push([event.clientX, event.clientY]);
       send(event);
     };
     c.addEventListener('pointermove', event => {
-      if (event.buttons === 1) dragSamples.push([event.clientX, event.clientY]);
+      if (event.buttons === 1) {
+        if (rawDelivery.seen) rawDelivery.regularMoves++;
+        dragSamples.push([event.clientX, event.clientY]);
+      }
     });
   });
   const cdp = await page.context().newCDPSession(page);
@@ -91,6 +98,9 @@ async function paintRawCurve(page, canvas, points) {
   }
   await Promise.all(pending);
   await page.mouse.up();
+  const delivery = await canvas.evaluate(() => window.rawDelivery);
+  assert.equal(delivery.regularMoves, 0, 'captured samples must not replay on the canvas');
+  console.log('captured raw input:', delivery.seen);
   assert.deepEqual(await canvas.evaluate(() => window.dragSamples),
     points.slice(1).map(({x,y}) => [x,y]), 'one ordered delivery per captured mouse sample');
 }

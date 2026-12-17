@@ -360,11 +360,13 @@ if (typeof window !== 'undefined') {
   };
 
   const capturedPointers = new Set();
+  let lastDragSample;
   const bindCanvasPointerCapture = () => {
     const canvas = Module.canvas;
     if (!canvas || canvas._bespritedCaptureBound) return;
     canvas._bespritedCaptureBound = true;
     canvas.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse') lastDragSample = undefined;
       recordInputEvent('pointerdown', {
         x: Math.round(e.clientX),
         y: Math.round(e.clientY),
@@ -383,6 +385,7 @@ if (typeof window !== 'undefined') {
     }, {capture: true, passive: true});
 
     const releaseCaptureForEvent = (e, kind) => {
+      if (e.pointerType === 'mouse') lastDragSample = undefined;
       recordInputEvent(kind, {
         x: Math.round(e.clientX),
         y: Math.round(e.clientY),
@@ -401,6 +404,7 @@ if (typeof window !== 'undefined') {
     canvas.addEventListener('pointerup', e => releaseCaptureForEvent(e, 'pointerup'), {capture: true, passive: true});
     canvas.addEventListener('pointercancel', e => releaseCaptureForEvent(e, 'pointercancel'), {capture: true, passive: true});
     canvas.addEventListener('lostpointercapture', e => {
+      if (e.pointerType === 'mouse') lastDragSample = undefined;
       capturedPointers.delete(e.pointerId);
       recordInputEvent('lostpointercapture', { pointerId: e.pointerId, buttons: e.buttons });
     }, {capture: true, passive: true});
@@ -445,6 +449,42 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) handleWindowFocusLoss('document-hidden');
   }, {capture: false, passive: true});
+
+  // A compositor-paced pointermove can arrive a refresh after the same
+  // raw sample. Deliver captured primary mouse drags to SDL once, in order.
+  if ('onpointerrawupdate' in window) {
+    const feedDrag = e => {
+      const canvas = Module.canvas;
+      if (!e.isTrusted || e.pointerType !== 'mouse' || e.buttons !== 1 ||
+          !capturedPointers.has(e.pointerId) || e.target !== canvas || !canvas?.sdlEventHandlerPointerGeneric)
+        return;
+      // SDL's canvas handler would replay the coalesced samples again.
+      e.stopPropagation();
+      Module._onPointerEvent?.(0, 0);
+      const samples = e.getCoalescedEvents?.();
+      let moved = false;
+      for (const sample of samples?.length ? samples : [e]) {
+        if (lastDragSample && (sample.timeStamp < lastDragSample.timeStamp ||
+            (sample.timeStamp === lastDragSample.timeStamp && sample.clientX === lastDragSample.clientX &&
+             sample.clientY === lastDragSample.clientY))) continue;
+        lastDragSample = {timeStamp: sample.timeStamp, clientX: sample.clientX, clientY: sample.clientY};
+        moved = true;
+        canvas.sdlEventHandlerPointerGeneric({
+          pointerType: 'mouse', pointerId: e.pointerId, button: -1, buttons: 1, type: 'pointermove',
+          movementX: sample.movementX, movementY: sample.movementY,
+          clientX: sample.clientX, clientY: sample.clientY,
+        });
+      }
+      if (!moved) return;
+      pointerInside = true;
+      lastMouseX = lastDragSample.clientX;
+      lastMouseY = lastDragSample.clientY;
+      syncCursorOverlayPosition(lastMouseX, lastMouseY);
+      pumpNow();
+    };
+    for (const type of ['pointerrawupdate', 'pointermove'])
+      window.addEventListener(type, feedDrag, {capture: true, passive: true});
+  }
 
   window.addEventListener('pointerrawupdate', e => {
     bindCanvasPointerCapture();

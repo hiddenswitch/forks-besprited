@@ -73,6 +73,8 @@ For multi-editor tests see test/shared-document.cjs in besprited-mcp. For a priv
 
 The drawing benchmark collects raw and ordinary pointer events and expands coalesced samples. It counts each timestamp, pointer ID and position once. `browserDelivery` measures the delay from the browser event timestamp to the first JavaScript listener. `visibleInk` and `visibleCursor` measure from that listener to a matching draw or cursor update. `eventToDraw` includes both intervals for each matched sample. Coalesced samples sharing one draw count as a single presentation. A WebGL upload covering the pointer is a proxy for a changed pixel. The brush test separately checks the order of captured Chrome mouse samples and reopens the saved curve in Aseprite. WebGL draw times measure application submission. Verify physical display latency separately before rollout.
 
+Use `pressToCoveringDrawMs` to check the initial press separately from motion. This measures the interval from pointer down to the first WebGL draw after an upload covering the press location. A hover update may cover the same location. A null result means no matching draw was observed. The `textureUploads` counters cover motion up to release and exclude the final commit. They count uploaded pixels, including overlapping rectangles, and measure CPU time spent inside WebGL upload calls. Compare matching browser, driver, zoom, checkpoint transport and display settings across builds.
+
 See [portable hierarchy and text tags](../tools/layer-metadata.md) for the offline metadata writer and the layer user-data contract.
 
 ### Indexed paint

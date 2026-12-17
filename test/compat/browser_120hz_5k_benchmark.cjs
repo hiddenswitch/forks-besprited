@@ -256,6 +256,21 @@ if (!${shared}) iframe.onload = () => {
       };
       window.__benchTrace = trace;
 
+      // A slow first dab can fall completely inside the 60 ms settling
+      // interval before movement starts. Track its first covering draw separately.
+      window.addEventListener("pointerdown", (event) => {
+        const canvas = document.getElementById("canvas");
+        if (!canvas || event.button !== 0 || event.pointerType !== "mouse") return;
+        const bounds = canvas.getBoundingClientRect();
+        trace.press = {
+          start: event.timeStamp,
+          x: (event.clientX - bounds.left) * canvas.width / bounds.width,
+          y: (event.clientY - bounds.top) * canvas.height / bounds.height,
+          drawMs: null,
+          uploaded: false,
+        };
+      }, { capture: true, passive: true });
+
       // Hook for main-thread hardware/overlay cursor commits (when present)
       window.__recordCursorOverlayCommit = (surfX, surfY) => {
         if (!trace.active) return;
@@ -316,15 +331,18 @@ if (!${shared}) iframe.onload = () => {
                   : this.getParameter(this.RENDERER);
               } catch {}
             }
-            if (trace.active && subArgs.length >= 7 && typeof subArgs[2] === "number" && typeof subArgs[4] === "number") {
-              trace.pendingRects.push({
-                x: subArgs[2],
-                y: subArgs[3],
-                w: subArgs[4],
-                h: subArgs[5],
-              });
-            }
-            return origSub.apply(this, subArgs);
+            if ((!trace.active && trace.press?.drawMs !== null) || subArgs.length < 7 ||
+                typeof subArgs[2] !== "number" || typeof subArgs[4] !== "number")
+              return origSub.apply(this, subArgs);
+            const [, , x, y, w, h] = subArgs;
+            const start = performance.now();
+            const result = origSub.apply(this, subArgs);
+            const durationMs = performance.now() - start;
+            const press = trace.press;
+            if (press?.drawMs === null && press.x >= x && press.x < x + w && press.y >= y && press.y < y + h)
+              press.uploaded = true;
+            if (trace.active) trace.pendingRects.push({ x, y, w, h, durationMs });
+            return result;
           };
         }
         for (const drawFn of ["drawArrays", "drawElements"]) {
@@ -332,6 +350,8 @@ if (!${shared}) iframe.onload = () => {
           if (typeof origDraw === "function") {
             Proto[drawFn] = function (...drawArgs) {
               const ret = origDraw.apply(this, drawArgs);
+              if (trace.press?.uploaded && trace.press.drawMs === null)
+                trace.press.drawMs = performance.now() - trace.press.start;
               if (trace.active && trace.pendingRects.length > 0) {
                 trace.webglPresents.push({
                   id: `gl-${trace.nextPresentId++}`,
@@ -556,6 +576,7 @@ if (!${shared}) iframe.onload = () => {
       if (mcpFailure) throw mcpFailure;
       if (withMcpLoad) assert.ok(mcpRegionCrops && mcpCaptures && mcpSaves, "Incomplete MCP workload");
 
+      const releaseTime = await edFrame.evaluate(() => performance.now());
       if (mode === "ink") {
         await cdp.send("Input.dispatchMouseEvent", {
           type: "mouseReleased",
@@ -581,6 +602,7 @@ if (!${shared}) iframe.onload = () => {
         return {
           glRenderer: t.glRenderer,
           inputEvents: t.inputEvents,
+          pressMs: t.press?.drawMs,
           inputs: t.inputs,
           webglPresents: t.webglPresents,
           overlayCommits: t.overlayCommits,
@@ -665,6 +687,9 @@ if (!${shared}) iframe.onload = () => {
         if (hit) fromEvent.push({ latencyMs: delay + hit.latencyMs, presentId: hit.presentId });
       }
 
+      // Exclude the release repaint from transfer costs during the drag.
+      const uploads = raw.webglPresents.filter(p => p.t <= releaseTime).flatMap(p => p.rects);
+      const uploadTimes = uploads.map(r => r.durationMs).sort((a, b) => a - b);
       delivery.sort((a, b) => a - b);
       return {
         glRenderer: raw.glRenderer,
@@ -679,6 +704,12 @@ if (!${shared}) iframe.onload = () => {
         inputEvents: raw.inputEvents,
         pointerEvents: raw.inputs.length,
         drawsWithUploads: raw.webglPresents.length,
+        textureUploads: {
+          calls: uploads.length,
+          pixels: uploads.reduce((sum, r) => sum + r.w * r.h, 0),
+          p95Ms: percentile(uploadTimes, 95),
+          maxMs: percentile(uploadTimes, 100),
+        },
         mcpOpsDuringPhase: { regionCrops: mcpRegionCrops, viewportCaptures: mcpCaptures, saves: mcpSaves },
         ...(mode === "cursor"
           ? {
@@ -686,6 +717,7 @@ if (!${shared}) iframe.onload = () => {
               webglBrushPreview: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }
           : {
+              pressToCoveringDrawMs: raw.pressMs == null ? null : Number(raw.pressMs.toFixed(2)),
               inkChangedSpritePixels: inkChangedPixels,
               visibleInk: summarizeLatency(webglMatched, Math.max(steps, raw.inputs.length)),
             }),

@@ -22,6 +22,7 @@
 
 #include <SDL3/SDL.h>
 #ifdef __EMSCRIPTEN__
+#include "she/common/changed_pixels.h"
 #include <emscripten/emscripten.h>
 #include <cstring>
 #endif
@@ -240,7 +241,7 @@ void SDL3Display::recreateSurface()
     }
     m_scrolls.clear();
     m_doublebuffer = newDoublebuffer;
-    m_partialMirror = false;
+    m_staleBounds = gfx::Rect();
     m_fullFlip.store(false, std::memory_order_release);
     m_dirty = true;
     m_dirtyRegion = gfx::Rect(0, 0, newDoublebuffer->width(), newDoublebuffer->height());
@@ -271,12 +272,13 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
     return false;
   const gfx::Rect canvas(0, 0, m_doublebuffer->width(), m_doublebuffer->height());
   const bool reuse = static_cast<SDL3Surface*>(m_doublebuffer)->canScrollTexture();
-  if (m_fullFlip.load(std::memory_order_relaxed) || (m_partialMirror && !reuse))
+  if (m_fullFlip.load(std::memory_order_relaxed) || (!m_staleBounds.isEmpty() && !reuse))
     return false;
 
   // Carry unpresented edits through each move. During texture promotion
   // the mirror must still contain the complete post-scroll frame.
   gfx::Region changed(m_dirtyRegion);
+  gfx::Rect stale = m_staleBounds;
   for (const auto& scroll : scrolls)
   {
     const auto destination = scroll.destination();
@@ -284,6 +286,7 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
       return false;
     if (reuse)
     {
+      stale |= destination.bounds();
       gfx::Region pending(scroll.source);
       pending &= changed;
       pending.offset(scroll.delta);
@@ -302,7 +305,7 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
                          static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst))
       return false;
   }
-  m_partialMirror = reuse;
+  m_staleBounds = stale;
   m_dirtyRegion = changed;
   m_scrolls = scrolls;
   bespritedWatchdogBumpWorkerFlip();
@@ -346,7 +349,7 @@ bool SDL3Display::tryPresentMainThread()
     m_hasPendingPresent.store(false, std::memory_order_release);
     return false;
   };
-  if (m_partialMirror && (m_repaintRequested || !surface->canScrollTexture() || needsFullFlip()))
+  if (!m_staleBounds.isEmpty() && (m_repaintRequested || !surface->canScrollTexture() || needsFullFlip()))
     return requestFullFlip();
   if (m_repaintRequested)
   {
@@ -372,7 +375,7 @@ bool SDL3Display::tryPresentMainThread()
       {
         texture = surface->scrollTexture(scroll.source, scroll.delta);
         // The first promotion uploads the already complete CPU frame.
-        if (!m_partialMirror)
+        if (m_staleBounds.isEmpty())
           break;
         if (!texture)
           return requestFullFlip();
@@ -384,7 +387,7 @@ bool SDL3Display::tryPresentMainThread()
       sumArea += int64_t(rect.w) * int64_t(rect.h);
     const gfx::Rect u = m_dirtyRegion.bounds();
     const int64_t unionArea = int64_t(u.w) * int64_t(u.h);
-    if (m_dirtyRegion.size() > 4 && unionArea <= sumArea + (m_partialMirror ? 0 : 32768))
+    if (m_dirtyRegion.size() > 4 && unionArea <= sumArea + (m_staleBounds.isEmpty() ? 32768 : 0))
     {
       const SDL_Rect dirty{u.x, u.y, u.w, u.h};
       texture = static_cast<SDL3Surface*>(m_doublebuffer)->getTexture(&dirty);
@@ -456,21 +459,28 @@ void SDL3Display::flip(const gfx::Rect& bounds)
 {
   if (!she::instance()->isGfxThread())
   {
-    const SDL_Rect rect{.x = bounds.x, .y = bounds.y, .w = bounds.w, .h = bounds.h};
-    SDL_Rect dst{.x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h};
 #ifdef __EMSCRIPTEN__
     {
       std::lock_guard<std::mutex> lock(m_presentMutex);
       if (!m_doublebuffer)
         return;
+      auto* src = static_cast<SDL_Surface*>(m_surface->nativeHandle());
+      auto* mirror = static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle());
+      const gfx::Rect screen(0, 0, mirror->w, mirror->h);
+      auto area = bounds.createIntersection(screen);
+      if (!m_staleBounds.intersects(area) && !needsFullFlip() && area != screen && src->format == mirror->format &&
+          SDL_BYTESPERPIXEL(src->format) == 4 && !SDL_MUSTLOCK(src) && !SDL_MUSTLOCK(mirror))
+        area = changedPixelBounds(src->pixels, src->pitch, mirror->pixels, mirror->pitch, area);
+      if (area.isEmpty())
+        return;
       m_dirty = true;
-      m_dirtyRegion |=
-          gfx::Region(bounds.createIntersection(gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height())));
-      const bool copied = SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
-                                          static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst);
-      if (copied && bounds == gfx::Rect(0, 0, m_doublebuffer->width(), m_doublebuffer->height()))
+      m_dirtyRegion |= gfx::Region(area);
+      const SDL_Rect rect{area.x, area.y, area.w, area.h};
+      SDL_Rect dst = rect;
+      const bool copied = SDL_BlitSurface(src, &rect, mirror, &dst);
+      if (copied && bounds == screen)
       {
-        m_partialMirror = false;
+        m_staleBounds = gfx::Rect();
         m_fullFlip.store(false, std::memory_order_release);
         m_scrolls.clear();
       }
@@ -478,6 +488,8 @@ void SDL3Display::flip(const gfx::Rect& bounds)
     }
     bespritedWatchdogBumpWorkerFlip();
 #else
+    const SDL_Rect rect{bounds.x, bounds.y, bounds.w, bounds.h};
+    SDL_Rect dst = rect;
     m_dirty = true;
     SDL_BlitSurfaceScaled(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &rect,
                           static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst, SDL_SCALEMODE_NEAREST);

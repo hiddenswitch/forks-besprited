@@ -107,7 +107,8 @@ private:
   gfx::Region m_dirtyRegion;
   std::vector<ScreenScroll> m_scrolls;
   bool m_repaintRequested = false;
-  bool m_partialMirror = false;
+  // Texture-only scroll destinations can differ from the CPU mirror until a full flip.
+  gfx::Rect m_staleBounds;
   std::atomic<bool> m_fullFlip{false};
 #endif
 };

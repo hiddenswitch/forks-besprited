@@ -807,32 +807,7 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
           if (!m_sandwichBelowBuffer)
             m_sandwichBelowBuffer.reset(new doc::ImageBuffer());
           m_sandwichBelowImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_sandwichBelowBuffer));
-          const color_t initBg =
-              (bgLayer && bgLayer->isVisible() && (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
-                  ? bg_color
-                  : 0;
-          fill_rect(m_sandwichBelowImage.get(), m_sandwichBelowImage->bounds(), initBg);
-
-          const gfx::Clip full1x(m_sprite->bounds());
-          // Background layers first, then transparent layers strictly below targetPos
-          for (int pass = 0; pass < 2; ++pass)
-          {
-            const bool wantBg = (pass == 0);
-            for (int i = 0; i < targetPos; ++i)
-            {
-              const LayerImage* l = visibleLayers[size_t(i)];
-              if (l->isBackground() != wantBg)
-                continue;
-              auto cel = l->cel(frame);
-              if (!cel || !cel->image())
-                continue;
-              int t;
-              const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
-              renderCel(m_sandwichBelowImage.get(), cel->image(), pal, cel->position(), full1x, comp1x, op,
-                        l->blendMode(), Zoom(1, 1));
-            }
-          }
-
+          m_sandwichValid.clear();
           m_sandwichAboveAllNormal = true;
           for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
           {
@@ -848,18 +823,6 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
             if (!m_sandwichAboveBuffer)
               m_sandwichAboveBuffer.reset(new doc::ImageBuffer());
             m_sandwichAboveImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_sandwichAboveBuffer));
-            fill_rect(m_sandwichAboveImage.get(), m_sandwichAboveImage->bounds(), 0);
-            for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
-            {
-              const LayerImage* l = visibleLayers[i];
-              auto cel = l->cel(frame);
-              if (!cel || !cel->image())
-                continue;
-              int t;
-              const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
-              renderCel(m_sandwichAboveImage.get(), cel->image(), pal, cel->position(), full1x, comp1x, op,
-                        BlendMode::NORMAL, Zoom(1, 1));
-            }
           }
 
           m_sandwichKey = sceneKey;
@@ -885,6 +848,61 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
 
         if (sx1 > sx0 && sy1 > sy0)
         {
+          // Populate only the blocks touched by the stroke. Rendering the entire
+          // stack twice (editor and preview) delays the first dab on large files.
+          constexpr int block = 32;
+          const int x = sx0 / block * block;
+          const int y = sy0 / block * block;
+          const int endX = std::min(sprW, (sx1 + block - 1) / block * block);
+          const int endY = std::min(sprH, (sy1 + block - 1) / block * block);
+          gfx::Region missing(gfx::Rect(x, y, endX - x, endY - y));
+          missing -= m_sandwichValid;
+          for (const gfx::Rect& bounds : missing)
+          {
+            const color_t initBg =
+                (bgLayer && bgLayer->isVisible() && (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
+                    ? bg_color
+                    : 0;
+            fill_rect(m_sandwichBelowImage.get(), bounds, initBg);
+
+            const gfx::Clip clip(bounds);
+            // Background layers first, then transparent layers strictly below targetPos
+            for (int pass = 0; pass < 2; ++pass)
+            {
+              const bool wantBg = (pass == 0);
+              for (int i = 0; i < targetPos; ++i)
+              {
+                const LayerImage* l = visibleLayers[size_t(i)];
+                if (l->isBackground() != wantBg)
+                  continue;
+                auto cel = l->cel(frame);
+                if (!cel || !cel->image())
+                  continue;
+                int t;
+                const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
+                renderCel(m_sandwichBelowImage.get(), cel->image(), pal, cel->position(), clip, comp1x, op,
+                          l->blendMode(), Zoom(1, 1));
+              }
+            }
+
+            if (m_sandwichAboveAllNormal)
+            {
+              fill_rect(m_sandwichAboveImage.get(), bounds, 0);
+              for (size_t i = size_t(targetPos + 1); i < visibleLayers.size(); ++i)
+              {
+                const LayerImage* l = visibleLayers[i];
+                auto cel = l->cel(frame);
+                if (!cel || !cel->image())
+                  continue;
+                int t;
+                const int op = MUL_UN8(cel->opacity(), l->opacity(), t);
+                renderCel(m_sandwichAboveImage.get(), cel->image(), pal, cel->position(), clip, comp1x, op,
+                          BlendMode::NORMAL, Zoom(1, 1));
+              }
+            }
+          }
+          m_sandwichValid |= missing;
+
           for (int y = 0; y < subH; ++y)
           {
             std::memcpy(patch1x->getPixelAddress(0, y), m_sandwichBelowImage->getPixelAddress(sx0, sy0 + y),

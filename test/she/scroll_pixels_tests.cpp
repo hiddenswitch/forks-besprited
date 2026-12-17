@@ -5,6 +5,7 @@
 
 #include "tests.h"
 
+#include "she/common/changed_pixels.h"
 #include "she/common/scroll_pixels.h"
 
 #include <numeric>
@@ -43,4 +44,33 @@ TEST(ScrollPixels, MatchesSnapshotForClippedPans)
       ASSERT_EQ(expected, std::vector<uint32_t>(dst, dst + w * h)) << dx << ", " << dy;
     }
   }
+}
+
+TEST(ChangedPixels, HonorsClipAndIndependentRowPitches)
+{
+  constexpr int srcWidth = 107, mirrorWidth = 113, height = 49;
+  const gfx::Rect patch(6, 3, 91, 40);
+  std::vector<uint32_t> src(srcWidth * height, 0xff123456);
+  std::vector<uint32_t> mirror(mirrorWidth * height, 0xff123456);
+  const auto changes = [&]()
+  { return she::changedPixelBounds(src.data(), srcWidth * 4, mirror.data(), mirrorWidth * 4, patch); };
+  mirror[patch.y * mirrorWidth + patch.x - 1] = 0;
+  mirror[patch.y * mirrorWidth + patch.x2()] = 0;
+  src[patch.y2() * srcWidth + patch.x] = 0;
+  ASSERT_TRUE(changes().isEmpty());
+  for (int y = patch.y; y < patch.y2(); ++y)
+    for (int x = patch.x; x < patch.x2(); ++x)
+    {
+      auto& pixel = src[y * srcWidth + x];
+      pixel ^= 0xff000000;
+      ASSERT_EQ(gfx::Rect(x, y, 1, 1), changes());
+      pixel ^= 0xff000000;
+    }
+  src[10 * srcWidth + 56] = 0;
+  mirror[20 * mirrorWidth + 16] = 1;
+  src[38 * srcWidth + 87] = 2;
+  ASSERT_EQ(gfx::Rect(16, 10, 72, 29), changes());
+  mirror[patch.y * mirrorWidth + patch.x] = 0;
+  src[(patch.y2() - 1) * srcWidth + patch.x2() - 1] = 0;
+  ASSERT_EQ(patch, changes());
 }
