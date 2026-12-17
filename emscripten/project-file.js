@@ -182,6 +182,38 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
+  // Give the next pan sample priority over a large replica update.
+  // Post a task so SDL can queue the whole input event before the edit.
+  // The timer also releases the edit if the pointer stops moving.
+  let lastPan = -Infinity;
+  let pendingCommit;
+  window.addEventListener('pointermove', event => {
+    if (!shared || event.buttons !== 4) return;
+    lastPan = performance.now();
+    if (pendingCommit) pendingCommit();
+  }, {passive: true});
+
+  function dispatchCommit(size) {
+    if (size < 16384 || performance.now() - lastPan > 16) {
+      dispatch('/tmp/workshop-paint');
+      return;
+    }
+    const channel = new MessageChannel();
+    const apply = () => {
+      if (pendingCommit !== post) return;
+      pendingCommit = undefined;
+      clearTimeout(timer);
+      channel.port1.close();
+      channel.port2.close();
+      try { dispatch('/tmp/workshop-paint'); }
+      catch (error) { Module.workshopFailed(error.message); }
+    };
+    const post = () => channel.port2.postMessage(0);
+    channel.port1.onmessage = apply;
+    const timer = setTimeout(apply, 12);
+    pendingCommit = post;
+  }
+
   let paintDeadline = 0;
   Module.workshopFailed = message => {
     // A tool loop owns the shared scratch buffers until pointer release.
@@ -355,8 +387,11 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (shared && !selectionOnly && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
           throw new Error('Use the document service for shared edits');
         if (shared && data.action === 'apply-commit') {
-          FS.writeFile('/tmp/workshop-paint', data.body);
-          dispatch('/tmp/workshop-paint');
+          const bytes = new TextEncoder().encode(data.body);
+          const ptr = Module._reserveSharedCommit(bytes.length);
+          if (!ptr) throw new Error('Invalid shared commit size');
+          liveHeapU8().set(bytes, ptr);
+          dispatchCommit(bytes.length);
         } else if (data.action === 'structure') {
           const allowed = ['add-layer','add-group','rename-layer','delete-layer','move-layer','insert-frame','delete-frame','move-frame'];
           if (!allowed.includes(data.kind) || /[\x00-\x1f]/.test(data.name ?? '')) throw Error('Invalid structure command');

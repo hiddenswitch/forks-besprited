@@ -27,6 +27,14 @@
       // grows during startup. Reserve space for the editor and project.
       if (navigator.vendor === 'Apple Computer, Inc.' && navigator.maxTouchPoints > 0)
         Module.INITIAL_MEMORY = 128 * 1024 * 1024;
+      // An unfocused desktop WebKit iframe can keep showing the previous
+      // frame after an isolated remote stroke, even after WebGL drew it.
+      // Retain just this canvas until WebKit composites the new frame.
+      if (window.parent !== window && navigator.vendor === 'Apple Computer, Inc.' && !navigator.maxTouchPoints) {
+        const getContext = canvas.getContext.bind(canvas);
+        canvas.getContext = (type, options) => getContext(type,
+          type === 'webgl' || type === 'webgl2' ? { ...options, preserveDrawingBuffer: true } : options);
+      }
       canvas.addEventListener('pointerdown', () => canvas.focus());
       canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
       window.addEventListener('contextmenu', event => event.preventDefault(), {capture: true});

@@ -23,8 +23,8 @@ function editor(overrides = {}) {
   const files = new Map();
   const parent = {};
   const origin = "https://example.test";
-  let connect;
-  const window = { parent, addEventListener: (_, fn) => { connect = fn; } };
+  const listeners = {};
+  const window = { parent, addEventListener: (name, fn) => { listeners[name] = fn; } };
   const port = { postMessage: m => events.push(m) };
   const Module = { canvas: { dispatchEvent: e => events.push(e) } };
   const context = { parent, window, performance, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
@@ -43,8 +43,8 @@ function editor(overrides = {}) {
     CustomEvent: class {constructor(type, options) {this.type=type;this.detail=options.detail;}},
     FS: { writeFile: (path,data) => files.set(path, data), readFile: path => files.get(path) } };
   vm.runInNewContext(fs.readFileSync(resolve(__dirname, "../../emscripten/project-file.js"), "utf8"), context);
-  const attach = (source, senderOrigin) => connect({origin: senderOrigin,source,data:{type:"besprited:connect"},ports:[port]});
-  return { Module, attach, origin, parent, port, events, files };
+  const attach = (source, senderOrigin) => listeners.message({origin: senderOrigin,source,data:{type:"besprited:connect"},ports:[port]});
+  return { Module, attach, origin, parent, port, events, files, listeners };
 }
 
 function frameWithLayerType(layerType) {
@@ -97,6 +97,59 @@ for (const [label, makeBytes, command] of [
     assert.deepEqual(new Uint8Array(retry.bytes), new Uint8Array(data));
   });
 }
+
+test("Shared edits cross the heap once and yield to a pan with a bounded fallback", () => {
+  const bytes = new Uint8Array(128 * 1024);
+  let timeout, posted;
+  const e = editor({
+    TextEncoder, HEAPU8: bytes, performance: { now: () => 100 },
+    setTimeout(callback, ms) {
+      assert.ok(ms > 0 && ms <= 16);
+      timeout = callback;
+      return 1;
+    },
+    clearTimeout() {},
+    MessageChannel: class {
+      port1 = { close() {} };
+      port2 = { close() {}, postMessage: () => { posted = this.port1.onmessage; } };
+    },
+  });
+  e.Module._enableSharedDocument = () => {};
+  e.Module._reserveSharedCommit = size => size && size < bytes.length - 8 ? 8 : 0;
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared: true } });
+  e.events.length = 0;
+  const send = body => e.port.onmessage({ data: { type: "editor-operation", id: "remote", action: "apply-commit", body } });
+  const pan = () => e.listeners.pointermove({ buttons: 4 });
+  const check = body => {
+    assert.equal(e.events.length, 1);
+    assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+    assert.equal(e.files.has("/tmp/workshop-paint"), false);
+    const packed = new TextEncoder().encode(body);
+    assert.deepEqual(bytes.slice(8, 8 + packed.length), packed);
+    e.Module.workshopResult("{}");
+    assert.equal(e.events.pop().type, "operation-result");
+  };
+  const small = "S1 1 rename-layer 0 -1 -1 -1 -1 -1 Piñata";
+  pan();
+  send(small);
+  check(small);
+  const large = "V2 0 1\n0 4096\n\n" + "1 2 3\n".repeat(4096);
+  send(large);
+  assert.equal(e.events.length, 0);
+  pan();
+  assert.equal(e.events.length, 0);
+  posted();
+  timeout();
+  check(large);
+  send(large);
+  timeout();
+  posted();
+  check(large);
+  send("");
+  assert.equal(e.events.pop().type, "operation-failed");
+});
 
 test("Editor operations dispatch capture, paint, undo, redo, and save", async () => {
   const e = editor();

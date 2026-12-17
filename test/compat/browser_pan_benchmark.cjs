@@ -8,6 +8,7 @@
 //   3. Panning at 4x while concurrent MCP paint + capture operations run over MessageChannel
 //   4. Backing-resolution, CSS image-rendering, and screenshot crispness audit across DPR 1, 1.25, 1.5, 2.0
 //   PAN_LARGE_PATCH=1 scatters 9,295 edits across a 256 by 128 pixel area per paint.
+//   PAN_FRONT=1 paints the topmost layer to exercise unobscured changes.
 //   PAN_WAKE=1 adds a standalone worker wake regression before timing. Use PAN_5K=1.
 
 const assert = require("node:assert/strict");
@@ -32,6 +33,7 @@ const outDir = path.resolve(
   process.argv[3] || path.resolve(__dirname, "../../../bench-artifacts/before")
 );
 const label = process.argv[4] || path.basename(outDir);
+const paintLayer = process.env.PAN_FRONT === "1" ? 15 : 0;
 const largePatch = process.env.PAN_LARGE_PATCH === "1";
 const display = process.env.BENCH_DISPLAY === "1";
 const extended = process.env.PAN_EXTENDED === "1";
@@ -798,7 +800,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
         const t0 = performance.now();
         await execute({
           action: "paint",
-          layer: 0,
+          layer: paintLayer,
           frame: 0,
           pixels: largePatch ? Array.from({ length: 9295 }, (_, j) => {
             // An odd stride visits distinct pixels in the power-of-two area.
@@ -883,6 +885,7 @@ async function runPerformanceBenchmarks(browser, baseUrl, authority) {
       pan8xGrid: summarize(pan8xRaw),
       pan4xDuringMcp: {
         ...summarize(panDuringMcpRaw),
+        paintLayer,
         pixelsPerPaint: largePatch ? 9295 : 2,
         mcpRoundTripMs: stats(mcpLatencies),
       },

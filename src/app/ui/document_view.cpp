@@ -21,6 +21,7 @@
 #include "app/context_access.h"
 #include "app/document_access.h"
 #include "app/document_peer.h"
+#include "app/ui/editor/scrolling_state.h"
 #include "app/modules/editors.h"
 #include "app/modules/palettes.h"
 #include "app/pref/preferences.h"
@@ -375,7 +376,9 @@ void DocumentView::onSpritePixelsModified(doc::DocumentEvent& ev)
     const auto& redraw = combined.isEmpty() ? region : combined;
     m_editor->drawSpriteClipped(redraw, true);
 #ifdef __EMSCRIPTEN__
-    if (sharedProject)
+    // A pan has no brush preview to repair. The clipped draw above
+    // already painted the new pixels before the next scroll.
+    if (sharedProject && !dynamic_cast<ScrollingState*>(m_editor->getState().get()))
       for (auto rect : redraw)
       {
         auto bounds = m_editor->editorToScreen(rect);
