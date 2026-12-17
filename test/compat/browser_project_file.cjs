@@ -147,7 +147,7 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
     },
   });
   e.Module._enableSharedDocument = () => {};
-  e.Module._reserveSharedCommit = size => size && size < bytes.length - 8 ? 8 : 0;
+  e.Module._reserveWorkshopEdit = size => size && size < bytes.length - 8 ? 8 : 0;
   e.Module.projectFileReady();
   e.attach(e.parent, e.origin);
   e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared: true } });
@@ -196,8 +196,51 @@ test("Shared edits cross the heap once and yield to a pan with a bounded fallbac
   assert.equal(e.events.pop().type, "operation-failed");
 });
 
+test("Standalone edits keep their heap bytes across a busy brush retry", () => {
+  const bytes = new Uint8Array(2048);
+  let retry, size, writes = 0;
+  const e = editor({
+    TextEncoder, HEAPU8: bytes,
+    setTimeout(callback, ms) {
+      assert.equal(ms, 16);
+      retry = callback;
+    },
+  });
+  e.Module._reserveWorkshopEdit = length => {
+    ++writes;
+    size = length;
+    return 8;
+  };
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007) } });
+  e.events.length = 0;
+  const paintV4 = "V4 0 1\n-1 1\nGrüppe/灯\n0 0 42 1";
+  e.port.onmessage({ data: { type: "editor-operation", id: "paint", action: "paint", paintV4 } });
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  e.Module.workshopFailed("Document busy");
+  assert.equal(e.events.length, 0);
+  retry();
+  assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
+  assert.equal(writes, 1);
+  assert.equal(new TextDecoder().decode(bytes.subarray(8, 8 + size)), paintV4);
+  e.Module.workshopResult("{}");
+  assert.equal(e.events.pop().type, "operation-result");
+  e.port.onmessage({ data: { type: "editor-operation", id: "add", action: "structure", kind: "add-layer", name: "灯" } });
+  assert.equal(writes, 2);
+  assert.equal(new TextDecoder().decode(bytes.subarray(8, 8 + size)), "S1 1 add-layer -1 -1 -1 -1 -1 -1 灯");
+  assert.equal(e.files.has("/tmp/workshop-paint"), false);
+});
+
 test("Editor operations dispatch capture, paint, undo, redo, and save", async () => {
-  const e = editor();
+  const heap = new Uint8Array(2048);
+  const e = editor({ TextEncoder, HEAPU8: heap });
+  let length = 0;
+  e.Module._reserveWorkshopEdit = size => {
+    length = size;
+    return 8;
+  };
+  const edit = () => new TextDecoder().decode(heap.subarray(8, 8 + length));
   e.Module.projectFileReady();
   e.attach(e.parent, e.origin);
   assert.equal(e.events.pop().type, "ready");
@@ -226,9 +269,9 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     },
   });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
-  assert.equal(e.files.get("/tmp/workshop-paint").split("\n")[0], "V4 0 1");
+  assert.equal(edit().split("\n")[0], "V4 0 1");
   assert.equal(
-    e.files.get("/tmp/workshop-paint").split("\n")[2],
+    edit().split("\n")[2],
     "Interior outlines/In - Board"
   );
   e.Module.workshopFrame(0, 2, 2, 1);
@@ -243,7 +286,7 @@ test("Editor operations dispatch capture, paint, undo, redo, and save", async ()
     ],
   } });
   assert.equal(e.events.pop().detail.path, "/tmp/workshop-paint");
-  assert.equal(e.files.get("/tmp/workshop-paint"),
+  assert.equal(edit(),
     "V4 0 2\n0 2\n\n0 0 42 1\n1 0 197121 0\n1 2\n\n2 0 0 1\n3 0 9 1");
   e.Module.workshopFrame(0, 2, 2, 1);
   await new Promise(r => setTimeout(r, 10));

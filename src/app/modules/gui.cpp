@@ -551,13 +551,13 @@ static void emitWorkshopFrameAsync(bool waitPresent)
 // The bridge permits one operation at a time. The browser fills this
 // slot before queueing the event and waits for the worker's response
 // before submitting another. Avoid synchronous filesystem proxies.
-static std::string sharedCommit;
-extern "C" EMSCRIPTEN_KEEPALIVE char* reserveSharedCommit(unsigned size)
+static std::string workshopEdit;
+extern "C" EMSCRIPTEN_KEEPALIVE char* reserveWorkshopEdit(unsigned size)
 {
-  if (!sharedProject || !size || size > 2 * 1024 * 1024)
+  if (!size || size > 2 * 1024 * 1024)
     return nullptr;
-  sharedCommit.resize(size);
-  return sharedCommit.data();
+  workshopEdit.resize(size);
+  return workshopEdit.data();
 }
 
 // Enter through the normal UI event queue so paints share the editor's undo history.
@@ -574,15 +574,11 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
       emitWorkshopFrameAsync(false);
       return;
     }
-    std::ifstream file;
-    std::istringstream commit;
-    if (sharedProject)
-      commit.str(std::move(sharedCommit));
-    else
-      file.open("/tmp/workshop-paint");
-    std::istream& input = sharedProject ? static_cast<std::istream&>(commit) : file;
+    // A busy brush defers standalone edits. Leave the bytes intact until
+    // the transaction can begin so the bridge can requeue the same event.
     if (ExpandCelCanvas::busy())
       throw std::runtime_error("Document busy");
+    std::istringstream input(std::move(workshopEdit));
     if (input.peek() == 'S')
     {
       static DocumentEngine replica(*ctx);
