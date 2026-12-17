@@ -357,6 +357,22 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     return { header: layer + ' ' + lines.length, layerPath, lines };
   }
 
+  // Opening a file pumps nested UI events before the document is active.
+  // Hold the initial layer query until the open command has returned.
+  let openingShared = false;
+  let waitingForLayers = false;
+  Module.sharedProjectOpened = success => {
+    if (!openingShared) return;
+    openingShared = false;
+    const waiting = waitingForLayers;
+    waitingForLayers = false;
+    if (!success) {
+      const message = 'Could not open the shared project.';
+      if (waiting) Module.workshopFailed(message);
+      connection.postMessage({ type: 'open-failed', message });
+    } else if (waiting) dispatch('/tmp/workshop-layers');
+  };
+
   function handleHostMessage({ data }) {
     if (!data || typeof data !== 'object') return;
     if (data.type === 'open' && ready && !opened && data.bytes instanceof ArrayBuffer) {
@@ -364,6 +380,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       catch (error) { connection.postMessage({type: 'open-failed', message: error.message}); return; }
       if (copyOnly) connection.postMessage({type: 'conversion-required'});
       if (data.shared) {
+        openingShared = true;
         shared = true;
         Module._enableSharedDocument();
       }
@@ -400,7 +417,10 @@ if (typeof window !== 'undefined' && window.parent !== window) {
           FS.writeFile('/tmp/workshop-paint', ['S1',1,data.kind,...args,-1,-1,-1,data.name ?? ''].join(' '));
           dispatch('/tmp/workshop-paint');
         } else if (data.action === 'capture') dispatch('/tmp/workshop-capture');
-        else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
+        else if (data.action === 'list-layers') {
+          if (openingShared) waitingForLayers = true;
+          else dispatch('/tmp/workshop-layers');
+        }
         else if (data.action === 'inspect-document') {
           const queryJson = JSON.stringify(data.query ?? {});
           if (queryJson.length > 2 * 1024 * 1024) throw new Error('Inspect query payload too large');

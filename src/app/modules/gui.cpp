@@ -937,6 +937,14 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
       // Load the file
       params.set(param::kFilename, fn.c_str());
       ctx->executeCommand(cmd, params);
+#ifdef __EMSCRIPTEN__
+      if (sharedProject && fn == "/tmp/project.aseprite")
+      {
+        const auto* active = ctx->activeDocument();
+        const bool opened = active && active->filename() == fn;
+        MAIN_THREAD_ASYNC_EM_ASM({ Module.sharedProjectOpened($0); }, opened);
+      }
+#endif
     }
   }
   break;

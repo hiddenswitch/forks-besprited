@@ -98,6 +98,38 @@ for (const [label, makeBytes, command] of [
   });
 }
 
+test("Shared layer queries wait for native document activation", () => {
+  for (const order of ["ready-first", "query-first", "failed"]) {
+    const e = editor();
+    e.Module._enableSharedDocument = () => {};
+    e.Module.projectFileReady();
+    e.attach(e.parent, e.origin);
+    e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared: true } });
+    e.events.length = 0;
+    if (order === "ready-first") e.Module.sharedProjectOpened(true);
+    const query = id => e.port.onmessage({ data: { type: "editor-operation", id, action: "list-layers" } });
+    query("first");
+    if (order !== "ready-first") {
+      assert.equal(e.events.length, 0);
+      query("second");
+      assert.equal(e.events.pop().type, "operation-failed");
+      e.Module.sharedProjectOpened(order !== "failed");
+    }
+    e.Module.sharedProjectOpened(true);
+    if (order === "failed") {
+      assert.equal(e.events.pop().type, "open-failed");
+      const failure = e.events.pop();
+      assert.equal(failure.type, "operation-failed");
+      assert.equal(failure.id, "first");
+    } else {
+      assert.equal(e.events.pop().detail.path, "/tmp/workshop-layers");
+      e.Module.workshopResult("{}");
+      assert.equal(e.events.pop().id, "first");
+    }
+    assert.equal(e.events.length, 0);
+  }
+});
+
 test("Shared edits cross the heap once and yield to a pan with a bounded fallback", () => {
   const bytes = new Uint8Array(128 * 1024);
   let timeout, posted;
