@@ -391,7 +391,7 @@ function webglProbeInitScript() {
 
 async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX = 5, stepY = 3 } = {}) {
   return await frame.evaluate(
-    async ({ frames, coalescedPerFrame, stepX, stepY, paced }) => {
+    async ({ frames, coalescedPerFrame, stepX, stepY, paced, sustained }) => {
       const canvas = document.getElementById("canvas");
       const rect = canvas.getBoundingClientRect();
       const startX = Math.round(rect.left + rect.width * 0.52);
@@ -488,7 +488,9 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       let curY = startY;
 
       for (let f = 0; f < frames; f++) {
-        const dir = f % 30 < 15 ? -1 : 1;
+        // The short oscillation stays inside the screen margin.
+        // Long vertical drags must also cross it and reverse cleanly.
+        const dir = (sustained ? f < frames / 2 : f % 30 < 15) ? -1 : 1;
         const samples = [];
         for (let s = 1; s <= coalescedPerFrame; s++) {
           samples.push({
@@ -572,6 +574,7 @@ async function runPanSequence(frame, { frames = 60, coalescedPerFrame = 6, stepX
       stepX,
       stepY,
       paced: process.env.PAN_120HZ === "1",
+      sustained: process.env.PAN_SUSTAINED === "1",
     }
   );
 }
@@ -988,6 +991,7 @@ async function main() {
       hardwareRequested: hardware,
       hiDpi: !!process.env.PAN_5K,
       verifiedRepaint: !!process.env.PAN_VERIFY,
+      sustained: process.env.PAN_SUSTAINED === "1",
       targetRefreshHz: process.env.PAN_120HZ === "1" ? 120 : undefined,
       webDir,
       timestamp: new Date().toISOString(),
