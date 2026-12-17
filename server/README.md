@@ -91,7 +91,30 @@ Each editing tab shows its committed revision, the revision saved to the project
 
 The optional `watchExports: true` join flag subscribes to `{"type":"exported","saved":4}` messages on that document. The join reply confirms the flag and includes the current saved revision. Only a newly published checkpoint emits this event. It consumes no revision and leaves the edit digest unchanged. Clients without this option continue to use `status`.
 
+### Back up and recover one document
+
+Run these commands from the Besprited checkout on the machine with the state directory. The destination parent must exist. Each command creates a fresh private directory and refuses to overwrite an existing one. The second argument after the worker in the backup command is the document ID from the configuration.
+
+```sh
+worker=build-native/bin/besprited-document-server
+.venv/bin/python server/recover.py backup "$worker" /private/state kitchen /private/backups/board-001
+.venv/bin/python server/recover.py backup "$worker" /private/state components /private/backups/components-001
+.venv/bin/python server/recover.py restore "$worker" /private/backups/board-001 /private/board-check
+```
+
+Backup uses a read transaction and SQLite's backup API to include committed WAL entries while the writer is running. It replays the captured journal in a separate native process. It does not need the working ASE file. Keep the entire output together. It contains the journal, a verified `latest.aseprite` including committed changes pending export, and a final `manifest.json` with the captured revision, generation, history digest and file checksums. Protect backups like the source art. The journal includes local paths, author IDs and prior edits. Checksums detect damage but do not authenticate an untrusted backup.
+
+Only committed edits at the snapshot boundary are included. Later writes and browser drafts are outside the snapshot. Backups of different documents have independent boundaries. For a coordinated handoff, stop submissions, drain outstanding operations and compare each backup's revision and head against its final status. Retain the originals and any externally edited copies until recovery is verified.
+
+Restore checks the manifest, replays the journal and publishes a new `recovered` directory with a project file and a matching `state` tree. Use the exact absolute paths printed on success. The restored file is saved through the captured revision. Generation, author history and operation receipts are retained. Keep the restored document isolated while checking it. Retire the old writer before reconnecting peers, since two writers with the same generation can diverge. The commands do not switch sessions or replace the source. Discard incomplete destinations after an error and retry with a fresh directory.
+
 ## Verification
+
+Run the recovery test on two private input files. It simulates external replacement of one project file and loss of the other, takes online backups, reopens both exports and checks retry, undo, redo and rejection of corrupt backups.
+
+```sh
+.venv/bin/python server/test_backup.py build-native/bin/besprited-document-server "/private/Art/Workshop/Riviera Board.aseprite" "/private/Art/Concepts/Pizzeria/Italian-components.aseprite"
+```
 
 Set TMPDIR to a private writable scratch directory. Run the following for each project copy. The test creates a disposable copy, exercises two authors, forces replay and verifies an external modification blocks export and startup.
 
