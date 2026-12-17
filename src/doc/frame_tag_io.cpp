@@ -12,6 +12,7 @@
 #include "doc/frame_tag_io.h"
 
 #include "base/serialization.h"
+#include "base/exception.h"
 #include "doc/frame_tag.h"
 #include "doc/string_io.h"
 
@@ -26,14 +27,17 @@ using namespace base::serialization::little_endian;
 
 void write_frame_tag(std::ostream& os, const FrameTag* tag)
 {
-  const std::string name = tag->name();
-
   write32(os, tag->id());
   write32(os, tag->fromFrame());
   write32(os, tag->toFrame());
   write32(os, tag->color());
   write8(os, static_cast<int>(tag->aniDir()));
   write_string(os, tag->name());
+  write16(os, tag->repeat());
+  const auto& bytes = tag->aseUserData();
+  write32(os, bytes.size());
+  if (!bytes.empty())
+    os.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
 FrameTag* read_frame_tag(std::istream& is, bool setId)
@@ -49,6 +53,21 @@ FrameTag* read_frame_tag(std::istream& is, bool setId)
   tag->setColor(color);
   tag->setAniDir(aniDir);
   tag->setName(name);
+  // Older recovery files end immediately after the tag name.
+  if (is.rdbuf()->sgetc() != std::char_traits<char>::eof())
+  {
+    tag->setRepeat(read16(is));
+    const auto size = read32(is);
+    if (!is || size > 16 * 1024 * 1024)
+      throw base::Exception("Invalid frame tag metadata length.");
+    if (size)
+    {
+      std::vector<uint8_t> bytes(size);
+      if (!is.read(reinterpret_cast<char*>(bytes.data()), size))
+        throw base::Exception("Truncated frame tag metadata.");
+      tag->setAseUserData(std::move(bytes));
+    }
+  }
   if (setId)
     tag->setId(id);
   return tag.release();

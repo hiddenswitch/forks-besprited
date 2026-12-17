@@ -12,6 +12,8 @@
 #include "doc/frame_tag.h"
 
 #include "base/debug.h"
+#include "base/exception.h"
+#include "base/serialization.h"
 #include "doc/frame_tags.h"
 
 namespace doc
@@ -36,6 +38,8 @@ FrameTag::FrameTag(const FrameTag& other)
   , m_color(other.m_color)
   , m_name(other.m_name)
   , m_aniDir(other.m_aniDir)
+  , m_repeat(other.m_repeat)
+  , m_aseUserData(other.m_aseUserData)
 {
 }
 
@@ -67,8 +71,42 @@ void FrameTag::setName(const std::string& name)
   m_name = name;
 }
 
+// The optional text precedes the RGBA bytes. Keep the rest of the
+// chunk intact, including property maps the editor does not interpret.
+static size_t tagColorOffset(const std::vector<uint8_t>& data)
+{
+  using namespace base::serialization::little_endian;
+  if (data.size() < 4 || ((data[0] & 1) && data.size() < 6))
+    throw base::Exception("Truncated ASE tag user data.");
+  return (data[0] & 1) ? 6 + read16(data.data() + 4) : 4;
+}
+
+void FrameTag::setAseUserData(std::vector<uint8_t> bytes)
+{
+  const size_t offset = tagColorOffset(bytes);
+  const size_t end = offset + ((bytes[0] & 2) ? 4 : 0);
+  if (end > bytes.size())
+    throw base::Exception("Truncated ASE tag text or color.");
+  if (bytes[0] & 2)
+    m_color = rgba(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+  m_aseUserData = std::move(bytes);
+}
+
 void FrameTag::setColor(color_t color)
 {
+  if (!m_aseUserData.empty() && color != m_color)
+  {
+    const auto offset = tagColorOffset(m_aseUserData);
+    if (!(m_aseUserData[0] & 2))
+    {
+      m_aseUserData.insert(m_aseUserData.begin() + offset, 4, 0);
+      m_aseUserData[0] |= 2;
+    }
+    m_aseUserData[offset] = rgba_getr(color);
+    m_aseUserData[offset + 1] = rgba_getg(color);
+    m_aseUserData[offset + 2] = rgba_getb(color);
+    m_aseUserData[offset + 3] = rgba_geta(color);
+  }
   m_color = color;
 }
 

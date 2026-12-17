@@ -89,6 +89,10 @@ Use `pressToCoveringDrawMs` to check the initial press separately from motion. T
 
 See [portable hierarchy and text tags](../tools/layer-metadata.md) for the offline metadata writer and the layer user-data contract.
 
+### Animation tags
+
+The shared loader and the browser preserve each tag’s following ASE user-data chunk in file order, including its color, text and opaque property bytes. Tags retain repeat counts across export. Metadata is limited to 16 MiB per tag. Orphan user data and unsupported layer or cel property maps still fail strict import. The shared editor does not expose tag editing. Verify new animation sources on copies and reopen the exported files in Aseprite.
+
 ### Indexed paint
 
 Use matching browser assets, native worker, Python service and MCP bridge. An older editor may reject indexed paint or ignore the new field. A running browser keeps its loaded code. Use a separate private session to validate the build.

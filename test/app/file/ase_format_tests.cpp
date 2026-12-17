@@ -11,6 +11,7 @@
 #include "app/document.h"
 #include "app/file/file.h"
 #include "doc/doc.h"
+#include "doc/frame_tag_io.h"
 #include "doc/image_traits.h"
 #include "she/system.h"
 #include "zlib.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -762,6 +764,91 @@ TEST(AseFormat, FrameTagsRoundTripWithNames)
   EXPECT_NE(nullptr, loaded->sprite()->frameTags().getByName("walk"));
   loaded->close();
   delete loaded;
+}
+
+TEST(AseFormat, TagMetadataFollowsFileOrderInStrictMode)
+{
+  std::unique_ptr<she::System> sys(she::create_system());
+  app::Context ctx;
+  const TempFile tmp("ase_tag_user_data_test.ase");
+  auto* document = ctx.documents().add(2, 2, doc::ColorMode::RGB);
+  document->setFilename(tmp.path);
+  auto* sprite = document->sprite();
+  sprite->setTotalFrames(2);
+  auto* first = new doc::FrameTag(0, 0);
+  auto* second = new doc::FrameTag(1, 1);
+  first->setName("one");
+  second->setName("two");
+  second->setRepeat(5);
+  const std::vector<uint8_t> meta{7, 0, 0, 0, 3, 0, 'a', 'b', 'c', 10, 20, 30, 255, 8, 0, 0, 0, 0, 0, 0, 0};
+  second->setAseUserData(meta);
+  sprite->frameTags().add(first);
+  sprite->frameTags().add(second);
+  ASSERT_EQ(0, save_document(&ctx, document));
+  document->close();
+  delete document;
+
+  // Reverse the chronological order in the file, keeping each tag
+  // name and the following user data slots in their original positions.
+  auto bytes = readWholeFile(tmp.path);
+  const auto tags = findChunk(bytes, 0x2018);
+  ASSERT_NE(0u, tags);
+  // Six bytes of chunk header, ten bytes of tag header, then two
+  // 19-byte records each followed by a three-byte name.
+  ASSERT_EQ(16u + 2 * 22, getU32LE(bytes, tags));
+  ASSERT_LT(tags + 16 + 2 * 22, bytes.size());
+  putU16LE(bytes, tags + 16, 1);
+  putU16LE(bytes, tags + 18, 1);
+  putU16LE(bytes, tags + 16 + 22, 0);
+  putU16LE(bytes, tags + 18 + 22, 0);
+  writeWholeFile(tmp.path, bytes);
+  std::unique_ptr<FileOp> op(FileOp::createLoadDocumentOperation(&ctx, tmp.path, FILE_LOAD_SEQUENCE_NONE));
+  ASSERT_TRUE(op);
+  op->rejectLossyImport = true;
+  op->operate();
+  op->done();
+  ASSERT_FALSE(op->hasError()) << op->error();
+  auto* loaded = op->document();
+  ASSERT_TRUE(loaded);
+  const auto& list = loaded->sprite()->frameTags();
+  ASSERT_EQ(2u, list.size());
+  auto* tagged = list.getByName("two");
+  ASSERT_TRUE(tagged);
+  EXPECT_EQ(tagged, *list.begin());
+  EXPECT_EQ(5, tagged->repeat());
+  EXPECT_EQ(doc::rgba(10, 20, 30, 255), tagged->color());
+  EXPECT_EQ(meta, tagged->aseUserData());
+  ASSERT_TRUE(list.getByName("one"));
+  EXPECT_EQ(std::vector<uint8_t>(4, 0), list.getByName("one")->aseUserData());
+  loaded->setFilename(tmp.path);
+  ASSERT_EQ(0, save_document(&ctx, loaded));
+  loaded->close();
+  delete loaded;
+  auto* reopened = load_document(&ctx, tmp.path);
+  ASSERT_TRUE(reopened);
+  ASSERT_TRUE(reopened->sprite()->frameTags().getByName("two"));
+  EXPECT_EQ(meta, reopened->sprite()->frameTags().getByName("two")->aseUserData());
+  reopened->close();
+  delete reopened;
+}
+
+TEST(AseFormat, TagMetadataSurvivesUndoSerializationAndColorEdits)
+{
+  doc::FrameTag tag(0, 1);
+  tag.setRepeat(3);
+  tag.setAseUserData({1, 0, 0, 0, 2, 0, 'i', 'd'});
+  tag.setColor(doc::rgba(2, 3, 4, 50));
+  std::stringstream stream;
+  doc::write_frame_tag(stream, &tag);
+  std::unique_ptr<doc::FrameTag> restored(doc::read_frame_tag(stream, false));
+  EXPECT_EQ(3, restored->repeat());
+  EXPECT_EQ(tag.color(), restored->color());
+  EXPECT_EQ((std::vector<uint8_t>{3, 0, 0, 0, 2, 0, 'i', 'd', 2, 3, 4, 50}), restored->aseUserData());
+  doc::FrameTag copy(*restored);
+  EXPECT_EQ(tag.aseUserData(), copy.aseUserData());
+  EXPECT_THROW(copy.setAseUserData({1, 0, 0, 0, 7, 0}), std::exception);
+  EXPECT_THROW(copy.setAseUserData({2, 0, 0, 0, 1, 2, 3}), std::exception);
+  EXPECT_EQ(tag.aseUserData(), copy.aseUserData());
 }
 
 TEST(AseFormat, TruncatedFrameHeaderKeepsTheFramesBeforeIt)

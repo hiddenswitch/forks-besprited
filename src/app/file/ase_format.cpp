@@ -175,7 +175,7 @@ static Mask* ase_file_read_mask_chunk(AseReader& f);
 #if 0
 static void ase_file_write_mask_chunk(FILE* f, ASE_FrameHeader* frame_header, Mask* mask);
 #endif
-static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags);
+static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags, std::deque<FrameTag*>& pending);
 static void ase_file_write_frame_tags_chunk(FILE* f, ASE_FrameHeader* frame_header, const FrameTags* frameTags);
 static void ase_file_read_user_data_chunk(AseReader& f, UserData* userData);
 static void ase_file_write_user_data_chunk(FILE* f, ASE_FrameHeader* frame_header, const UserData* userData);
@@ -302,6 +302,8 @@ bool AseFormat::onLoad(FileOp* fop)
       if (frame_header.duration > 0)
         sprite->setFrameDuration(frame, frame_header.duration);
 
+      // FrameTags sorts by first frame. Following user data is in file order.
+      std::deque<FrameTag*> pendingTags;
       // Read chunks. Every chunk takes at least 6 bytes of the frame, so a
       // bogus count can't run past the frame's data.
       for (uint32_t c = 0; c < frame_header.chunks; c++)
@@ -335,7 +337,10 @@ bool AseFormat::onLoad(FileOp* fop)
                chunk_type == ASE_FILE_CHUNK_MASK || chunk_type == ASE_FILE_CHUNK_PATH))
             throw base::Exception("Shared files cannot discard unsupported ASE chunks");
           if (chunk_type != ASE_FILE_CHUNK_USER_DATA)
+          {
             lastSlice = nullptr;
+            pendingTags.clear();
+          }
           switch (chunk_type)
           {
 
@@ -408,11 +413,22 @@ bool AseFormat::onLoad(FileOp* fop)
           case ASE_FILE_CHUNK_TAGS:
             // The user data chunks which follow belong to the tags.
             last_object_with_user_data = nullptr;
-            ase_file_read_frame_tags_chunk(reader, &sprite->frameTags());
+            ase_file_read_frame_tags_chunk(reader, &sprite->frameTags(), pendingTags);
             break;
 
           case ASE_FILE_CHUNK_USER_DATA:
           {
+            if (!pendingTags.empty())
+            {
+              auto* tag = pendingTags.front();
+              pendingTags.pop_front();
+              if (reader.remaining() > 16 * 1024 * 1024)
+                throw base::Exception("Excessive ASE tag metadata.");
+              std::vector<uint8_t> bytes(reader.remaining());
+              reader.read(bytes.data(), bytes.size());
+              tag->setAseUserData(std::move(bytes));
+              break;
+            }
             if (lastSlice)
             {
               lastSlice->userData.resize(reader.remaining());
@@ -685,7 +701,22 @@ bool AseFormat::onSave(FileOp* fop)
 
       // Writer frame tags
       if (sprite->frameTags().size() > 0)
-        ase_file_write_frame_tags_chunk(f, &frame_header, &sprite->frameTags());
+      {
+        const auto& tags = sprite->frameTags();
+        ase_file_write_frame_tags_chunk(f, &frame_header, &tags);
+        // Empty chunks keep the positional association when tags are
+        // added or reordered. Leave legacy files without metadata alone.
+        if (std::any_of(tags.begin(), tags.end(), [](const FrameTag* t) { return !t->aseUserData().empty(); }))
+          for (const FrameTag* tag : tags)
+          {
+            ChunkWriter chunk(f, &frame_header, ASE_FILE_CHUNK_USER_DATA);
+            const auto& bytes = tag->aseUserData();
+            if (bytes.empty())
+              fputl(0, f);
+            else
+              fwrite(bytes.data(), 1, bytes.size(), f);
+          }
+      }
     }
 
     // Write cel chunks
@@ -2053,7 +2084,7 @@ static void ase_file_write_mask_chunk(FILE* f, ASE_FrameHeader* frame_header, Ma
 }
 #endif
 
-static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags)
+static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags, std::deque<FrameTag*>& pending)
 {
   const unsigned tags = f.word();
   f.skip(8);
@@ -2070,8 +2101,8 @@ static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags)
       aniDir = int(AniDir::FORWARD);
     }
 
-    f.dword(); // 8 reserved bytes
-    f.dword();
+    const auto repeat = f.word();
+    f.skip(6);
 
     int r = f.byte();
     int g = f.byte();
@@ -2084,8 +2115,9 @@ static void ase_file_read_frame_tags_chunk(AseReader& f, FrameTags* frameTags)
     tag->setColor(doc::rgba(r, g, b, 255));
     tag->setName(name);
     tag->setAniDir((AniDir)aniDir);
+    tag->setRepeat(repeat);
     frameTags->add(tag.get());
-    tag.release();
+    pending.push_back(tag.release());
   }
 }
 
@@ -2104,8 +2136,8 @@ static void ase_file_write_frame_tags_chunk(FILE* f, ASE_FrameHeader* frame_head
     fputw(tag->toFrame(), f);
     fputc((int)tag->aniDir(), f);
 
-    fputl(0, f); // 8 reserved bytes
-    fputl(0, f);
+    fputw(tag->repeat(), f);
+    ase_file_write_padding(f, 6);
 
     fputc(doc::rgba_getr(tag->color()), f);
     fputc(doc::rgba_getg(tag->color()), f);
