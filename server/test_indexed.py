@@ -154,7 +154,15 @@ async def check(worker):
             await call(frame=0, pixels=mixed, expectedRevision=0)
             updated = await call("render", frame=0)
             assert updated["revision"] == 1 and updated["png"] != original_image["png"]
-            await reject("Stale revision", "render", frame=0, expectedRevision=0)
+            for action in ("render", "layers", "inspect", "save"):
+                await reject("Stale revision", action, expectedRevision=0)
+                await reject("Stale revision", action, expectedRevision=2)
+                await reject("Minimum revision unavailable", action, minimumRevision=2)
+                await reject("Invalid integer", action, minimumRevision=True)
+            assert doc.saved == 0
+            assert (
+                await call("render", expectedRevision=1, minimumRevision=1) == updated
+            )
             diff = (await call("inspect", query=compare))["data"]
             (layer,) = diff["perLayerChanges"]
             assert layer["changedPixels"] == diff["changedCompositePixels"] == 5

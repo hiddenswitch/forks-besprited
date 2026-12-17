@@ -727,9 +727,10 @@ class Document(NativeWorker):
             raise ValueError("Wrong generation")
         if r["action"] == "save" and "export" not in rights:
             raise ValueError("Export denied")
-        if "expectedRevision" in r and require_int(r["expectedRevision"], rev) != rev:
+        if require_int(r.get("expectedRevision", rev), 2**53 - 1) != rev:
             raise ValueError("Stale revision")
-        require_int(r.get("minimumRevision", 0), rev)
+        if require_int(r.get("minimumRevision", 0), 2**53 - 1) > rev:
+            raise ValueError("Minimum revision unavailable")
 
     async def request(self, user, rights, r):
         rev = len(self.history)
