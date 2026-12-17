@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "doc/anidir.h"
 #include "doc/blend_mode.h"
@@ -127,7 +128,10 @@ public:
   void setFlatCacheEnabled(bool enabled) { m_flatCacheEnabled = enabled; }
   void invalidateFlatCache() { ++m_flatCacheEpoch; }
   [[nodiscard]] std::uint64_t cachedFrameKey(const Sprite* sprite, frame_t frame) const;
-  void notePixelEdit(const Sprite* sprite, frame_t frame, std::uint64_t before, const gfx::Rect& bounds);
+  // If supplied, points must include every write in a single-layer
+  // overwrite, in sprite coordinates. Leave empty for bounds changes.
+  void notePixelEdit(const Sprite* sprite, frame_t frame, std::uint64_t before, const gfx::Rect& bounds,
+                     const Layer* layer = nullptr, const std::vector<gfx::Point>& points = {});
 
   void renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame);
 

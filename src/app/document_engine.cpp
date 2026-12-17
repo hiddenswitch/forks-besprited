@@ -511,6 +511,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
   }
   const auto cached = viewport ? viewport->cachedFrameKey(sprite, frame) : 0;
   gfx::Rect repaint;
+  std::vector<gfx::Point> overwrites;
   Transaction tx(ctx, "Workshop pixel edit");
   for (auto& rb : resolved)
   {
@@ -530,6 +531,12 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
     totalRegion |= rb.region;
     if (interior)
     {
+      if (cached && rectangularCopy && resolved.size() == 1 && !rb.layer->getNext())
+      {
+        overwrites.reserve(rb.pixels.size());
+        for (const auto& p : rb.pixels)
+          overwrites.emplace_back(p.x, p.y);
+      }
       doc::ImageRef patch(doc::Image::create(sprite->pixelFormat(), bounds.w, bounds.h));
       if (rectangularCopy)
         patch->copy(existing->image(),
@@ -566,7 +573,7 @@ PaintResult DocumentEngine::paint(const PaintRequest& request, bool recordBefore
   else
     tx.commit();
   if (viewport && cached)
-    viewport->notePixelEdit(sprite, frame, cached, repaint);
+    viewport->notePixelEdit(sprite, frame, cached, repaint, resolved.front().layer, overwrites);
   document->notifySpritePixelsModified(sprite, totalRegion, frame);
   for (const auto& batch : resolved)
     if (const auto cel = batch.layer->cel(frame); cel && cel->links())

@@ -616,3 +616,87 @@ TEST(Render, MagnifiedStripsMatchIndependentRows)
     }
   }
 }
+
+TEST(Render, TopLayerOverwritesPreserveGapsAndRespectBlending)
+{
+  Context ctx;
+  Sprite* sprite = ctx.documents().add(31, 21, ColorMode::RGB)->sprite();
+  clear_image(sprite->layer(0)->cel(0)->image(), rgba(25, 90, 141, 255));
+  auto* layer = new LayerImage(sprite);
+  sprite->folder()->addLayer(layer);
+  ImageRef image(Image::create(IMAGE_RGB, 19, 12));
+  clear_image(image.get(), rgba(200, 20, 90, 123));
+  auto cel = std::make_shared<Cel>(frame_t(0), image);
+  cel->setPosition(4, 5);
+  layer->addCel(cel);
+  Render renderer;
+  renderer.setFlatCacheEnabled(true);
+  ImageRef result(Image::create(IMAGE_RGB, 31, 21));
+  ImageRef expected(Image::create(IMAGE_RGB, 31, 21));
+  const std::vector<gfx::Point> points{{4, 5}, {15, 11}, {15, 11}, {22, 16}};
+  auto edit = [&](int alpha, bool fast)
+  {
+    renderer.renderSprite(result.get(), sprite, 0);
+    const auto before = renderer.cachedFrameKey(sprite, 0);
+    ASSERT_NE(0u, before);
+    for (const auto& p : points)
+      put_pixel(image.get(), p.x - 4, p.y - 5, rgba(p.x, p.y, alpha, p.x == 22 ? alpha : 255));
+    image->incrementVersion();
+    renderer.notePixelEdit(sprite, 0, before, cel->bounds(), layer, points);
+    ASSERT_EQ(fast, renderer.cachedFrameKey(sprite, 0) != 0);
+    renderer.renderSprite(result.get(), sprite, 0);
+    Render fresh;
+    fresh.setFlatCacheEnabled(true);
+    fresh.renderSprite(expected.get(), sprite, 0);
+    for (int y = 0; y < 21; ++y)
+      for (int x = 0; x < 31; ++x)
+        ASSERT_EQ(expected->getPixel(x, y), result->getPixel(x, y)) << x << ", " << y;
+  };
+  edit(255, true);
+  edit(129, false);
+  edit(0, false);
+  cel->setOpacity(200);
+  edit(255, false);
+  cel->setOpacity(255);
+  layer->setBlendMode(BlendMode::MULTIPLY);
+  edit(255, false);
+  layer->setBlendMode(BlendMode::NORMAL);
+  sprite->folder()->addLayer(new LayerImage(sprite));
+  edit(255, false);
+}
+
+TEST(Render, TopIndexedOverwritesHonorTransparentSlotAndPaletteAlpha)
+{
+  Context ctx;
+  Sprite* sprite = ctx.documents().add(2, 1, ColorMode::INDEXED)->sprite();
+  sprite->setTransparentColor(42);
+  Palette* palette = sprite->palette(0);
+  palette->setEntry(1, rgba(40, 55, 60, 255));
+  palette->setEntry(2, rgba(100, 20, 80, 255));
+  palette->setEntry(3, rgba(100, 20, 80, 110));
+  palette->setEntry(42, palette->getEntry(2));
+  clear_image(sprite->layer(0)->cel(0)->image(), 1);
+  auto* layer = new LayerImage(sprite);
+  sprite->folder()->addLayer(layer);
+  ImageRef image(Image::create(IMAGE_INDEXED, 2, 1));
+  image->setMaskColor(42);
+  clear_image(image.get(), 42);
+  layer->addCel(std::make_shared<Cel>(frame_t(0), image));
+  Render renderer;
+  renderer.setFlatCacheEnabled(true);
+  ImageRef result(Image::create(IMAGE_RGB, 2, 1));
+  renderer.renderSprite(result.get(), sprite, 0);
+  for (int index : {2, 3, 42})
+  {
+    const auto before = renderer.cachedFrameKey(sprite, 0);
+    ASSERT_NE(0u, before);
+    put_pixel(image.get(), 0, 0, index);
+    image->incrementVersion();
+    renderer.notePixelEdit(sprite, 0, before, image->bounds(), layer, {{0, 0}});
+    EXPECT_EQ(index == 2, renderer.cachedFrameKey(sprite, 0) != 0);
+    renderer.renderSprite(result.get(), sprite, 0);
+    const auto bg = palette->getEntry(1);
+    EXPECT_EQ(index == 42 ? bg : rgba_blender_normal(bg, palette->getEntry(index), 255), result->getPixel(0, 0));
+    EXPECT_EQ(bg, result->getPixel(1, 0));
+  }
+}
