@@ -15,6 +15,9 @@ exports.start = async function (dir, source, origin) {
   fs.writeFileSync(board, source);
   const port = Number(process.env.TEST_DOCUMENT_PORT || 28796);
   const config = { documents: { board }, origins: [origin], principals: {} };
+  // Saturate the isolated worker. Cached captures can exceed the production
+  // limit of 120 requests/s even with only one operation in flight.
+  config.requestsPerSecond = 4096;
   const endpoint = (name) => {
     const token = randomBytes(32).toString("hex");
     config.principals[createHash("sha256").update(token).digest("hex")] = {
