@@ -11,7 +11,7 @@ button,input,select{font:inherit;padding:.5em .8em;color:inherit;background:#454
 button:enabled{cursor:pointer}button:disabled{opacity:.6}button[aria-pressed=true]{color:#252428;background:#ffda93}
 header>div{margin-left:auto}#revisions{font-variant-numeric:tabular-nums;color:#ffda93}
 main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixelated}iframe,main img{position:absolute;inset:0;width:100%;height:100%;border:0}
-[hidden]{display:none}aside{padding:.65em;background:#62382b}a{color:inherit;margin-left:1em}
+[hidden]{display:none}aside{padding:.65em;background:#62382b;max-height:25dvh;overflow:auto;overflow-wrap:anywhere}a{color:inherit;margin-left:1em}
 </style>
 <form id="login">
   <label>Workshop access token <input id="key" type="password" required minlength="32" autocomplete="off"></label>
