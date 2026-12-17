@@ -399,6 +399,8 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       FS.writeFile(file, new Uint8Array(data.bytes));
       opened = true;
       dispatch(file);
+    } else if (data.type === 'stroke-rejected' && shared && opened) {
+      dispatch('besprited:stroke-rejected');
     } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
       operation = data.id;
       paintDeadline = ['paint','structure'].includes(data.action) ? performance.now() + 2000 : 0;

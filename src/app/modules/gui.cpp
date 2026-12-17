@@ -876,6 +876,13 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
     for (const auto& fn : files)
     {
 #ifdef __EMSCRIPTEN__
+      if (sharedProject && fn == "besprited:stroke-rejected")
+      {
+        // The tool loop dirties only its last segment on release. Earlier
+        // preview pixels may still be visible in any view of this sprite.
+        invalidate();
+        continue;
+      }
       if (fn == "/tmp/workshop-save-failed")
       {
         if (auto* document = ctx->activeDocument(); document && document->filename() == "/tmp/project.aseprite")

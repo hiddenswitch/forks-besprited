@@ -98,6 +98,19 @@ for (const [label, makeBytes, command] of [
   });
 }
 
+test("Only a shared editor redraws a rejected brush without mutating the document", () => {
+  for (const shared of [false, true]) {
+    const e = editor();
+    e.Module._enableSharedDocument = () => {};
+    e.Module.projectFileReady();
+    e.attach(e.parent, e.origin);
+    e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared } });
+    e.events.length = 0;
+    e.port.onmessage({ data: { type: "stroke-rejected" } });
+    assert.deepEqual(e.events.map(event => event.detail.path), shared ? ["besprited:stroke-rejected"] : []);
+  }
+});
+
 test("Shared layer queries wait for native document activation", () => {
   for (const order of ["ready-first", "query-first", "failed"]) {
     const e = editor();

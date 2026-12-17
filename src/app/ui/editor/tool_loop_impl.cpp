@@ -401,8 +401,9 @@ public:
 #ifdef __EMSCRIPTEN__
           if (sharedProject)
           {
+            // Keep the last segment visible until the replica redraws the
+            // committed pixels or the host rejects the stroke.
             m_expandCelCanvas->submitPreview();
-            m_document->notifySpritePixelsModified(m_sprite, m_dirtyArea, m_frame);
             return;
           }
 #endif
