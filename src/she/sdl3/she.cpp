@@ -50,9 +50,20 @@
 #include <vector>
 
 float penPressure = 0;
+#ifdef __EMSCRIPTEN__
+// Browser input runs on the main thread, brush previews on the UI worker.
+static std::atomic<bool> touchPointer{false};
+#endif
 
 namespace ui
 {
+#ifdef __EMSCRIPTEN__
+bool is_touch_pointer()
+{
+  return touchPointer.load(std::memory_order_relaxed);
+}
+#endif
+
 float get_pen_pressure()
 {
   return penPressure;
@@ -108,6 +119,7 @@ extern "C"
 
   void onPointerEvent(int isPen, float pressure)
   {
+    touchPointer.store(false, std::memory_order_relaxed);
     if (isPen)
     {
       penPressure = pressure > 0 ? pressure : 0.0001f;
@@ -906,6 +918,7 @@ extern "C"
   void onTouchPointer(int type, int id, int isPen, double x, double y, float pressure)
   {
     ++pointerEvents;
+    touchPointer.store(!isPen, std::memory_order_relaxed);
     if (isPen)
       onPen(type, x, y, pressure);
     else

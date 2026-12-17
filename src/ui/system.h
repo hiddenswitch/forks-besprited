@@ -54,5 +54,8 @@ MouseButtons _internal_get_mouse_buttons();
 const gfx::Point& get_mouse_position();
 void set_mouse_position(const gfx::Point& newPos);
 float get_pen_pressure();
+#ifdef __EMSCRIPTEN__
+bool is_touch_pointer();
+#endif
 
 } // namespace ui

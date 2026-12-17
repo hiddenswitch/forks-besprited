@@ -112,6 +112,15 @@ color_t BrushPreview::getBrushColor(Sprite* sprite, Layer* layer)
 // to use this routine with other editor.
 void BrushPreview::show(const gfx::Point& screenPos)
 {
+#ifdef __EMSCRIPTEN__
+  // A finger has no hover. Removing a simulated hover on touch leave
+  // would repaint the stroke endpoint from the pre-commit cel.
+  if (ui::is_touch_pointer())
+  {
+    hide();
+    return;
+  }
+#endif
   // Subpixel hover fast-path: when zoomed in and moving inside the same sprite
   // pixel with an active preview and clean editor region, keep m_extraCel
   // intact (avoiding ExtraCel teardown + ToolLoop + multi-layer composite) and
