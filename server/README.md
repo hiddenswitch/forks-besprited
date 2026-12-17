@@ -57,6 +57,14 @@ Opening a different workshop link in the same browser tab changes the session. A
 
 This watches committed document revisions. It does not mirror a separate watch socket, cursor, viewport, uncommitted stroke or timeline playback. Before switching a real file, reconcile the latest saved bytes and any unsaved edits and transfer sole writer ownership to the service. Do not point two writers at one file.
 
+### Copy between workshop tabs
+
+Open both Board and Components in editing mode, select the destination tab and choose **Copy from other tab**. Check both revisions in the dialog. Choose the source frame, top-left coordinates and dimensions in native pixels, then a visible unlocked destination image layer, frame and top-left position. Frame labels start at one. **Replace pixels** copies the visible composite as one undoable edit, including transparent pixels. **Save to project** exports it. The source remains unchanged.
+
+The bridge reads the requested source revision once. The destination must still be at the revision shown in the dialog when the edit commits. Reopen the dialog if either check fails. Rectangles must fit both documents and contain at most 32,768 pixels. This copies colors, so duplicate palette slots are indistinguishable. Indexed targets require exact matches and clear ordinary layers using the destination transparent index. The single-document Menu and read-only viewer hide this control.
+
+Run `besprited-mcp/test/shared-document.cjs` with `TEST_COPY=1` and private `TEST_BOARD` and `TEST_COMPONENTS` paths to exercise workshop and MCP copies, stale revisions, source permissions and undo. The default synthetic pair also runs the checks. Add `TEST_COPY_LIMIT=1` for the 256 × 128 copy, save and undo test on the private indexed Board and Components pair.
+
 ## Persistence and boundaries
 
 Upgrade the Python supervisor and native worker together. The private `render-rgba` command returns a JSON byte count followed immediately after the line break by tightly packed RGBA rows, up to 64 MiB. The supervisor checks the length against the canvas dimensions and discards a failed reader before retrying a later request. Each worker can reuse one encoded PNG up to 8 MiB for the same revision and frame. The service still checks authorization and revision constraints on every request. The WebSocket render response remains a base64 PNG.

@@ -12,6 +12,10 @@ button:enabled{cursor:pointer}button:disabled{opacity:.6}button[aria-pressed=tru
 header>div{margin-left:auto}#revisions{font-variant-numeric:tabular-nums;color:#ffda93}
 main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixelated}iframe,main img{position:absolute;inset:0;width:100%;height:100%;border:0}
 [hidden]{display:none}aside{padding:.65em;background:#62382b;max-height:25dvh;overflow:auto;overflow-wrap:anywhere}a{color:inherit;margin-left:1em}
+#copy-dialog{max-width:min(96vw,31em);max-height:92dvh}
+#copy-dialog form{grid-template-columns:repeat(2,minmax(0,1fr));min-width:0}
+#copy-dialog input,#copy-dialog select{width:100%;min-width:0}
+#copy-dialog .wide{grid-column:1/-1;overflow-wrap:anywhere}
 </style>
 <form id="login">
   <label>Workshop access token <input id="key" type="password" required minlength="32" autocomplete="off"></label>
@@ -22,6 +26,7 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
   <button data-doc="kitchen">Riviera Board.aseprite</button>
   <button data-doc="components">Italian-components.aseprite</button>
   <button id="structure" disabled>Layers and frames</button>
+  <button id="copy" hidden>Copy from other tab</button>
   <button id="save" disabled>Save to project</button>
   <div><output aria-live="polite"></output><div id="revisions" hidden></div></div>
 </header>
@@ -40,6 +45,23 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
     <label><span>Above</span><select name="after"></select></label>
     <label>Name<input name="titleText" maxlength="255"></label>
     <button>Apply change</button><button type="button">Cancel</button>
+  </form>
+</dialog>
+<dialog id="copy-dialog" aria-labelledby="copy-title">
+  <form>
+    <strong id="copy-title" class="wide"></strong>
+    <label class="wide">Source frame<select name="sourceFrame"></select></label>
+    <label>Source X<input type="number" min="0" name="x" required value="0"></label>
+    <label>Source Y<input type="number" min="0" name="y" required value="0"></label>
+    <label>Width<input type="number" min="1" name="width" required value="1"></label>
+    <label>Height<input type="number" min="1" name="height" required value="1"></label>
+    <strong id="copy-to" class="wide"></strong>
+    <label class="wide">Destination layer<select name="layer" required></select></label>
+    <label class="wide">Destination frame<select name="frame"></select></label>
+    <label>Destination X<input type="number" min="0" name="destX" required value="0"></label>
+    <label>Destination Y<input type="number" min="0" name="destY" required value="0"></label>
+    <div class="wide">Replace up to 32,768 pixels with the visible composite. Transparent pixels clear the destination. One undo step.</div>
+    <button type="submit">Replace pixels</button><button type="button">Cancel</button>
   </form>
 </dialog>
 <dialog id="switch" aria-labelledby="switch-title">
@@ -154,6 +176,45 @@ structure.onclick=async()=>{
 };
 dialog.querySelector("[type=button]").onclick=()=>dialog.close();
 
+const copyButton=document.querySelector("#copy"),copyDialog=document.querySelector("#copy-dialog");
+const copyForm=copyDialog.querySelector("form");
+copyDialog.querySelector("[type=button]").onclick=()=>copyDialog.close();
+const otherTab=()=>tabs.find(tab=>tab.dataset.doc!==active);
+function showCopy(){
+  const from=sessions.get(otherTab()?.dataset.doc),to=sessions.get(active);
+  copyButton.hidden=viewOnly||!from?.opened||!to?.canEdit;
+  copyButton.disabled=!!(from?.offline||to?.offline||!to?.opened);
+}
+copyButton.onclick=async()=>{
+  const source=otherTab(),dest=tabs.find(tab=>tab.dataset.doc===active);
+  const id=active,from=sessions.get(source.dataset.doc).session,to=sessions.get(id).session;
+  copyButton.disabled=true;
+  try{
+    const [a,b]=await Promise.all([from.submit({action:"layers"}),to.submit({action:"layers"})]);
+    if(active!==id)return;
+    document.querySelector("#copy-title").textContent="From "+source.textContent+" · Revision "+a.revision;
+    document.querySelector("#copy-to").textContent="To "+dest.textContent+" · Revision "+b.revision;
+    const fields=copyForm.elements;
+    const frames=data=>data.frameIds.map((_,i)=>new Option("Frame "+(i+1),i));
+    fields.sourceFrame.replaceChildren(...frames(a.data));
+    fields.frame.replaceChildren(...frames(b.data));
+    fields.layer.replaceChildren(new Option("Choose a layer",""),...b.data.layers
+      .filter(l=>l.kind==="image"&&l.editable).map(l=>new Option(l.path,l.index)));
+    copyForm.onsubmit=async event=>{
+      event.preventDefault();
+      const values=Object.fromEntries([...new FormData(copyForm)].map(([k,v])=>[k,Number(v)]));
+      copyDialog.close();
+      try{
+        const result=await exports.copySharedRegion(from.submit,to.submit,{
+          ...values,sourceRevision:a.revision,expectedRevision:b.revision
+        });
+        if(active===id)notice.textContent="Copied "+result.pixels+" pixels · Revision "+result.revision;
+      }catch(err){error(id,err)}
+    };
+    copyDialog.showModal();
+  }catch(err){error(id,err)}finally{showCopy()}
+};
+
 function error(name,err,draft){
   alertBox.hidden=false;
   const line=document.createElement("div");
@@ -245,6 +306,7 @@ async function select(tab){
   for(const line of alertBox.querySelectorAll("[data-startup]"))
     if(line.dataset.startup===name)line.remove();
   alertBox.hidden=!alertBox.children.length;
+  copyButton.hidden=true;
   structure.disabled=save.disabled=true;
   notice.textContent="Connecting…";
   for(const other of tabs)other.setAttribute("aria-pressed",String(other===tab));
@@ -308,6 +370,7 @@ async function select(tab){
         tab.offline=state==="offline";
         if(tab.offline)tab.progress=undefined;
         tab.terminal=terminal;
+        showCopy();
         if(active!==name||!tab.opened)return;
         showProgress(tab);
         structure.disabled=tab.offline||!tab.canEdit;
@@ -327,6 +390,7 @@ async function select(tab){
     current.opened=true;
     current.canEdit=session.canEdit;
     current.canSave=session.canSave;
+    showCopy();
     if(active!==name)return;
     if(viewOnly){await session.show();return}
     showProgress(current);
