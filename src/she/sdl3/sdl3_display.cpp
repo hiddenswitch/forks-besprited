@@ -301,7 +301,7 @@ bool SDL3Display::flipScroll(const std::vector<ScreenScroll>& scrolls, const gfx
   {
     SDL_Rect region{rect.x, rect.y, rect.w, rect.h};
     SDL_Rect dst = region;
-    if (!SDL_BlitSurface(static_cast<SDL_Surface*>(m_surface->nativeHandle()), &region,
+    if (!SDL_BlitSurface(static_cast<SDL3Surface*>(m_surface)->surfaceForRows(region.y, region.h), &region,
                          static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle()), &dst))
       return false;
   }
@@ -464,7 +464,7 @@ void SDL3Display::flip(const gfx::Rect& bounds)
       std::lock_guard<std::mutex> lock(m_presentMutex);
       if (!m_doublebuffer)
         return;
-      auto* src = static_cast<SDL_Surface*>(m_surface->nativeHandle());
+      auto* src = static_cast<SDL3Surface*>(m_surface)->surfaceForRows(bounds.y, bounds.h);
       auto* mirror = static_cast<SDL_Surface*>(m_doublebuffer->nativeHandle());
       const gfx::Rect screen(0, 0, mirror->w, mirror->h);
       auto area = bounds.createIntersection(screen);

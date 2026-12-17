@@ -4,6 +4,7 @@
 // version 2 as published by the Free Software Foundation.
 
 #include "tests.h"
+#include "gfx/point.h"
 
 #include "she/common/changed_pixels.h"
 #include "she/common/scroll_pixels.h"
@@ -122,4 +123,46 @@ TEST(ChangedPixels, TrimsTimelineAndDenseRepaints)
   ASSERT_EQ(gfx::Rect(0, 23, w, 445), changes());
   std::fill(src.begin(), src.end(), 1);
   ASSERT_EQ(panel, changes());
+}
+
+TEST(ScrollPixels, KeepsStationaryRowsAcrossPansAndPartialWrites)
+{
+  constexpr int w = 83, h = 93, spare = 40;
+  std::vector<uint32_t> storage(w * (h + spare));
+  std::iota(storage.begin(), storage.end(), 1u);
+  auto* src = storage.data() + w * spare / 2;
+  std::vector<uint32_t> expected(src, src + w * h);
+  she::StationaryRows rows;
+  for (int step = 0; step < 512; ++step)
+  {
+    const gfx::Point delta(step % 9 - 4, step / 32 % 2 ? -3 : 3);
+    const int top = 4 + step / 11 % 20;
+    const int bottom = 4 + step / 17 % 20;
+    gfx::Region region(gfx::Rect(5, top, w - 10, h - top - bottom));
+    region -= gfx::Region(gfx::Rect(20, 35, 6, 9));
+    const auto snapshot = expected;
+    for (const auto& rect : region)
+      for (int y = rect.y; y < rect.y2(); ++y)
+        for (int x = rect.x; x < rect.x2(); ++x)
+          expected[(y + delta.y) * w + x + delta.x] = snapshot[y * w + x];
+    auto active = region.bounds();
+    region.offset(delta);
+    active |= region.bounds();
+    gfx::Region stationary(gfx::Rect(0, 0, w, h));
+    stationary -= region;
+    src = she::shiftScreenPixels(storage.data(), src, w, h, spare, delta.y * w + delta.x, stationary, &rows, active);
+    ASSERT_NE(nullptr, src);
+    const int y = step * 17 % (h - 2);
+    rows.restore(storage.data(), src, w, h, spare, y, 3);
+    for (int i = y * w; i < (y + 3) * w; ++i)
+    {
+      ASSERT_EQ(expected[i], src[i]);
+      expected[i] = src[i] = step;
+    }
+    auto copy = storage;
+    auto pending = rows;
+    auto* view = copy.data() + (src - storage.data());
+    pending.restore(copy.data(), view, w, h, spare, 0, h);
+    ASSERT_EQ(expected, std::vector<uint32_t>(view, view + w * h)) << step;
+  }
 }

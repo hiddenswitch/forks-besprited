@@ -6,6 +6,9 @@
 
 #pragma once
 
+#ifdef __EMSCRIPTEN__
+#include "she/common/scroll_pixels.h"
+#endif
 #include "she/surface.h"
 #include "she/common/generic_surface.h"
 #include "she/sdl3/sdl3_display.h"
@@ -68,6 +71,7 @@ public:
 
 #ifdef __EMSCRIPTEN__
   static SDL3Surface* createScreen(int width, int height);
+  SDL_Surface* surfaceForRows(int y, int rows);
   bool shiftScreen(const gfx::Region&, const gfx::Point&);
   [[nodiscard]] bool canScrollTexture() const { return m_scratch && m_texture && m_textureGen == textureGen; }
   SDL_Texture* scrollTexture(const gfx::Region&, const gfx::Point&);
@@ -85,6 +89,12 @@ private:
 #ifdef __EMSCRIPTEN__
   SDL_Texture* m_scratch{};
   SDL_Surface* m_storage{};
+  mutable StationaryRows m_rows;
+  void restoreRows(int y, int rows) const;
+  void restoreClippedRows(const gfx::Rect& rc);
+#else
+  void restoreRows(int, int) const {}
+  void restoreClippedRows(const gfx::Rect&) {}
 #endif
   SDL_Surface* m_bmp{};
   DestroyFlag m_destroy;

@@ -10,9 +10,6 @@
 
 #include "she/sdl3/sdl3_surface.h"
 
-#ifdef __EMSCRIPTEN__
-#include "she/common/scroll_pixels.h"
-#endif
 #include "base/string.h"
 #include "gfx/point.h"
 #include "gfx/rect.h"
@@ -184,6 +181,7 @@ void SDL3Surface::applyScale(int scale)
   if (scale < 2)
     return;
 
+  restoreRows(0, height());
   SDL_Surface* scaled = SDL_CreateSurface(m_bmp->w * scale, m_bmp->h * scale, m_bmp->format);
 
   SDL_Rect drect{.x = 0, .y = 0, .w = scaled->w, .h = scaled->h};
@@ -192,6 +190,11 @@ void SDL3Surface::applyScale(int scale)
   if (m_destroy & DestroyHandle)
     SDL_DestroySurface(m_bmp);
 
+#ifdef __EMSCRIPTEN__
+  if (m_storage)
+    SDL_DestroySurface(m_storage);
+  m_storage = nullptr;
+#endif
   m_bmp = scaled;
   m_destroy = DestroyHandle;
 }
@@ -204,16 +207,19 @@ void SDL3Surface::setOpaqueBlit(bool opaque)
 
 void* SDL3Surface::nativeHandle()
 {
+  restoreRows(0, height());
   return reinterpret_cast<void*>(m_bmp);
 }
 
 void SDL3Surface::clear()
 {
+  restoreRows(0, height());
   SDL_FillSurfaceRect(m_bmp, nullptr, 0);
 }
 
 uint8_t* SDL3Surface::getData(int x, int y) const
 {
+  restoreRows(y, 1);
   return reinterpret_cast<uint8_t*>(m_bmp->pixels) + y * m_bmp->pitch + x * fmt()->bytes_per_pixel;
 }
 
@@ -383,6 +389,7 @@ void SDL3Surface::drawVLine(gfx::Color color, int x, int y, int h)
   auto format = fmt();
   const unsigned int sdlColor = to_sdl(format, color);
   auto data = getData(x, y);
+  restoreRows(y, h);
   auto stride = m_bmp->pitch;
   switch (drawMode)
   {
@@ -516,6 +523,7 @@ void SDL3Surface::fillRect(gfx::Color color, const gfx::Rect& rc)
   auto alpha = gfx::geta(color);
   if (!alpha)
     return;
+  restoreClippedRows(rc);
   if (alpha != 255)
   {
     if (!sdl::tempSurface)
@@ -544,6 +552,8 @@ void SDL3Surface::blitTo(Surface* dest, int srcx, int srcy, int dstx, int dsty, 
   const SDL_Rect srect{.x = srcx, .y = srcy, .w = width, .h = height};
   SDL_Rect drect{.x = dstx, .y = dsty};
 
+  restoreRows(srcy, height);
+  static_cast<SDL3Surface*>(dest)->restoreClippedRows(gfx::Rect(dstx, dsty, width, height));
   auto srcbmp = static_cast<const SDL3Surface*>(dest)->m_bmp;
   const bool slocked = static_cast<const SDL3Surface*>(dest)->m_lock > 0;
   const bool dlocked = m_lock > 0;
@@ -566,6 +576,8 @@ void SDL3Surface::scrollTo(const gfx::Rect& rc, int dx, int dy)
   if (!clip.clip(w, h, w, h))
     return;
 
+  restoreRows(clip.src.y, clip.size.h);
+  restoreRows(clip.dst.y, clip.size.h);
   const int bytesPerPixel = fmt()->bytes_per_pixel;
   const int rowBytes = static_cast<int>(m_bmp->pitch);
   int rowDelta;
@@ -631,6 +643,29 @@ SDL3Surface* SDL3Surface::createScreen(int width, int height)
   return new SDL3Surface(width, height, DeleteAndDestroy);
 }
 
+void SDL3Surface::restoreRows(int y, int rows) const
+{
+  if (m_storage)
+    m_rows.restore(static_cast<uint32_t*>(m_storage->pixels), static_cast<uint32_t*>(m_bmp->pixels), width(), height(),
+                   m_storage->h - height(), y, rows);
+}
+
+void SDL3Surface::restoreClippedRows(const gfx::Rect& rc)
+{
+  if (m_storage)
+  {
+    const auto clipped = rc.createIntersection(getClipBounds());
+    if (!clipped.isEmpty())
+      restoreRows(clipped.y, clipped.h);
+  }
+}
+
+SDL_Surface* SDL3Surface::surfaceForRows(int y, int rows)
+{
+  restoreRows(y, rows);
+  return m_bmp;
+}
+
 bool SDL3Surface::shiftScreen(const gfx::Region& region, const gfx::Point& delta)
 {
   if (!m_storage || SDL_MUSTLOCK(m_bmp) || m_bmp->pitch != width() * 4)
@@ -654,8 +689,9 @@ bool SDL3Surface::shiftScreen(const gfx::Region& region, const gfx::Point& delta
   moved.offset(delta);
   gfx::Region stationary(screen);
   stationary -= moved;
-  auto* dst = shiftScreenPixels(base, src, width(), height(), m_storage->h - height(),
-                                ptrdiff_t(delta.y) * width() + delta.x, stationary);
+  auto* dst =
+      shiftScreenPixels(base, src, width(), height(), m_storage->h - height(), ptrdiff_t(delta.y) * width() + delta.x,
+                        stationary, &m_rows, region.bounds().createUnion(bounds));
   if (!dst)
     return false;
   m_bmp->pixels = dst;
@@ -685,6 +721,7 @@ SDL_Texture* SDL3Surface::scrollTexture(const gfx::Region& source, const gfx::Po
     auto* t = target();
     if (!t)
       return nullptr;
+    restoreRows(0, height());
     if (SDL_UpdateTexture(t, nullptr, m_bmp->pixels, m_bmp->pitch))
       m_scratch = target();
     if (!m_scratch)
@@ -717,6 +754,7 @@ SDL_Texture* SDL3Surface::scrollTexture(const gfx::Region& source, const gfx::Po
 SDL_Texture* SDL3Surface::getTexture(const SDL_Rect* rect)
 {
   auto format = fmt();
+  restoreRows(0, height());
   const int x = rect ? rect->x : 0;
   const int y = rect ? rect->y : 0;
   auto* pixels = reinterpret_cast<uint8_t*>(m_bmp->pixels) + static_cast<ptrdiff_t>(m_bmp->pitch) * y +

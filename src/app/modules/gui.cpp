@@ -527,8 +527,6 @@ static void emitWorkshopFrameAsync(bool waitPresent)
     lastHeight = h;
     lastStep = step;
   }
-  const ptrdiff_t strideBytes = surface->getData(0, 1) - surface->getData(0, 0);
-  const uint8_t* srcBase = surface->getData(0, 0);
   for (const auto& rc : changed)
   {
     const int x0 = (rc.x + step - 1) / step;
@@ -537,7 +535,7 @@ static void emitWorkshopFrameAsync(bool waitPresent)
     const int y1 = std::min(outH, (rc.y + rc.h + step - 1) / step);
     for (int y = y0; y < y1; ++y)
     {
-      const auto* srcRow = reinterpret_cast<const uint32_t*>(srcBase + ptrdiff_t(y * step) * strideBytes);
+      const auto* srcRow = reinterpret_cast<const uint32_t*>(surface->getData(0, y * step));
       auto* dstRow = captureRgba.data() + size_t(y) * outW;
       for (int x = x0; x < x1; ++x)
         dstRow[x] = srcRow[x * step] | 0xff000000u;

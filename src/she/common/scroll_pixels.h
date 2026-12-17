@@ -7,6 +7,7 @@
 #pragma once
 
 #include "gfx/region.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -48,11 +49,60 @@ inline void copyStationaryPixels(uint32_t* src, uint32_t* dst, int pitch, const 
   }
 }
 
+// Use unoccupied rows at the ends of the allocation for stationary
+// toolbar and timeline pixels. A strip stays there across pans until
+// a reader or writer needs it, or the moving screen needs its space.
+class StationaryRows
+{
+  int top = 0, bottom = 0;
+
+public:
+  void restore(uint32_t* base, uint32_t* src, int pitch, int height, int spare, int y, int rows)
+  {
+    if (top && y < top && y + rows > 0)
+    {
+      const int keep = std::max(0, y);
+      std::memcpy(src + keep * pitch, base + keep * pitch, size_t(top - keep) * pitch * sizeof(*src));
+      top = keep;
+    }
+    if (bottom && y < height && y + rows > height - bottom)
+    {
+      const int start = height - bottom;
+      const int keep = std::max(0, height - (y + rows));
+      std::memcpy(src + start * pitch, base + (spare + start) * pitch, size_t(bottom - keep) * pitch * sizeof(*src));
+      bottom = keep;
+    }
+  }
+
+  void park(uint32_t* base, uint32_t* src, int pitch, int height, int spare, ptrdiff_t next, const gfx::Rect& active,
+            gfx::Region& stationary)
+  {
+    // Grow a few rows per frame. A second scrolling viewport or a
+    // status bar can touch the same rows again on every drag event.
+    constexpr int growth = 8;
+    const int first = std::min({top + growth, active.y, int(std::min(src - base, next) / pitch)});
+    const int last = std::min(
+        {bottom + growth, height - active.y2(), spare - int((std::max(src - base, next) + pitch - 1) / pitch)});
+    if (top > first || bottom > last)
+      restore(base, src, pitch, height, spare, first, height - first - last);
+    if (first > top)
+      std::memcpy(base + top * pitch, src + top * pitch, size_t(first - top) * pitch * sizeof(*src));
+    if (last > bottom)
+    {
+      const int start = height - last;
+      std::memcpy(base + (spare + start) * pitch, src + start * pitch, size_t(last - bottom) * pitch * sizeof(*src));
+    }
+    top = first;
+    bottom = last;
+    stationary &= gfx::Region(gfx::Rect(0, top, pitch, height - top - bottom));
+  }
+};
+
 // Keep the screen origin inside its reserved rows. On a long drag, pay
 // for one full copy at the boundary instead of moving the viewport on
 // every subsequent input. Recenter before copying stationary spans.
 inline uint32_t* shiftScreenPixels(uint32_t* base, uint32_t* src, int pitch, int height, int spareRows, ptrdiff_t delta,
-                                   const gfx::Region& stationary)
+                                   gfx::Region& stationary, StationaryRows* rows = nullptr, gfx::Rect active = {})
 {
   const ptrdiff_t limit = ptrdiff_t(spareRows) * pitch;
   const ptrdiff_t middle = limit / 2;
@@ -61,10 +111,14 @@ inline uint32_t* shiftScreenPixels(uint32_t* base, uint32_t* src, int pitch, int
   const ptrdiff_t offset = src - base - delta;
   if (offset < 0 || offset > limit)
   {
+    if (rows)
+      rows->restore(base, src, pitch, height, spareRows, 0, height);
     std::memmove(base + middle, src, size_t(pitch) * height * sizeof(*src));
     src = base + middle;
   }
   auto* dst = src - delta;
+  if (rows)
+    rows->park(base, src, pitch, height, spareRows, dst - base, active, stationary);
   copyStationaryPixels(src, dst, pitch, stationary);
   return dst;
 }
