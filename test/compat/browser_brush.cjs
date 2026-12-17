@@ -136,6 +136,61 @@ async function checkHoverJump(page, canvas, origin) {
   assert.ok(!uploads.some(r=>covers(r,from) && covers(r,to)), 'distant footprints uploaded separately');
 }
 
+async function checkFineTouch(canvas, origin) {
+  await canvas.evaluate(async (canvas, origin) => {
+    const x = origin.x+20, y = origin.y+20;
+    const ctx = canvas.getContext('2d');
+    const finger = (type, dx, id=1) => new PointerEvent(type, {
+      pointerType:'touch',pointerId:id,clientX:x+dx,clientY:y,
+      bubbles:true,cancelable:true,buttons:type==='pointerup' ? 0 : 1
+    });
+    const send = (...args) => canvas.dispatchEvent(finger(...args));
+    const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+    const white = dx => ctx.getImageData(x+dx,y,1,1).data.every(v => v===255);
+    const expect = async (dx, value) => {
+      for (let n=0; n<50 && white(dx)!==value; n++) await wait(10);
+      if (white(dx)!==value) throw Error('Unexpected touch pixel at '+dx+', expected white='+value);
+    };
+    // A quick tap with jitter paints only its origin.
+    send('pointerdown',0);
+    send('pointermove',1);
+    send('pointerup',1);
+    await expect(0,true);
+    await expect(1,false);
+    // A second finger turns the gesture into undo, even after a hold.
+    send('pointerdown',8);
+    send('pointerdown',18,2);
+    await wait(100);
+    send('pointermove',9);
+    send('pointerup',9);
+    send('pointerup',18,2);
+    await expect(0,false);
+    await expect(8,false);
+    // Waiting after an early wobble must not reinterpret it as a drag.
+    send('pointerdown',12);
+    send('pointermove',13);
+    await wait(100);
+    send('pointermove',14);
+    send('pointerup',14);
+    await expect(12,true);
+    await expect(14,false);
+    // A nearby second tap must release the brush. The next stroke
+    // must leave the intervening pixels untouched.
+    send('pointerdown',17);
+    send('pointerup',17);
+    await expect(17,true);
+    // A held single finger must show a one-pixel drag before lift.
+    // Dispatch both samples together to simulate a busy browser.
+    const down = finger('pointerdown',24);
+    await wait(100);
+    canvas.dispatchEvent(down);
+    send('pointermove',25);
+    await expect(25,true);
+    await expect(24,true);
+    send('pointerup',25);
+  },origin);
+}
+
 async function checkBrush(browser, kind, touchCanvas = false) {
   const page = await browser.newPage({viewport:{width:800,height:650}});
   try {
@@ -157,6 +212,7 @@ async function checkBrush(browser, kind, touchCanvas = false) {
       if (!origin) await page.waitForTimeout(150);
     }
     assert.ok(origin,'fixture opened');
+    if (touchCanvas) await checkFineTouch(canvas,origin);
     const points = Array.from({length:90}, (_,i) => ({
       x:origin.x+14+i, y:origin.y+64+Math.round(Math.sin(i/4)*18)
     }));
@@ -205,6 +261,9 @@ async function checkBrush(browser, kind, touchCanvas = false) {
     }).length;
     assert.equal(count,points.length,kind+' saved curve');
     if (touchCanvas) {
+      const pixel = x => Array.from(sprite.data.subarray(4*(20*sprite.width+x),4*(20*sprite.width+x+1)));
+      for (const x of [0,1,8,9,13,14,15,16,18,19,20,21,22,23]) assert.deepEqual(pixel(x+20),red,"unexpected ink at "+x);
+      for (const x of [12,17,24,25]) assert.deepEqual(pixel(x+20),[255,255,255,255]);
       assert.ok(await canvas.evaluate(c => !!c.getContext('2d')));
       const checkCurve = async () => {
         const screen = PNG.sync.read(await canvas.screenshot());

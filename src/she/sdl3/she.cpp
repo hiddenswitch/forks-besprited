@@ -364,7 +364,7 @@ EM_JS(void, setup_touch_and_typing, (), {
   canvas.style.touchAction = 'none'; // the page must not scroll or zoom under the fingers
 
   const mouse = Module.cwrap('onPointerEvent', null, [ 'number', 'number' ]);
-  const touch = Module.cwrap('onTouchPointer', null, [ 'number', 'number', 'number', 'number', 'number', 'number' ]);
+  const touch = Module.cwrap('onTouchPointer', null, Array(7).fill('number'));
   const types = {pointerdown : 0, pointermove : 1, pointerup : 2, pointercancel : 3};
   const listener = event =>
   {
@@ -403,7 +403,7 @@ EM_JS(void, setup_touch_and_typing, (), {
     const sy = (canvas.height || 1) / (r.height || 1);
     for (const sample of (moves?.length ? moves : [event]))
       touch(types[event.type], event.pointerId, event.pointerType == 'pen' ? 1 : 0, (sample.clientX - r.left) * sx,
-            (sample.clientY - r.top) * sy, sample.pressure);
+            (sample.clientY - r.top) * sy, sample.pressure, sample.timeStamp);
     // Touch and pen stop here, before the window's input pump. Wake the
     // worker once after queuing every coalesced point of this event.
     Module._pumpDirectInput();
@@ -566,6 +566,8 @@ enum
 constexpr double kTapMs = 300;
 constexpr double kTapPx = 12;
 constexpr double kFingerDragPx = 3;
+constexpr double kFingerHoldMs = 75;
+constexpr double kHeldDragPx = 1;
 constexpr double kDoubleTapMs = 300;
 
 struct Finger
@@ -581,6 +583,7 @@ struct Gesture
   double t0, x0, y0, lx, ly;
   int max = 1;
   bool moved = false, drawing = false, drew = false, done = false;
+  bool steady = true;
   std::vector<Finger> initialMoves;
   enum
   {
@@ -658,16 +661,17 @@ void leaveSoon()
 
 void click(double x, double y)
 {
-  post(she::Event::MouseMove, x, y);
-  post(she::Event::MouseDown, x, y, she::PointerType::Mouse, 1, she::Event::LeftButton);
-  post(she::Event::MouseUp, x, y, she::PointerType::Mouse, 0, she::Event::LeftButton);
   double now = emscripten_get_now();
   const double tapDist = 2 * kTapPx * backingPerCss();
-  if (now - lastTap < kDoubleTapMs && std::hypot(x - lastTapX, y - lastTapY) < tapDist)
-  {
-    post(she::Event::MouseDoubleClick, x, y, she::PointerType::Mouse, 0, she::Event::LeftButton);
+  const bool twice = now - lastTap < kDoubleTapMs && std::hypot(x - lastTapX, y - lastTapY) < tapDist;
+  // As with SDL mouse input, double-click replaces the second down.
+  // The UI treats it as a press and needs a matching release.
+  post(she::Event::MouseMove, x, y);
+  post(twice ? she::Event::MouseDoubleClick : she::Event::MouseDown, x, y, she::PointerType::Mouse, 1,
+       she::Event::LeftButton);
+  post(she::Event::MouseUp, x, y, she::PointerType::Mouse, 0, she::Event::LeftButton);
+  if (twice)
     lastTap = -1e9;
-  }
   else
   {
     lastTap = now;
@@ -678,6 +682,7 @@ void click(double x, double y)
 
 void startDrawing()
 {
+  lastTap = -1e9;
   g->drawing = g->drew = true;
   post(she::Event::MouseMove, g->x0, g->y0);
   post(she::Event::MouseDown, g->x0, g->y0, she::PointerType::Mouse, 1, she::Event::LeftButton);
@@ -694,14 +699,14 @@ void stopDrawing()
   post(she::Event::MouseUp, g->lx, g->ly, she::PointerType::Mouse, 0, she::Event::LeftButton);
 }
 
-void endGesture(bool lifted)
+void endGesture(bool lifted, double now)
 {
   if (!g)
     return;
   stopDrawing();
   if (lifted && !g->moved && !g->drew)
   {
-    bool quick = emscripten_get_now() - g->t0 < kTapMs;
+    bool quick = now - g->t0 < kTapMs;
     if (g->max == 1 && (quick || !stylusSeen))
       click(g->x0, g->y0);
     else if (quick && g->max == 2)
@@ -728,7 +733,7 @@ void onPen(int type, double x, double y, float pressure)
   stylusSeen = true;
   if (type == kPointerDown)
   {
-    endGesture(false);
+    endGesture(false, 0);
     fingers.clear();
     penDown = true;
   }
@@ -757,12 +762,12 @@ void onPen(int type, double x, double y, float pressure)
   }
 }
 
-void onFinger(int type, int id, double x, double y)
+// Use the sample clock. A busy browser can deliver a long press and
+// its first move in the same turn.
+void onFinger(int type, int id, double x, double y, double now)
 {
-  double now = emscripten_get_now();
   const double dpr = backingPerCss();
   const double tapPx = kTapPx * dpr;
-  const double dragPx = kFingerDragPx * dpr;
 
   if (type == kPointerDown)
   {
@@ -778,6 +783,7 @@ void onFinger(int type, int id, double x, double y)
     }
     else if (!g->done)
     {
+      lastTap = -1e9;
       g->max = std::max<int>(g->max, fingers.size());
       stopDrawing();
       if (fingers.size() == 2)
@@ -804,7 +810,8 @@ void onFinger(int type, int id, double x, double y)
     {
       g->lx = x;
       g->ly = y;
-      if (std::hypot(x - g->x0, y - g->y0) > tapPx)
+      const double distance = std::hypot(x - g->x0, y - g->y0);
+      if (distance > tapPx)
         g->moved = true;
       if (g->drawing)
         post(she::Event::MouseMove, x, y, she::PointerType::Mouse, 1);
@@ -812,7 +819,12 @@ void onFinger(int type, int id, double x, double y)
       {
         if (g->initialMoves.empty() || x != g->initialMoves.back().x || y != g->initialMoves.back().y)
           g->initialMoves.push_back({x, y});
-        if (std::hypot(x - g->x0, y - g->y0) >= dragPx)
+        // A deliberate press can begin a fine stroke or pan on the
+        // first CSS pixel. Keep the wider dead zone for tap jitter.
+        const bool held = now - g->t0 >= kFingerHoldMs;
+        if (!held && distance >= kHeldDragPx * dpr)
+          g->steady = false;
+        if (distance >= (held && g->steady ? kHeldDragPx : kFingerDragPx) * dpr)
           startDrawing();
       }
     }
@@ -873,7 +885,7 @@ void onFinger(int type, int id, double x, double y)
   if (type == kPointerCancel)
     g->moved = true;
   if (fingers.empty())
-    endGesture(true);
+    endGesture(true, now);
   else if (fingers.size() < 2 && g->max >= 2)
     g->done = true;
 }
@@ -915,14 +927,14 @@ she::KeyScancode scancodeFromKeyCode(int keyCode)
 
 extern "C"
 {
-  void onTouchPointer(int type, int id, int isPen, double x, double y, float pressure)
+  void onTouchPointer(int type, int id, int isPen, double x, double y, float pressure, double sampleMs)
   {
     ++pointerEvents;
     touchPointer.store(!isPen, std::memory_order_relaxed);
     if (isPen)
       onPen(type, x, y, pressure);
     else
-      onFinger(type, id, x, y);
+      onFinger(type, id, x, y, std::isfinite(sampleMs) ? sampleMs : emscripten_get_now());
   }
 
   void onTypedText(const char* text)
