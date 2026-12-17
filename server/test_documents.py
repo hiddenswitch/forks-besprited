@@ -1,9 +1,11 @@
 """Integration test. Supply a native worker and a private indexed Board copy."""
 
 import asyncio
+import os
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -142,7 +144,84 @@ async def check(worker, source):
                 await reopened.close()
             doc.reader.proc.kill()
             await doc.reader.proc.wait()
-            assert (await doc.query("a", ["export"], request, authorized))["saved"] == 5
+            # Revocation during file sync must prevent publication.
+            original = target.read_bytes()
+            stage = doc.stage_export
+            revoked = threading.Event()
+
+            def revoke_after_write(output, tmp):
+                result = stage(output, tmp)
+                revoked.set()
+                return result
+
+            async def still_allowed():
+                return not revoked.is_set()
+
+            with patch.object(doc, "stage_export", revoke_after_write):
+                await denied(
+                    doc.query("a", ["export"], request, still_allowed), "Access revoked"
+                )
+            assert doc.saved == 4 and target.read_bytes() == original
+            assert subscriber.empty()
+
+            # Preserve a competing write between the hash and rename.
+            check_source = doc.check_source
+            checks = 0
+
+            def change_after_hash():
+                nonlocal checks
+                stamp = check_source()
+                checks += 1
+                if checks == 2:
+                    target.write_bytes(b"competing edit")
+                return stamp
+
+            with patch.object(doc, "check_source", change_after_hash):
+                await denied(
+                    doc.query("a", ["export"], request, authorized),
+                    "External edit detected",
+                )
+            assert target.read_bytes() == b"competing edit"
+            assert doc.saved == 4 and subscriber.empty()
+            target.write_bytes(original)
+
+            # Both file and directory sync must leave the event loop free.
+            # Cancellation after rename cannot release the reader early.
+            loop = asyncio.get_running_loop()
+            sync = os.fsync
+            gates = [(asyncio.Event(), threading.Event()) for _ in range(2)]
+            phases = iter(gates)
+
+            def pause_sync(fd):
+                started, proceed = next(phases)
+                loop.call_soon_threadsafe(started.set)
+                assert proceed.wait(5), "Save stalled the event loop"
+                sync(fd)
+
+            with patch("os.fsync", pause_sync):
+                save = asyncio.create_task(
+                    doc.query("a", ["export"], request, authorized)
+                )
+                try:
+                    for i, (started, proceed) in enumerate(gates):
+                        await asyncio.wait_for(started.wait(), 3)
+                        assert doc.saved == 4 and subscriber.empty()
+                        if i == 1:
+                            save.cancel()
+                            await asyncio.sleep(0)
+                            assert doc.read_lock.locked() and not save.done()
+                        assert await doc.rpc("ping") is not None
+                        proceed.set()
+                finally:
+                    for _, proceed in gates:
+                        proceed.set()
+                try:
+                    await save
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    raise AssertionError("Cancelled save returned success")
+            assert doc.saved == 5 and not doc.read_lock.locked()
             assert subscriber.get_nowait() == {"type": "exported", "saved": 5}
             await doc.close()
             target.write_bytes(b"external change")

@@ -260,22 +260,24 @@ class Document(NativeWorker):
         self.reader = NativeWorker(worker, state / "reader", self.initial)
         self.read_lock = asyncio.Lock()
 
-    def recover_export(self):
-        current = digest(self.path.read_bytes())
+    def recover_export(self, current=None):
+        if current is None:
+            current = digest(self.path.read_bytes())
         row = self.db.execute(
             "SELECT revision FROM exports WHERE hash=? ORDER BY revision DESC LIMIT 1",
             (current,),
         ).fetchone()
         if not row:
             raise ValueError("File edited outside service. Reconcile before exporting")
-        self.saved = row[0]
-        self.disk_hash = current
-        self.exported_at = self.path.stat().st_mtime
+        exported_at = self.path.stat().st_mtime
         with self.db:
             self.db.execute("UPDATE exports SET pending=0 WHERE hash=?", (current,))
             self.db.execute(
-                "DELETE FROM exports WHERE pending=1 OR revision<?", (self.saved,)
+                "DELETE FROM exports WHERE pending=1 OR revision<?", (row[0],)
             )
+        self.saved = row[0]
+        self.disk_hash = current
+        self.exported_at = exported_at
 
     def pixel_key(self, frame, layer, x, y):
         target = self.layer_ids[layer]
@@ -441,7 +443,23 @@ class Document(NativeWorker):
                 }
             self.record(event)
 
-    def publish(self, revision, output):
+    def source_stamp(self):
+        info = self.path.lstat()
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def check_source(self):
+        stamp = self.source_stamp()
+        if self.path.is_symlink() or digest(self.path.read_bytes()) != self.disk_hash:
+            raise ValueError("External edit detected")
+        return stamp
+
+    def stage_export(self, output, tmp):
         data = output.read_bytes()
         if (
             len(data) < 128
@@ -449,31 +467,47 @@ class Document(NativeWorker):
             or int.from_bytes(data[:4], "little") != len(data)
         ):
             raise ValueError("Invalid checkpoint")
-        new_hash = digest(data)
+        tmp.write(data)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), self.path.stat().st_mode & 0o777)
+        os.fsync(tmp.fileno())
+        return digest(data)
+
+    def sync_export(self):
+        fd = os.open(self.path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return digest(self.path.read_bytes())
+
+    async def publish(self, revision, output, authorized):
+        # File I/O can stall independently of the native serializer. Keep
+        # SQLite and publication of the new revision on the event loop.
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
-                tmp.write(data)
-                tmp.flush()
-                os.fchmod(tmp.fileno(), self.path.stat().st_mode & 0o777)
-                os.fsync(tmp.fileno())
-            if (
-                self.path.is_symlink()
-                or digest(self.path.read_bytes()) != self.disk_hash
-            ):
-                raise ValueError("External edit detected")
+                new_hash = await asyncio.to_thread(self.stage_export, output, tmp)
+            stamp = await asyncio.to_thread(self.check_source)
+            if authorized and not await authorized():
+                raise ValueError("Access revoked")
             with self.db:
                 self.db.execute(
                     "INSERT INTO exports(revision,hash,pending) VALUES (?,?,1)",
                     (revision, new_hash),
                 )
+            # Recheck after yielding for the digest and syncing the intent.
+            if self.source_stamp() != stamp:
+                raise ValueError("External edit detected")
             os.replace(tmp.name, self.path)
-            fd = os.open(self.path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            self.recover_export()
+            published = await asyncio.to_thread(self.sync_export)
+            if published != new_hash:
+                raise ValueError("External edit detected")
+            self.recover_export(published)
+            # New edits may already have committed beyond this checkpoint.
+            self.broadcast(
+                {"type": "exported", "saved": self.saved}, self.export_watchers
+            )
         finally:
             if tmp is not None:
                 Path(tmp.name).unlink(missing_ok=True)
@@ -622,21 +656,19 @@ class Document(NativeWorker):
                 worker.last_render = (key, encoded) if len(encoded) <= 8 << 20 else None
             return {"revision": rev, "png": encoded}
         if action == "save":
-            if (
-                self.path.is_symlink()
-                or digest(self.path.read_bytes()) != self.disk_hash
-            ):
-                raise ValueError("External edit detected")
+            await asyncio.to_thread(self.check_source)
             if rev != self.saved:
                 await worker.rpc("save")
-                if authorized and not await authorized():
-                    raise ValueError("Access revoked")
-                self.publish(rev, worker.output)
-                # An export can finish after newer edits have committed.
-                # Publish only the durable file revision, never a new edit.
-                self.broadcast(
-                    {"type": "exported", "saved": self.saved}, self.export_watchers
+                # Don't release the reader or reuse its output while an
+                # outstanding thread still owns the checkpoint.
+                publication = asyncio.create_task(
+                    self.publish(rev, worker.output, authorized)
                 )
+                try:
+                    await asyncio.shield(publication)
+                except asyncio.CancelledError:
+                    await publication
+                    raise
             return {"revision": rev, "saved": self.saved}
 
     async def query(self, user, rights, r, authorized):
