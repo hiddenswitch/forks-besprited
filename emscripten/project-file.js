@@ -1,6 +1,8 @@
 // Loaded as Emscripten --pre-js. File permissions and revision commits belong to the host.
 if (typeof window !== 'undefined' && window.parent !== window) {
   let connection;
+  let shared = false;
+  Module.documentIntent = json => connection.postMessage({type:'document-intent', intent:JSON.parse(json)});
   const file = '/tmp/project.aseprite';
   const pending = new Map();
   let serial = 0;
@@ -78,10 +80,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         '  dv.setUint32(8 + dataBytes.length, crc32(t, dataBytes), false);',
         '  return out;',
         '}',
+        'let scanlines;',
         'async function encodePngCpu(srcBytes, width, height) {',
         '  const rowBytes = width * 4;',
         '  const stride = rowBytes + 1;',
-        '  const raw = new Uint8Array(stride * height);',
+        // The bridge waits for the PNG before allowing another operation.
+        '  if (scanlines?.length !== stride * height) scanlines = new Uint8Array(stride * height);',
+        '  const raw = scanlines;',
         '  for (let y = 0; y < height; y++) {',
         '    const dstOff = y * stride;',
         '    raw[dstOff] = 0;',
@@ -111,6 +116,12 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         'self.onmessage = async ({ data }) => {',
         '  const { seq, width, height, buffer, sharedBuffer, byteOffset } = data;',
         '  try {',
+        '    if (data.checkpointSize) {',
+        '      const bytes = new Uint8Array(data.checkpointSize);',
+        '      bytes.set(new Uint8Array(sharedBuffer, byteOffset, data.checkpointSize));',
+        '      self.postMessage({ seq, bytes: bytes.buffer }, [bytes.buffer]);',
+        '      return;',
+        '    }',
         '    const src = sharedBuffer ? new Uint8Array(sharedBuffer, byteOffset, width * height * 4) : new Uint8Array(buffer);',
         '    let pngBytes;',
         '    if (typeof CompressionStream !== "undefined") {',
@@ -126,7 +137,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         '      const blob = await canvas.convertToBlob({ type: "image/png" });',
         '      pngBytes = await blob.arrayBuffer();',
         '    }',
-        '    self.postMessage({ seq, pngBytes }, [pngBytes]);',
+        '    self.postMessage({ seq, bytes: pngBytes }, [pngBytes]);',
         '  } catch (err) {',
         '    self.postMessage({ seq, error: err && err.message ? err.message : String(err) });',
         '  }',
@@ -139,7 +150,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (!cb) return;
         pngWorkerCallbacks.delete(data.seq);
         if (data.error) cb.reject(new Error(data.error));
-        else cb.resolve(data.pngBytes);
+        else cb.resolve(data.bytes);
       };
       pngWorker.onerror = (err) => {
         for (const [, cb] of pngWorkerCallbacks) {
@@ -154,11 +165,72 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     return pngWorker;
   }
 
+  function runBufferTask(worker, request, transfer = []) {
+    const seq = ++pngWorkerSeq;
+    return new Promise((resolve, reject) => {
+      pngWorkerCallbacks.set(seq, { resolve, reject });
+      try {
+        worker.postMessage({ seq, ...request }, transfer);
+      } catch (error) {
+        pngWorkerCallbacks.delete(seq);
+        reject(error);
+      }
+    });
+  }
+
   const dispatch = path => {
     Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
+  // Let the worker finish a pan before starting a large paint or replica update.
+  // The flip notification can arrive while WASM holds a lock. Only post a task.
+  // The timer also releases the edit if the pointer stops moving.
+  let lastPan = -Infinity;
+  let pendingCommit;
+  window.addEventListener('pointermove', event => {
+    if (event.buttons !== 4) return;
+    lastPan = performance.now();
+  }, {passive: true});
+  Module._postPendingEdit = () => pendingCommit?.();
+
+  function queueEdit(body) {
+    const bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(body);
+    const size = bytes.length;
+    const ptr = Module._reserveWorkshopEdit(size);
+    if (!ptr) throw new Error('Invalid edit size');
+    liveHeapU8().set(bytes, ptr);
+
+    if (size < 16384 || performance.now() - lastPan > 16) {
+      dispatch('/tmp/workshop-paint');
+      return;
+    }
+    const channel = new MessageChannel();
+    const apply = () => {
+      if (pendingCommit !== post) return;
+      pendingCommit = undefined;
+      clearTimeout(timer);
+      channel.port1.close();
+      channel.port2.close();
+      try { dispatch('/tmp/workshop-paint'); }
+      catch (error) { Module.workshopFailed(error.message); }
+    };
+    const post = () => channel.port2.postMessage(0);
+    channel.port1.onmessage = apply;
+    const timer = setTimeout(apply, 12);
+    pendingCommit = post;
+  }
+
+  let paintDeadline = 0;
   Module.workshopFailed = message => {
+    // A tool loop owns the shared scratch buffers until pointer release.
+    // Retry only a pre-transaction refusal, never a failed save or a timeout.
+    if (message === 'Document busy' && operation && performance.now() < paintDeadline) {
+      const id = operation;
+      setTimeout(() => {
+        if (operation === id) dispatch('/tmp/workshop-paint');
+      }, 16);
+      return;
+    }
     Module._recordBespritedEvent?.('bridge-failed', { id: operation, message });
     Module._workshopAsyncSave = false;
     Module._pendingWorkshopSave = undefined;
@@ -172,6 +244,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     catch { pendingData = undefined; }
   };
   Module.workshopResult = jsonStr => {
+    if (shared) Module._scheduleImmediatePresent?.();
     if (!operation) return;
     const id = operation;
     operation = undefined;
@@ -233,16 +306,9 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         }
         let bytes;
         if (worker) {
-          const seq = ++pngWorkerSeq;
-          const curBuf = liveHeapU8().buffer;
-          bytes = await new Promise((resolve, reject) => {
-            pngWorkerCallbacks.set(seq, { resolve, reject });
-            if (canShareDirectly) {
-              worker.postMessage({ seq, width: w, height: h, sharedBuffer: curBuf, byteOffset: ptr });
-            } else {
-              worker.postMessage({ seq, width: w, height: h, buffer: fallbackPixels.buffer }, [fallbackPixels.buffer]);
-            }
-          });
+          bytes = canShareDirectly
+            ? await runBufferTask(worker, { width: w, height: h, sharedBuffer: liveHeapU8().buffer, byteOffset: ptr })
+            : await runBufferTask(worker, { width: w, height: h, buffer: fallbackPixels.buffer }, [fallbackPixels.buffer]);
         } else {
           if (!captureCanvas || captureCanvas.width !== w || captureCanvas.height !== h) {
             captureCanvas = typeof OffscreenCanvas !== 'undefined'
@@ -267,20 +333,57 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     encodeAndSend();
   };
 
-  function encodePaintBatch(batch, integer) {
+  function paintColor(point, fallback, integer) {
+    const {rgba, paletteIndex} = point;
+    if (paletteIndex !== undefined) {
+      if (rgba !== undefined || !integer(paletteIndex,0,255)) throw new Error('Invalid or ambiguous paletteIndex');
+      return [paletteIndex,1];
+    }
+    if (rgba === undefined) return fallback;
+    if (!Array.isArray(rgba) || rgba.length !== 4 ||
+        !integer(rgba[0],0,255) || !integer(rgba[1],0,255) ||
+        !integer(rgba[2],0,255) || !integer(rgba[3],0,255))
+      throw new Error('Invalid RGBA pixel');
+    return [(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0,0];
+  }
+
+  function encodePaintBatch(batch, integer, fallback) {
     const layer = batch.layer ?? -1;
     if (!integer(layer, -1, 65535)) throw new Error('Invalid frame or layer');
     const layerPath = batch.layerPath === undefined ? '' : String(batch.layerPath);
     if (layerPath.length > 1024 || /[\r\n]/.test(layerPath)) throw new Error('Invalid layerPath');
     const points = batch.pixels;
     if (!Array.isArray(points) || !points.length || points.length > 16384) throw new Error('Invalid pixel batch');
-    const lines = points.map(({x,y,rgba}) => {
-      if (!integer(x,0,65535) || !integer(y,0,65535) || !Array.isArray(rgba) || rgba.length !== 4 ||
-          !rgba.every(n => integer(n,0,255))) throw new Error('Invalid RGBA pixel');
-      return [x,y,(rgba[0] | rgba[1]<<8 | rgba[2]<<16 | rgba[3]<<24) >>> 0].join(' ');
-    });
+    const shared = paintColor(batch, fallback, integer);
+    const lines = new Array(points.length);
+    for (let i = 0; i < points.length; ++i) {
+      const point = points[i];
+      const pair = Array.isArray(point);
+      const x = pair ? point[0] : point.x;
+      const y = pair ? point[1] : point.y;
+      const color = paintColor(point, shared, integer);
+      if (!integer(x,0,65535) || !integer(y,0,65535) || !color || (pair && point.length !== 2))
+        throw new Error('Invalid pixel');
+      lines[i] = x + ' ' + y + ' ' + color[0] + ' ' + color[1];
+    }
     return { header: layer + ' ' + lines.length, layerPath, lines };
   }
+
+  // Opening a file pumps nested UI events before the document is active.
+  // Hold the initial layer query until the open command has returned.
+  let openingShared = false;
+  let waitingForLayers = false;
+  Module.sharedProjectOpened = success => {
+    if (!openingShared) return;
+    openingShared = false;
+    const waiting = waitingForLayers;
+    waitingForLayers = false;
+    if (!success) {
+      const message = 'Could not open the shared project.';
+      if (waiting) Module.workshopFailed(message);
+      connection.postMessage({ type: 'open-failed', message });
+    } else if (waiting) dispatch('/tmp/workshop-layers');
+  };
 
   function handleHostMessage({ data }) {
     if (!data || typeof data !== 'object') return;
@@ -288,27 +391,58 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       try { copyOnly = needsConvertedCopy(data.bytes); }
       catch (error) { connection.postMessage({type: 'open-failed', message: error.message}); return; }
       if (copyOnly) connection.postMessage({type: 'conversion-required'});
+      if (data.shared) {
+        openingShared = true;
+        shared = true;
+        Module._enableSharedDocument();
+      }
       FS.writeFile(file, new Uint8Array(data.bytes));
       opened = true;
       dispatch(file);
+    } else if (data.type === 'stroke-rejected' && shared && opened) {
+      dispatch('besprited:stroke-rejected');
     } else if (data.type === 'editor-operation' && ready && opened && !operation && typeof data.id === 'string') {
       operation = data.id;
+      paintDeadline = ['paint','structure'].includes(data.action) ? performance.now() + 2000 : 0;
       Module._pendingWorkshopSave = undefined;
       Module._workshopAsyncSave = (
-        data.action === 'paint' ||
+        data.action === 'paint' || data.action === 'structure' ||
         data.action === 'undo' ||
         data.action === 'redo' ||
         data.action === 'save' ||
         data.action === 'set-layer-visibility'
       );
       try {
-        if (data.action === 'capture') dispatch('/tmp/workshop-capture');
-        else if (data.action === 'list-layers') dispatch('/tmp/workshop-layers');
+        const selectionOnly = data.action === 'set-layer-visibility' && data.select === true &&
+          !data.save && data.visible === undefined && data.editable === undefined && data.collapsed === undefined;
+        if (shared && !selectionOnly && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))
+          throw new Error('Use the document service for shared edits');
+        if (shared && data.action === 'apply-commit') {
+          queueEdit(data.body);
+        } else if (data.action === 'structure') {
+          const allowed = ['add-layer','add-group','rename-layer','delete-layer','move-layer','insert-frame','delete-frame','move-frame'];
+          if (!allowed.includes(data.kind) || /[\x00-\x1f]/.test(data.name ?? '')) throw Error('Invalid structure command');
+          const args = [data.index ?? -1, data.parent ?? -1, data.after ?? -1];
+          if (!args.every(n => Number.isInteger(n) && n >= -1 && n <= 65535)) throw Error('Invalid index');
+          queueEdit(['S1',1,data.kind,...args,-1,-1,-1,data.name ?? ''].join(' '));
+        } else if (data.action === 'capture') dispatch('/tmp/workshop-capture');
+        else if (data.action === 'list-layers') {
+          if (openingShared) waitingForLayers = true;
+          else dispatch('/tmp/workshop-layers');
+        }
         else if (data.action === 'inspect-document') {
           const queryJson = JSON.stringify(data.query ?? {});
           if (queryJson.length > 2 * 1024 * 1024) throw new Error('Inspect query payload too large');
           FS.writeFile('/tmp/workshop-inspect', queryJson);
           dispatch('/tmp/workshop-inspect');
+        } else if (data.action === 'paint' && data.paintV4 !== undefined) {
+          // Only standalone hosts may send pre-encoded paints. Restrict the
+          // shared command file to V4 so this cannot dispatch structure or
+          // bypass palette checks with the native replay format.
+          if (typeof data.paintV4 !== 'string' || !data.paintV4.startsWith('V4 ') ||
+              data.paintV4.length > 2 * 1024 * 1024)
+            throw Error('Invalid V4 paint');
+          queueEdit(data.paintV4);
         } else if (data.action === 'paint') {
           const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
           const frame = data.frame ?? -1;
@@ -317,16 +451,16 @@ if (typeof window !== 'undefined' && window.parent !== window) {
             ? data.batches
             : [{ layer: data.layer, layerPath: data.layerPath, pixels: data.pixels }];
           if (rawBatches.length > 64) throw new Error('Too many paint batches');
-          const outLines = ['V2 ' + frame + ' ' + rawBatches.length];
+          const fallback = paintColor(data, undefined, integer);
+          const outLines = ['V4 ' + frame + ' ' + rawBatches.length];
           let totalPixels = 0;
           for (const b of rawBatches) {
-            const enc = encodePaintBatch(b, integer);
+            const enc = encodePaintBatch(b, integer, fallback);
             totalPixels += enc.lines.length;
             if (totalPixels > 32768) throw new Error('Total pixels in transaction exceeds 32768');
-            outLines.push(enc.header, enc.layerPath, ...enc.lines);
+            outLines.push(enc.header, enc.layerPath, enc.lines.join('\n'));
           }
-          FS.writeFile('/tmp/workshop-paint', outLines.join('\n'));
-          dispatch('/tmp/workshop-paint');
+          queueEdit(outLines.join('\n'));
         } else if (data.action === 'set-layer-visibility') {
           const integer = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
           const layer = data.layer ?? -1;
@@ -377,13 +511,13 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     connection.onmessage = handleHostMessage;
     if (ready) {
       publishWatchdogSharedMemory();
-      connection.postMessage({ type: 'ready' });
+      connection.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true, paintV4: true });
     }
   });
   Module.projectFileReady = () => {
     ready = true;
     publishWatchdogSharedMemory();
-    connection?.postMessage({ type: 'ready' });
+    connection?.postMessage({ type: 'ready', documentProtocol: 1, binaryCommits: true, paintV4: true });
   };
   function sendSaveBufferToHost(bytes) {
     const id = ++serial;
@@ -399,11 +533,41 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       catch { finish(false); }
     });
   }
-  Module.persistProjectBytes = (ptr, byteLength) => {
+  Module.persistCheckpoint = async slot => {
+    // The renderer keeps pumping input while a background pthread compresses.
+    let saved = false;
+    try {
+      for (;;) {
+        const heap = new Int32Array(liveHeapU8().buffer);
+        const size = Atomics.load(heap, slot >>> 2);
+        if (size < 0) return false;
+        if (size > 0) {
+          saved = await Module.persistProjectBytes(Atomics.load(heap, (slot >>> 2) + 1) >>> 0, size);
+          return saved;
+        }
+        await new Promise(resolve => setTimeout(resolve, 2));
+      }
+    } finally {
+      Atomics.store(new Int32Array(liveHeapU8().buffer), (slot >>> 2) + 2, 0);
+      if (!saved) dispatch('/tmp/workshop-save-failed');
+    }
+  };
+  Module.persistProjectBytes = async (ptr, byteLength) => {
     try {
       if (!connection || !opened || !ptr || byteLength < 128) return Promise.resolve(false);
+      const heap = liveHeapU8();
+      // The checkpoint remains pinned until the host replies. Copy large
+      // documents to transferable storage without blocking pointer events.
+      const worker = byteLength >= 262144 && typeof SharedArrayBuffer !== 'undefined' &&
+        heap.buffer instanceof SharedArrayBuffer && getPngWorker();
+      if (worker) {
+        const buffer = await runBufferTask(worker, {
+          checkpointSize: byteLength, sharedBuffer: heap.buffer, byteOffset: ptr,
+        });
+        return sendSaveBufferToHost(buffer);
+      }
       const bytes = new Uint8Array(byteLength);
-      bytes.set(liveHeapU8().subarray(ptr, ptr + byteLength));
+      bytes.set(heap.subarray(ptr, ptr + byteLength));
       return sendSaveBufferToHost(bytes.buffer);
     } catch {
       return Promise.resolve(false);

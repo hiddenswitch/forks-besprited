@@ -20,6 +20,8 @@
 #include "app/console.h"
 #include "app/context_access.h"
 #include "app/document_access.h"
+#include "app/document_peer.h"
+#include "app/ui/editor/scrolling_state.h"
 #include "app/modules/editors.h"
 #include "app/modules/palettes.h"
 #include "app/pref/preferences.h"
@@ -364,7 +366,27 @@ void DocumentView::onGeneralUpdate(doc::DocumentEvent& ev)
 void DocumentView::onSpritePixelsModified(doc::DocumentEvent& ev)
 {
   if (m_editor->isVisible() && m_editor->frame() == ev.frame())
-    m_editor->drawSpriteClipped(ev.region(), true);
+  {
+    // Thousands of isolated pixels would each create a separate graphics
+    // context and invalidation. Coalesce only the redraw, never the edit.
+    const auto& region = ev.region();
+    gfx::Region combined;
+    if (region.size() > 64)
+      combined = region.bounds();
+    const auto& redraw = combined.isEmpty() ? region : combined;
+    m_editor->drawSpriteClipped(redraw, true);
+#ifdef __EMSCRIPTEN__
+    // A pan has no brush preview to repair. The clipped draw above
+    // already painted the new pixels before the next scroll.
+    if (sharedProject && !dynamic_cast<ScrollingState*>(m_editor->getState().get()))
+      for (auto rect : redraw)
+      {
+        auto bounds = m_editor->editorToScreen(rect);
+        bounds.inflate(1, 1);
+        m_editor->invalidateRect(bounds);
+      }
+#endif
+  }
 }
 
 void DocumentView::onLayerMergedDown(doc::DocumentEvent& ev)
@@ -374,6 +396,10 @@ void DocumentView::onLayerMergedDown(doc::DocumentEvent& ev)
 
 void DocumentView::onAddLayer(doc::DocumentEvent& ev)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedProject && m_editor->layer())
+    return;
+#endif
   if (current_editor == m_editor)
   {
     ASSERT(ev.layer() != nullptr);
@@ -387,7 +413,7 @@ void DocumentView::onBeforeRemoveLayer(doc::DocumentEvent& ev)
   Layer* layer = ev.layer();
 
   // If the layer that was removed is the selected one
-  if (layer == m_editor->layer())
+  if (layer == m_editor->layer() || (m_editor->layer() && m_editor->layer()->hasAncestor(layer)))
   {
     LayerFolder* parent = layer->parent();
     Layer* layer_select = nullptr;
@@ -407,6 +433,14 @@ void DocumentView::onBeforeRemoveLayer(doc::DocumentEvent& ev)
 
 void DocumentView::onAddFrame(doc::DocumentEvent& ev)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedProject)
+  {
+    if (m_editor->frame() >= ev.frame())
+      m_editor->setFrame(m_editor->frame() + 1);
+    return;
+  }
+#endif
   if (current_editor == m_editor)
     m_editor->setFrame(ev.frame());
   else if (m_editor->frame() > ev.frame())

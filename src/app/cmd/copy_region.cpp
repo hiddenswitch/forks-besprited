@@ -22,15 +22,11 @@ CopyRegion::CopyRegion(Image* dst, const Image* src, const gfx::Region& region, 
   , m_size(0)
   , m_alreadyCopied(alreadyCopied)
 {
-  // Create region to save/swap later
-  for (const auto& rc : region)
-  {
-    gfx::Clip clip(rc.x + dstPos.x, rc.y + dstPos.y, rc.x, rc.y, rc.w, rc.h);
-    if (!clip.clip(dst->width(), dst->height(), src->width(), src->height()))
-      continue;
-
-    m_region.createUnion(m_region, gfx::Region(clip.dstBounds()));
-  }
+  // Clip the entire region in source and destination coordinates without
+  // rebuilding it one rectangle at a time for sparse edits.
+  m_region.createIntersection(region, gfx::Region(src->bounds()));
+  m_region.offset(dstPos);
+  m_region &= gfx::Region(dst->bounds());
 
   // Save region pixels
   for (const auto& rc : m_region)

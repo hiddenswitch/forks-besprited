@@ -627,6 +627,62 @@ void Render::disableOnionskin()
   m_onionskin.type(OnionskinType::NONE);
 }
 
+std::uint64_t Render::cachedFrameKey(const Sprite* sprite, frame_t frame) const
+{
+  if (!m_flatCacheEnabled || !m_flatCacheImage)
+    return 0;
+  bool origin = true;
+  int visible = 0;
+  const auto key = compute_flat_scene_key(sprite, frame, m_flatCacheEpoch, origin, visible);
+  return key == m_flatCacheKey ? key : 0;
+}
+
+// Only a known pixel-only transaction may reuse the previous composite.
+// An intervening change to any layer, cel, palette or frame forces a rebuild.
+void Render::notePixelEdit(const Sprite* sprite, frame_t frame, std::uint64_t before, const gfx::Rect& bounds,
+                           const Layer* layer, const std::vector<gfx::Point>& points)
+{
+  if (!before || before != m_flatCacheKey || bounds.isEmpty() || !sprite->bounds().contains(bounds))
+    return;
+  bool origin = true;
+  int visible = 0;
+  m_patchKey = compute_flat_scene_key(sprite, frame, m_flatCacheEpoch, origin, visible);
+  m_patchBounds = bounds;
+
+  // An opaque overwrite at the top of a normal stack is the final
+  // composite. Preserve the gaps in a sparse edit without blending
+  // every underlying layer into its entire bounding rectangle.
+  if (!layer || points.empty() || layer->parent() != sprite->folder() || layer->getNext() || !layer->isImage() ||
+      !layer->isVisibleHierarchy() || layer->isBackground() ||
+      (sprite->pixelFormat() != IMAGE_RGB && sprite->pixelFormat() != IMAGE_INDEXED))
+    return;
+  const auto* top = static_cast<const LayerImage*>(layer);
+  const auto cel = layer->cel(frame);
+  if (top->opacity() != 255 || top->blendMode() != BlendMode::NORMAL || !cel || cel->opacity() != 255 ||
+      !cel->bounds().contains(bounds))
+    return;
+  const auto* image = cel->image();
+  const auto* palette = sprite->pixelFormat() == IMAGE_INDEXED ? sprite->palette(frame) : nullptr;
+  const auto colorAt = [&](const gfx::Point& p) -> color_t
+  {
+    const auto value = image->getPixel(p.x - cel->x(), p.y - cel->y());
+    if (value == image->maskColor())
+      return 0;
+    return palette ? palette->getEntry(value) : value;
+  };
+  for (const auto& p : points)
+  {
+    if (!bounds.contains(p))
+      return;
+    if (rgba_geta(colorAt(p)) != 255)
+      return;
+  }
+  for (const auto& p : points)
+    m_flatCacheImage->putPixel(p.x, p.y, colorAt(p));
+  m_flatCacheKey = m_patchKey;
+  m_patchKey = 0;
+}
+
 void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame)
 {
   renderSprite(dstImage, sprite, frame, gfx::Clip(sprite->bounds()), Zoom(1, 1));
@@ -1038,24 +1094,31 @@ void Render::renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame, 
           CompositeImageFunc comp1x = get_image_composition(IMAGE_RGB, m_sprite->pixelFormat(), Zoom(1, 1));
           if (comp1x)
           {
-            if (!m_flatCacheBuffer)
-              m_flatCacheBuffer.reset(new doc::ImageBuffer());
-            m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
-            const gfx::Clip fullClip(m_sprite->bounds());
+            const bool repair = m_flatCacheImage && m_patchKey && m_patchKey == sceneKey &&
+                                m_flatCacheImage->width() == sprW && m_flatCacheImage->height() == sprH;
+            const auto bounds = repair ? m_patchBounds : m_sprite->bounds();
+            m_patchKey = 0;
+            if (!repair)
+            {
+              if (!m_flatCacheBuffer)
+                m_flatCacheBuffer.reset(new doc::ImageBuffer());
+              m_flatCacheImage.reset(Image::create(IMAGE_RGB, sprW, sprH, m_flatCacheBuffer));
+            }
+            const gfx::Clip clip(bounds.x, bounds.y, bounds);
             const color_t initBg = (bgLayer && bgLayer->isVisible() &&
                                     (m_bgType == BgType::TRANSPARENT || rgba_geta(bg_color) == 255))
                                        ? bg_color
                                        : 0;
-            fill_rect(m_flatCacheImage.get(), m_flatCacheImage->bounds(), initBg);
+            fill_rect(m_flatCacheImage.get(), bounds, initBg);
             const ExtraType savedExtraType = m_extraType;
             const Cel* savedExtraCel = m_extraCel;
             m_extraType = ExtraType::NONE;
             m_extraCel = nullptr;
             m_globalOpacity = 255;
-            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, true, false,
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), clip, frame, Zoom(1, 1), comp1x, true, false,
                         BlendMode::UNSPECIFIED);
             m_globalOpacity = 255;
-            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), fullClip, frame, Zoom(1, 1), comp1x, false, true,
+            renderLayer(m_sprite->folder(), m_flatCacheImage.get(), clip, frame, Zoom(1, 1), comp1x, false, true,
                         BlendMode::UNSPECIFIED);
             m_extraType = savedExtraType;
             m_extraCel = savedExtraCel;

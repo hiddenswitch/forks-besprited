@@ -9,6 +9,7 @@
 #include "config.h"
 #endif
 
+#include "app/document_peer.h"
 #include "app/transaction.h"
 
 #include "app/cmd_transaction.h"
@@ -23,7 +24,8 @@ namespace app
 using namespace doc;
 
 Transaction::Transaction(Context* ctx, const std::string& label, Modification modification)
-  : m_ctx(ctx)
+  : m_modifying(modification == ModifyDocument)
+  , m_ctx(ctx)
   , m_cmds(nullptr)
 {
   m_undo = m_ctx->activeDocument()->undoHistory();
@@ -56,9 +58,35 @@ void Transaction::commit()
 {
   ASSERT(m_cmds);
 
+#ifdef __EMSCRIPTEN__
+  if (sharedProject && m_modifying)
+  {
+    rollback();
+    sendDocumentIntent(R"({"action":"unsupported"})");
+    return;
+  }
+#endif
   m_cmds->commit();
   m_undo->add(m_cmds);
   m_cmds = nullptr;
+}
+
+void Transaction::commitReplica()
+{
+  ASSERT(m_cmds && m_modifying);
+  m_cmds->commit();
+  --(*m_undo->savedCounter());
+  delete m_cmds;
+  m_cmds = nullptr;
+}
+
+CmdTransaction* Transaction::takeReplicaCommands()
+{
+  ASSERT(m_cmds && !m_modifying);
+  m_cmds->commit();
+  auto* result = m_cmds;
+  m_cmds = nullptr;
+  return result;
 }
 
 void Transaction::rollback()

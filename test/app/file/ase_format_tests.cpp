@@ -11,6 +11,7 @@
 #include "app/document.h"
 #include "app/file/file.h"
 #include "doc/doc.h"
+#include "doc/frame_tag_io.h"
 #include "doc/image_traits.h"
 #include "she/system.h"
 #include "zlib.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -348,8 +350,10 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   auto* g1 = new doc::LayerFolder(sprite);
   g1->setName("G1");
   g1->setCollapsed(true);
-  g1->setRawAseOpacity(0); // Riviera pattern: op=0 when header flag 0x2 is unset
-  g1->userData().setText("group-note");
+  g1->setRawAseOpacity(0); // op=0 when header flag 0x2 is unset
+  doc::UserData note;
+  note.setText("group-note");
+  g1->setUserData(note);
   doc::Layer::Uuid expectedUuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
   g1->setUuid(expectedUuid);
   addImageLayer(sprite, g1, "A", doc::rgba(20, 20, 20, 255));
@@ -377,7 +381,7 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   ASSERT_EQ(3, loadedRoot->getLayersCount());
   EXPECT_EQ(doc::LayerIndex(7), loadedSpr->countLayers());
   EXPECT_FALSE(loadedSpr->hasGroupOpacityFlag());
-  EXPECT_TRUE(loadedSpr->hasLayerUuidFlag());
+  EXPECT_NE(0, loadedSpr->aseHeaderFlags() & 4);
 
   std::vector<doc::Layer*> rootChildren(loadedRoot->getLayerBegin(), loadedRoot->getLayerEnd());
   ASSERT_TRUE(rootChildren[0]->isImage());
@@ -391,8 +395,8 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   EXPECT_EQ(255, loadedG1->opacity());
   EXPECT_EQ(0, loadedG1->rawAseOpacity());
   EXPECT_EQ("group-note", loadedG1->userData().text());
-  EXPECT_TRUE(loadedG1->hasUuid());
-  EXPECT_EQ(expectedUuid, loadedG1->uuid());
+  ASSERT_TRUE(loadedG1->uuid().has_value());
+  EXPECT_EQ(expectedUuid, *loadedG1->uuid());
 
   std::vector<doc::Layer*> g1Children(loadedG1->getLayerBegin(), loadedG1->getLayerEnd());
   ASSERT_EQ(3u, g1Children.size());
@@ -762,6 +766,91 @@ TEST(AseFormat, FrameTagsRoundTripWithNames)
   delete loaded;
 }
 
+TEST(AseFormat, TagMetadataFollowsFileOrderInStrictMode)
+{
+  std::unique_ptr<she::System> sys(she::create_system());
+  app::Context ctx;
+  const TempFile tmp("ase_tag_user_data_test.ase");
+  auto* document = ctx.documents().add(2, 2, doc::ColorMode::RGB);
+  document->setFilename(tmp.path);
+  auto* sprite = document->sprite();
+  sprite->setTotalFrames(2);
+  auto* first = new doc::FrameTag(0, 0);
+  auto* second = new doc::FrameTag(1, 1);
+  first->setName("one");
+  second->setName("two");
+  second->setRepeat(5);
+  const std::vector<uint8_t> meta{7, 0, 0, 0, 3, 0, 'a', 'b', 'c', 10, 20, 30, 255, 8, 0, 0, 0, 0, 0, 0, 0};
+  second->setAseUserData(meta);
+  sprite->frameTags().add(first);
+  sprite->frameTags().add(second);
+  ASSERT_EQ(0, save_document(&ctx, document));
+  document->close();
+  delete document;
+
+  // Reverse the chronological order in the file, keeping each tag
+  // name and the following user data slots in their original positions.
+  auto bytes = readWholeFile(tmp.path);
+  const auto tags = findChunk(bytes, 0x2018);
+  ASSERT_NE(0u, tags);
+  // Six bytes of chunk header, ten bytes of tag header, then two
+  // 19-byte records each followed by a three-byte name.
+  ASSERT_EQ(16u + 2 * 22, getU32LE(bytes, tags));
+  ASSERT_LT(tags + 16 + 2 * 22, bytes.size());
+  putU16LE(bytes, tags + 16, 1);
+  putU16LE(bytes, tags + 18, 1);
+  putU16LE(bytes, tags + 16 + 22, 0);
+  putU16LE(bytes, tags + 18 + 22, 0);
+  writeWholeFile(tmp.path, bytes);
+  std::unique_ptr<FileOp> op(FileOp::createLoadDocumentOperation(&ctx, tmp.path, FILE_LOAD_SEQUENCE_NONE));
+  ASSERT_TRUE(op);
+  op->rejectLossyImport = true;
+  op->operate();
+  op->done();
+  ASSERT_FALSE(op->hasError()) << op->error();
+  auto* loaded = op->document();
+  ASSERT_TRUE(loaded);
+  const auto& list = loaded->sprite()->frameTags();
+  ASSERT_EQ(2u, list.size());
+  auto* tagged = list.getByName("two");
+  ASSERT_TRUE(tagged);
+  EXPECT_EQ(tagged, *list.begin());
+  EXPECT_EQ(5, tagged->repeat());
+  EXPECT_EQ(doc::rgba(10, 20, 30, 255), tagged->color());
+  EXPECT_EQ(meta, tagged->aseUserData());
+  ASSERT_TRUE(list.getByName("one"));
+  EXPECT_EQ(std::vector<uint8_t>(4, 0), list.getByName("one")->aseUserData());
+  loaded->setFilename(tmp.path);
+  ASSERT_EQ(0, save_document(&ctx, loaded));
+  loaded->close();
+  delete loaded;
+  auto* reopened = load_document(&ctx, tmp.path);
+  ASSERT_TRUE(reopened);
+  ASSERT_TRUE(reopened->sprite()->frameTags().getByName("two"));
+  EXPECT_EQ(meta, reopened->sprite()->frameTags().getByName("two")->aseUserData());
+  reopened->close();
+  delete reopened;
+}
+
+TEST(AseFormat, TagMetadataSurvivesUndoSerializationAndColorEdits)
+{
+  doc::FrameTag tag(0, 1);
+  tag.setRepeat(3);
+  tag.setAseUserData({1, 0, 0, 0, 2, 0, 'i', 'd'});
+  tag.setColor(doc::rgba(2, 3, 4, 50));
+  std::stringstream stream;
+  doc::write_frame_tag(stream, &tag);
+  std::unique_ptr<doc::FrameTag> restored(doc::read_frame_tag(stream, false));
+  EXPECT_EQ(3, restored->repeat());
+  EXPECT_EQ(tag.color(), restored->color());
+  EXPECT_EQ((std::vector<uint8_t>{3, 0, 0, 0, 2, 0, 'i', 'd', 2, 3, 4, 50}), restored->aseUserData());
+  doc::FrameTag copy(*restored);
+  EXPECT_EQ(tag.aseUserData(), copy.aseUserData());
+  EXPECT_THROW(copy.setAseUserData({1, 0, 0, 0, 7, 0}), std::exception);
+  EXPECT_THROW(copy.setAseUserData({2, 0, 0, 0, 1, 2, 3}), std::exception);
+  EXPECT_EQ(tag.aseUserData(), copy.aseUserData());
+}
+
 TEST(AseFormat, TruncatedFrameHeaderKeepsTheFramesBeforeIt)
 {
   std::unique_ptr<she::System> sys(she::create_system());
@@ -1045,6 +1134,97 @@ class AseValidPixels : public AsePixelPayload,
 {
 };
 } // namespace
+
+TEST_F(AsePixelPayload, KeepsUnchangedCompressedCelsAcrossLargeLayerStacks)
+{
+  ASSERT_NO_FATAL_FAILURE(makeFile());
+  // Use a different zlib level so a recompressed cel cannot pass unnoticed.
+  std::vector<uint8_t> pixels(16, 255);
+  uLongf size = compressBound(pixels.size());
+  std::vector<uint8_t> original(size);
+  ASSERT_EQ(Z_OK, compress2(original.data(), &size, pixels.data(), pixels.size(), Z_NO_COMPRESSION));
+  original.resize(size);
+  setPixels(original, true);
+  writeWholeFile(filename, bytes);
+  std::unique_ptr<app::Document> loaded(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, loaded);
+  auto* sprite = loaded->sprite();
+  for (int i = 1; i < 277; ++i)
+    addImageLayer(sprite, sprite->folder(), "Extra", doc::rgba(i % 256, 1, 2, 255));
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    ASSERT_EQ(0, save_document(&ctx, loaded.get()));
+    const auto saved = readWholeFile(filename);
+    const auto offset = findChunk(saved, 0x2005);
+    ASSERT_NE(0u, offset);
+    const auto end = offset + getU32LE(saved, offset);
+    ASSERT_LE(end, saved.size());
+    ASSERT_GE(end, offset + 26);
+    EXPECT_EQ(original, std::vector<uint8_t>(saved.begin() + offset + 26, saved.begin() + end));
+  }
+  loaded->close();
+}
+
+TEST_F(AsePixelPayload, ReusedImageIdAndVersionCannotReturnOldPixels)
+{
+  ASSERT_NO_FATAL_FAILURE(makeFile());
+  std::unique_ptr<app::Document> loaded(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, loaded);
+  auto cel = loaded->sprite()->folder()->getFirstLayer()->cel(0);
+  const auto old = cel->imageRef();
+  doc::ImageRef replacement(doc::Image::createCopy(old.get()));
+  const auto color = doc::rgba(10, 25, 100, 255);
+  doc::put_pixel(replacement.get(), 0, 0, color);
+  const auto id = old->id();
+  old->setId(doc::NullId);
+  replacement->setId(id);
+  replacement->setVersion(old->version());
+  cel->data()->setImage(replacement);
+  ASSERT_EQ(0, save_document(&ctx, loaded.get()));
+  loaded->close();
+  std::unique_ptr<app::Document> reopened(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, reopened);
+  EXPECT_EQ(color, doc::get_pixel(reopened->sprite()->folder()->getFirstLayer()->cel(0)->image(), 0, 0));
+  reopened->close();
+}
+
+TEST_F(AsePixelPayload, EvictedAndModifiedCelsReopenWithCurrentPixels)
+{
+  // Exceed the entry budget, then refresh a recently cached frame as well
+  // as the oldest frame before saving the animation again.
+  constexpr int frames = 2050;
+  std::unique_ptr<doc::Document> document(ctx.documents().add(1, 1, doc::ColorMode::RGB));
+  document->setFilename(filename);
+  auto* sprite = document->sprite();
+  sprite->setTotalFrames(frames);
+  auto* layer = static_cast<doc::LayerImage*>(sprite->folder()->getFirstLayer());
+  for (int i = 1; i < frames; ++i)
+  {
+    doc::ImageRef image(doc::Image::create(sprite->pixelFormat(), 1, 1));
+    image->clear(doc::rgba(i % 256, i / 256, 0, 255));
+    layer->addCel(std::make_shared<doc::Cel>(i, image));
+  }
+  ASSERT_EQ(0, save_document(&ctx, document.get()));
+  for (const int i : {frames - 1, 0})
+  {
+    auto* image = layer->cel(i)->image();
+    image->clear(doc::rgba(7, 8, 9, 255));
+    image->incrementVersion();
+  }
+  ASSERT_EQ(0, save_document(&ctx, document.get()));
+  document->close();
+  std::unique_ptr<app::Document> reopened(load_document(&ctx, filename));
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(frames, reopened->sprite()->totalFrames());
+  for (int i = 0; i < frames; ++i)
+  {
+    auto cel = reopened->sprite()->folder()->getFirstLayer()->cel(i);
+    ASSERT_NE(nullptr, cel);
+    const auto expected = (i == 0 || i == frames - 1) ? doc::rgba(7, 8, 9, 255) : doc::rgba(i % 256, i / 256, 0, 255);
+    EXPECT_EQ(expected, doc::get_pixel(cel->image(), 0, 0)) << i;
+  }
+  reopened->close();
+}
 
 TEST_P(AseValidPixels, LoadsExactPixelBytes)
 {

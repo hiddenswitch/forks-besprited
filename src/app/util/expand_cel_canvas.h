@@ -48,13 +48,28 @@ public:
     UseModifiedRegionAsUndoInfo = 2,
   };
 
-  ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& undo, Flags flags);
+  // A fixed, non-tiled edit can supply its complete footprint in sprite
+  // coordinates. Interactive tools leave it empty to allow free movement.
+  ExpandCelCanvas(Site site, Layer* layer, TiledMode tiledMode, Transaction& undo, Flags flags,
+                  const gfx::Rect& editBounds = gfx::Rect());
   ~ExpandCelCanvas();
 
   // Commit changes made in getDestCanvas() in the cel's image. Adds
   // information in the undo history so the user can undo the
   // modifications in the canvas.
   void commit();
+#ifdef __EMSCRIPTEN__
+  void submitPreview();
+  class CommittedView
+  {
+    ExpandCelCanvas* m_preview = nullptr;
+
+  public:
+    explicit CommittedView(const app::Document* doc);
+    ~CommittedView();
+  };
+#endif
+  static bool busy();
 
   // Restore the cel as its original state as when ExpandCelCanvas()
   // was created.

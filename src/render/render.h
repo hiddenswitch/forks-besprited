@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "doc/anidir.h"
 #include "doc/blend_mode.h"
@@ -17,6 +18,7 @@
 #include "doc/image_buffer.h"
 #include "doc/pixel_format.h"
 #include "gfx/point.h"
+#include "gfx/rect.h"
 #include "gfx/size.h"
 #include "render/extra_type.h"
 #include "render/onionskin_position.h"
@@ -124,6 +126,11 @@ public:
 
   void setFlatCacheEnabled(bool enabled) { m_flatCacheEnabled = enabled; }
   void invalidateFlatCache() { ++m_flatCacheEpoch; }
+  [[nodiscard]] std::uint64_t cachedFrameKey(const Sprite* sprite, frame_t frame) const;
+  // If supplied, points must include every write in a single-layer
+  // overwrite, in sprite coordinates. Leave empty for bounds changes.
+  void notePixelEdit(const Sprite* sprite, frame_t frame, std::uint64_t before, const gfx::Rect& bounds,
+                     const Layer* layer = nullptr, const std::vector<gfx::Point>& points = {});
 
   void renderSprite(Image* dstImage, const Sprite* sprite, frame_t frame);
 
@@ -184,6 +191,8 @@ private:
   bool m_flatCacheEnabled = false;
   std::uint64_t m_flatCacheEpoch = 1;
   std::uint64_t m_flatCacheKey = 0;
+  std::uint64_t m_patchKey = 0;
+  gfx::Rect m_patchBounds;
   doc::ImageBufferPtr m_flatCacheBuffer;
   std::unique_ptr<doc::Image> m_flatCacheImage;
 

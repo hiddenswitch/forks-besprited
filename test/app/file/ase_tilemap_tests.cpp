@@ -416,14 +416,18 @@ TEST_F(AseTilemap, KeepsGroupNesting)
 
   EXPECT_EQ("", loaded->error);
   ASSERT_NE(nullptr, loaded->document);
-  // The group is flattened after loading; the names show the nesting.
-  ASSERT_EQ(3, int(loaded->document->sprite()->countLayers()));
-  EXPECT_EQ("G-map", loaded->layer(0)->name());
-  EXPECT_EQ("G-inside", loaded->layer(1)->name());
-  EXPECT_EQ("outside", loaded->layer(2)->name());
+  ASSERT_EQ(4, int(loaded->document->sprite()->countLayers()));
+  ASSERT_TRUE(loaded->layer(2)->isFolder());
+  EXPECT_EQ("G", loaded->layer(2)->name());
+  EXPECT_EQ("map", loaded->layer(0)->name());
+  EXPECT_EQ("inside", loaded->layer(1)->name());
+  EXPECT_EQ("outside", loaded->layer(3)->name());
+  EXPECT_EQ(loaded->layer(2), loaded->layer(0)->parent());
+  EXPECT_EQ(loaded->layer(2), loaded->layer(1)->parent());
+  EXPECT_EQ(loaded->layer(2)->parent(), loaded->layer(3)->parent());
   EXPECT_EQ("12/34", loaded->draw(0));
   EXPECT_EQ("5", loaded->draw(1));
-  EXPECT_EQ("6", loaded->draw(2));
+  EXPECT_EQ("6", loaded->draw(3));
 }
 
 TEST_F(AseTilemap, ExternalTilesetGivesEmptyTilesAndAWarning)

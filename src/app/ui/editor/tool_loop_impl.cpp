@@ -20,6 +20,7 @@
 #include "app/context.h"
 #include "app/context_access.h"
 #include "app/document_undo.h"
+#include "app/document_peer.h"
 #include "app/modules/gui.h"
 #include "app/modules/palettes.h"
 #include "app/pref/preferences.h"
@@ -387,6 +388,15 @@ public:
         {
           ContextReader reader(m_context, 500);
           ContextWriter writer(reader, 500);
+#ifdef __EMSCRIPTEN__
+          if (sharedProject)
+          {
+            // Keep the last segment visible until the replica redraws the
+            // committed pixels or the host rejects the stroke.
+            m_expandCelCanvas->submitPreview();
+            return;
+          }
+#endif
           m_expandCelCanvas->commit();
         }
         catch (const LockedDocumentException& ex)
@@ -509,7 +519,12 @@ tools::ToolLoop* create_tool_loop(Editor* editor, Context* context)
     return nullptr;
   }
 
-  // Create the new tool loop
+  // Erase the hover patch before ExpandCelCanvas borrows the cel position.
+  // The current composite still matches the document at this point.
+  auto& preview = editor->brushPreview();
+  const bool restorePreview = preview.onScreen();
+  const auto previewPosition = preview.screenPosition();
+  preview.hide();
   try
   {
     return new ToolLoopImpl(editor, layer, context, current_tool, current_ink, editor->document(),
@@ -517,6 +532,8 @@ tools::ToolLoop* create_tool_loop(Editor* editor, Context* context)
   }
   catch (const std::exception& ex)
   {
+    if (restorePreview)
+      preview.show(previewPosition);
     Alert::show(PACKAGE "<<Error drawing ink:"
                         "<<%s"
                         "||&Close",

@@ -14,6 +14,7 @@
 #include "doc/object.h"
 
 #include <string>
+#include <vector>
 
 namespace doc
 {
@@ -33,6 +34,11 @@ public:
   color_t color() const { return m_color; }
   AniDir aniDir() const { return m_aniDir; }
 
+  uint16_t repeat() const { return m_repeat; }
+  void setRepeat(uint16_t repeat) { m_repeat = repeat; }
+  const std::vector<uint8_t>& aseUserData() const { return m_aseUserData; }
+  void setAseUserData(std::vector<uint8_t> bytes);
+
   void setFrameRange(frame_t from, frame_t to);
   void setName(const std::string& name);
   void setColor(color_t color);
@@ -46,6 +52,10 @@ public:
   color_t m_color;
   std::string m_name;
   AniDir m_aniDir;
+
+private:
+  uint16_t m_repeat = 0;
+  std::vector<uint8_t> m_aseUserData;
 
   // Disable operator=
   FrameTag& operator=(FrameTag&);

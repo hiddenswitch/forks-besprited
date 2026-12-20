@@ -135,13 +135,14 @@ void show_load_warnings(FileOp* fop)
   }
 }
 
-Document* load_document(Context* context, const char* filename)
+Document* load_document(Context* context, const char* filename, bool rejectLossyImport)
 {
   /* TODO add a option to configure what to do with the sequence */
   std::unique_ptr<FileOp> fop(FileOp::createLoadDocumentOperation(context, filename, FILE_LOAD_SEQUENCE_NONE));
   if (!fop)
     return nullptr;
 
+  fop->rejectLossyImport = rejectLossyImport;
   // Operate in this same thread
   fop->operate();
   fop->done();
@@ -155,6 +156,11 @@ Document* load_document(Context* context, const char* filename)
 
   auto document = fop->releaseDocument();
 
+  if (rejectLossyImport && (fop->hasError() || !fop->warnings().empty()))
+  {
+    delete document;
+    return nullptr;
+  }
   if (document && context)
     document->setContext(context);
 
