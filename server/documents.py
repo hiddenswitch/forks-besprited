@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import struct
@@ -918,9 +919,13 @@ def static_routes(config):
         ):
             raise ValueError("Invalid workshop origin")
         sockets.append(("wss://" if u.scheme == "https" else "ws://") + u.netloc)
+    if config.get("managedLocal"):
+        sockets.append("ws://127.0.0.1:*")
     if "bundle" in config:
         bundle = Path(config["bundle"])
         files["/"] = ("text/html", Path(__file__).with_name("workshop.html"))
+        if config.get("managedLocal"):
+            files["/local"] = files["/"]
         files["/bridge.js"] = ("text/javascript", Path(config["bridge"]))
         for ext, kind in (
             ("js", "text/javascript"),
@@ -931,6 +936,14 @@ def static_routes(config):
             files["/besprited." + ext] = (kind, bundle / ("besprited." + ext))
 
     async def process(path, headers):
+        if config.get("managedLocal"):
+            if headers.get("Host") != urlsplit(config["origins"][0]).netloc:
+                return HTTPStatus.FORBIDDEN, [], b""
+            if any(
+                not re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]{1,5}", origin)
+                for origin in headers.get_all("Origin")
+            ):
+                return HTTPStatus.FORBIDDEN, [], b""
         if headers.get("Upgrade", "").lower() == "websocket":
             return None
         if path not in files:
@@ -998,7 +1011,9 @@ class Access:
         return name, rights
 
 
-async def run(config, worker, state, port, config_path=None):
+async def run(
+    config, worker, state, port, config_path=None, *, listener=None, ready=None
+):
     access = Access(config, config_path)
     files = [Path(path).resolve() for path in config["documents"].values()]
     if len(files) != len(set(files)):
@@ -1195,16 +1210,27 @@ async def run(config, worker, state, port, config_path=None):
     try:
         async with serve(
             client,
-            "127.0.0.1",
-            port,
-            origins=[None, *config["origins"]],
+            **({"sock": listener} if listener else {"host": "127.0.0.1", "port": port}),
+            origins=None if config.get("managedLocal") else [None, *config["origins"]],
             max_size=2**21,
             max_queue=8,
             subprotocols=["besprited.v1"],
             compression=None,
             process_request=static_routes(config),
         ):
-            await asyncio.Future()
+            if ready is None:
+                await asyncio.Future()
+            else:
+                ready()
+                stamp = config_path.stat().st_ino
+                last = time.monotonic()
+                while time.monotonic() - last < config["idleSeconds"]:
+                    await asyncio.sleep(1)
+                    # A newly issued link needs time to load the editor and join.
+                    latest = config_path.stat().st_ino
+                    if latest != stamp or any(doc.clients for doc in docs.values()):
+                        stamp = latest
+                        last = time.monotonic()
     finally:
         for task in probes:
             task.cancel()

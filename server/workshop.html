@@ -28,6 +28,8 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
 <header hidden>
   <button data-doc="kitchen">Riviera Board.aseprite</button>
   <button data-doc="components">Italian-components.aseprite</button>
+  <button id="join" hidden>Join another file</button>
+  <button id="leave" hidden>Close tab</button>
   <button id="structure" disabled>Layers and frames</button>
   <button id="copy" hidden>Copy from other tab</button>
   <button id="save" disabled>Save to project</button>
@@ -84,6 +86,7 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
 <script src="bridge.js"></script>
 <script>
 const main=document.querySelector("main"),notice=document.querySelector("output"),alertBox=document.querySelector("aside");
+const local=location.pathname==="/local",endpoints=new Map();
 const tabs=[...document.querySelectorAll("[data-doc]")],sessions=new Map();
 const form=document.querySelector("form"),save=document.querySelector("#save");
 // Direct Menu links stay on the configured menu document. Access is
@@ -104,6 +107,8 @@ if(watchMenu||location.hash==="#edit=menu"){
 let token,active,viewOnly;
 // Same-page fragment navigation does not reload the host. Never keep an
 // interactive editor behind a viewer URL or reuse its sign-in as a viewer.
+const firstJoin=local?location.href:null;
+if(local)history.replaceState(null,"",location.pathname);
 const initialHash=location.hash;
 const route=hash=>["#watch=menu","#edit=menu"].includes(hash)?hash:"";
 const switchDialog=document.querySelector("#switch");
@@ -295,7 +300,7 @@ async function preview(name,frame,url){
     if(shown<revision)setTimeout(refresh,100);
   };
   const rpc=exports.openDocumentTransport({
-    url:String(url),document:name,token,
+    ...(endpoints.get(name)??{url:String(url),document:name,token}),
     onConnection:state=>{
       offline=state==="offline";
       showStatus();
@@ -371,7 +376,7 @@ async function select(tab){
     main.append(frame);
     const url=new URL("documents",location.href);
     url.protocol=location.protocol==="https:"?"wss:":"ws:";
-    const ready=viewOnly?preview(name,frame,url):loaded.then(()=>exports.connectSharedIframe(frame,{url:String(url),document:name,token,
+    const ready=viewOnly?preview(name,frame,url):loaded.then(()=>exports.connectSharedIframe(frame,{...(endpoints.get(name)??{url:String(url),document:name,token}),
       onProgress:progress=>{
         const tab=sessions.get(name);
         if(tab?.frame!==frame)return;
@@ -500,7 +505,7 @@ async function select(tab){
     frame.remove();
     sessions.delete(name);
     if(active===name)notice.textContent="Connection failed · select the tab to retry";
-    if(!sessions.size)form.hidden=false;
+    if(!local&&!sessions.size)form.hidden=false;
   }
 }
 for(const tab of tabs)tab.onclick=()=>select(tab);
@@ -512,5 +517,65 @@ form.onsubmit=e=>{
   document.querySelector("header").hidden=false;
   select(tabs[0]);
 };
+if(local){
+  const join=document.querySelector("#join"),leave=document.querySelector("#leave");
+  const header=document.querySelector("header");
+  form.hidden=true;
+  header.hidden=join.hidden=leave.hidden=false;
+  document.title="Besprited";
+  viewOnly=!window.crossOriginIsolated||typeof SharedArrayBuffer==="undefined";
+  if(viewOnly)structure.hidden=save.hidden=true;
+  for(const tab of tabs.splice(0))tab.remove();
+  function addTab(link,first=false){
+    let u;
+    try{u=new URL(link)}catch{notice.textContent="Invalid join URL";return}
+    const fields=new URLSearchParams(u.hash.slice(1));
+    const documentId=fields.get("document"),access=fields.get("token");
+    if(u.protocol!=="http:"||u.hostname!=="127.0.0.1"||!u.port||u.username||u.password||
+        u.pathname!=="/local"||(first&&u.origin!==location.origin)||
+        !/^[a-f0-9]{64}$/.test(documentId||"")||!/^[-_a-zA-Z0-9]{43}$/.test(access||"")){
+      notice.textContent="Use a local Besprited join URL";return;
+    }
+    const url="ws://"+u.host+"/documents",id=url+"#"+documentId;
+    let tab=tabs.find(t=>t.dataset.doc===id);
+    if(!tab){
+      tab=document.createElement("button");
+      tab.dataset.doc=id;
+      tab.textContent=(fields.get("name")||"Untitled")+" · "+u.port;
+      tab.title=u.origin+" · "+documentId;
+      tab.onclick=()=>select(tab);
+      tabs.push(tab);
+      header.insertBefore(tab,join);
+    }
+    endpoints.set(id,{url,document:documentId,token:access});
+    select(tab);
+  }
+  join.onclick=()=>{
+    const link=prompt("Paste the private join URL from besprited_open_browser");
+    if(link)addTab(link);
+  };
+  leave.onclick=()=>{
+    const entry=sessions.get(active),i=tabs.findIndex(t=>t.dataset.doc===active);
+    if(i<0)return;
+    if(entry&&!entry.opened){notice.textContent="Wait for connection before closing";return}
+    if(entry?.progress?.pending||entry?.offline){
+      if(!confirm("Some edits may still be pending. Close this tab?"))return;
+    }
+    entry?.session?.close();
+    entry?.frame.remove();
+    sessions.delete(active);
+    endpoints.delete(active);
+    tabs.splice(i,1)[0].remove();
+    active=undefined;
+    if(tabs.length)select(tabs[Math.min(i,tabs.length-1)]);
+    else{
+      revisions.hidden=copyButton.hidden=true;
+      structure.disabled=save.disabled=true;
+      save.onclick=null;
+      notice.textContent="Join a file to continue";
+    }
+  };
+  addTab(firstJoin,true);
+}
 </script>
 </html>
