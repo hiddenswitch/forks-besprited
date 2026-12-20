@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Riviera · Shared Workshop</title>
+<title>Besprited · Shared Workshop</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#202022;color:#fcebd4;font:14px system-ui;display:flex;flex-direction:column;height:100dvh}
 header,form{display:flex;align-items:center;gap:.7em;flex-wrap:wrap;padding:.6em}header{background:#302f36}
@@ -26,8 +26,8 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
   <button>Open shared workspace</button>
 </form>
 <header hidden>
-  <button data-doc="kitchen">Riviera Board.aseprite</button>
-  <button data-doc="components">Italian-components.aseprite</button>
+  <button data-doc="kitchen">Board.aseprite</button>
+  <button data-doc="components">Components.aseprite</button>
   <button id="join" hidden>Join another file</button>
   <button id="leave" hidden>Close tab</button>
   <button id="structure" disabled>Layers and frames</button>
@@ -95,7 +95,7 @@ const watchMenu=location.hash==="#watch=menu";
 if(watchMenu||location.hash==="#edit=menu"){
   for(const tab of tabs.splice(1))tab.remove();
   tabs[0].dataset.doc="menu";
-  tabs[0].textContent="Riviera Menu.aseprite";
+  tabs[0].textContent="Menu.aseprite";
   document.title=tabs[0].textContent+" · Shared Workshop";
   if(watchMenu){
     const box=form.querySelector("#viewOnly");

@@ -63,9 +63,9 @@ async def check(worker, board, components):
         state = root / "state"
         for key, source in [("kitchen", board), ("components", components)]:
             target = root / (
-                "Riviera Board.aseprite"
+                "Board.aseprite"
                 if key == "kitchen"
-                else "Italian-components.aseprite"
+                else "Components.aseprite"
             )
             shutil.copyfile(source, target)
             doc = Document(worker, target, journal(state, key).parent)

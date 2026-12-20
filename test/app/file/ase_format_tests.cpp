@@ -350,7 +350,7 @@ TEST(AseFormat, LayerGroupsRoundTripLosslesslyWithNestedCelsAndFlags)
   auto* g1 = new doc::LayerFolder(sprite);
   g1->setName("G1");
   g1->setCollapsed(true);
-  g1->setRawAseOpacity(0); // Riviera pattern: op=0 when header flag 0x2 is unset
+  g1->setRawAseOpacity(0); // op=0 when header flag 0x2 is unset
   doc::UserData note;
   note.setText("group-note");
   g1->setUserData(note);

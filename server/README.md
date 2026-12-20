@@ -21,8 +21,8 @@ Generate one token per identity. Keep the first value secret and use the second 
 ```json
 {
   "documents": {
-    "kitchen": "/private/Art/Workshop/Riviera Board.aseprite",
-    "components": "/private/Art/Concepts/Pizzeria/Italian-components.aseprite"
+    "kitchen": "/private/Board.aseprite",
+    "components": "/private/Components.aseprite"
   },
   "origins": ["http://127.0.0.1:18792"],
   "principals": {
@@ -45,9 +45,9 @@ Generate one token per identity. Keep the first value secret and use the second 
 
 Open http://127.0.0.1:18792/ in separate browser profiles. Enter each user's token. Each tab has its own document connection. Choose View only for a live first-frame composite. The same preview opens automatically if shared memory or cross-origin isolation is unavailable. Save to project exports the active document. The service listens on loopback. For a remote trial use an authenticated HTTPS ingress with WebSocket upgrade, preserve the isolation headers, add the exact HTTPS origin and use WSS. Tokens travel in the join message. The service accepts originless native clients with a token. Static assets are public to anyone reaching the port. To revoke a session, atomically replace the config with the affected principal removed or its rights changed. The service checks credentials before requests and sends and during idle periods. Use an optional numeric `expires` value in Unix seconds per principal. Connections renew after `sessionSeconds` (default 900). The default rate limit per connection is 120 requests per second. Restart for changes to document paths, origins or assets. Do not expose the pilot directly to the internet.
 
-### Watching the Riviera Menu
+### Watching the Menu
 
-For an isolated Menu trial use `"documents": {"menu": "/private/Riviera Menu.aseprite"}`. Give a viewer a separate principal with `"access": {"menu": ["read"]}` and give each artist or MCP agent a different principal with `"access": {"menu": ["read", "edit", "export"]}`. Keep those tokens out of URLs. Start the same service as above. The regular root page keeps the Board and Components tabs.
+For an isolated Menu trial use `"documents": {"menu": "/private/Menu.aseprite"}`. Give a viewer a separate principal with `"access": {"menu": ["read"]}` and give each artist or MCP agent a different principal with `"access": {"menu": ["read", "edit", "export"]}`. Keep those tokens out of URLs. Start the same service as above. The regular root page keeps the Board and Components tabs.
 
 - Open `http://127.0.0.1:18792/#watch=menu` and enter the viewer token. The page displays the frame-zero composite and revision, including incoming edits. It skips the editor iframe, WASM and asset bundle. The server enforces the read-only principal. The URL alone cannot restrict a token that has edit rights.
 - Open `http://127.0.0.1:18792/#edit=menu` with an artist token for the single Menu tab. Use the exact HTTPS origin and same fragment for an authenticated remote deployment.
@@ -133,13 +133,13 @@ Restore checks the manifest, replays the journal and publishes a new `recovered`
 Run the recovery test on two private input files. It simulates external replacement of one project file and loss of the other, takes online backups, reopens both exports and checks retry, undo, redo and rejection of corrupt backups.
 
 ```sh
-.venv/bin/python server/test_backup.py build-native/bin/besprited-document-server "/private/Art/Workshop/Riviera Board.aseprite" "/private/Art/Concepts/Pizzeria/Italian-components.aseprite"
+.venv/bin/python server/test_backup.py build-native/bin/besprited-document-server "/private/Board.aseprite" "/private/Components.aseprite"
 ```
 
 Set TMPDIR to a private writable scratch directory. Run the following for each project copy. The test creates a disposable copy, exercises two authors, forces replay and verifies an external modification blocks export and startup.
 
 ```sh
-.venv/bin/python -B server/test_documents.py build-native/bin/besprited-document-server "/private/Art/Workshop/Riviera Board.aseprite"
+.venv/bin/python -B server/test_documents.py build-native/bin/besprited-document-server "/private/Board.aseprite"
 ```
 
 Run `server/test_protocol.py` with the same arguments to exercise simultaneous authors, invalid origins, malformed messages, binary joins and replay. Repeat with `server/test_recovery.py` to inject worker death, a lost acknowledgment, publication failures and crashes around rename. Run `server/test_structure.py` with the worker path alone and ASEPRITE pointing to an Aseprite CLI with Lua. This generates a private linked-cel fixture.
