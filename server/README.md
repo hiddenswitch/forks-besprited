@@ -264,3 +264,21 @@ Reads leave the journal, author undo stacks, saved revision and live
 subscription alone. Treat history as sensitive document content. It can
 include edits that were later undone. The browser mounts a disposable
 native document for playback and applies recorded commands locally.
+
+### Atomic RGBA layer import
+
+An editor can send `action: "import-layer"` with its generation, operation
+ID, current base and matching expectedRevision. Include width, height and
+`zrgba` (base64 of a zlib stream of tightly packed straight RGBA8 rows).
+The service never receives a file path. Use `createLayer: true` with a
+layerName to append a root layer, or specify a zero-based layer or exact
+layerPath. Optional fields include zero-based frame, signed x and y,
+visible, opacity (0–255) and mode (replace or overlay). Replace sets the
+whole cel. Overlay blends onto existing pixels with native normal blending.
+
+The transaction runs in the worker and replays in WASM. Deploy the matching
+editor before issuing imports. No Lua permission is needed. Locked, linked,
+group and background targets are rejected. Indexed documents require exact
+palette matches after blending. The canvas, source and resulting cel are
+each limited to 4,194,304 pixels. Allow up to 24 MiB per inbound WebSocket
+message and enough room for history and render replies at the proxy.

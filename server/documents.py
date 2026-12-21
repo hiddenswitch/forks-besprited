@@ -711,15 +711,15 @@ class Document(NativeWorker):
                 if recovering:
                     raise ValueError("Only pixel conflicts can be recovered")
                 return self.structure(user, r, revision, target)
-            # Lua can replace a whole image, including linked cels. Its
+            # Lua and imports can replace whole images. Their
             # inverse is structural and has no per-pixel writer records.
             if any(
                 e["author"] != user
                 and "structure" in e
-                and self.history[e["source"] - 1]["action"] == "lua"
+                and self.history[e["source"] - 1]["action"] in ("lua", "import-layer")
                 for e in self.history[target["revision"] :]
             ):
-                raise ValueError("Conflict with another author's Lua transaction")
+                raise ValueError("Conflict with another author's image transaction")
             indices = {layer: i for i, layer in enumerate(self.layer_ids)}
             if target["frameId"] not in self.frame_ids or not set(
                 target["layerIds"].values()
@@ -911,6 +911,84 @@ class Document(NativeWorker):
         if require_int(r.get("minimumRevision", 0), 2**53 - 1) > rev:
             raise ValueError("Minimum revision unavailable")
 
+    async def import_layer(self, user, r, authorized):
+        rev = len(self.history)
+        if (
+            require_int(r["base"], 2**53 - 1) != rev
+            or require_int(r["expectedRevision"], 2**53 - 1) != rev
+        ):
+            raise ValueError("Stale import revision")
+        frame = require_int(r.get("frame", 0), self.meta["totalFrames"] - 1)
+        width, height = self.meta["width"], self.meta["height"]
+        w, h = require_int(r["width"], 65535), require_int(r["height"], 65535)
+        if not w or not h or max(w * h, width * height) > 4194304:
+            raise ValueError("Import and canvas must each be at most 4 Mi pixels")
+        x, y = r.get("x", 0), r.get("y", 0)
+        if any(type(v) is not int or not -32768 <= v <= 32767 for v in (x, y)):
+            raise ValueError("Invalid import position")
+        mode = r.get("mode", "replace")
+        create = r.get("createLayer", False)
+        if mode not in ("replace", "overlay") or type(create) is not bool:
+            raise ValueError("Invalid import mode")
+        if "visible" in r and type(r["visible"]) is not bool:
+            raise ValueError("Invalid layer visibility")
+        visible = int(r.get("visible", -1))
+        opacity = require_int(r["opacity"], 255) if "opacity" in r else -1
+        payload = r["zrgba"]
+        if not isinstance(payload, str) or not re.fullmatch(
+            r"[A-Za-z0-9+/]+={0,2}", payload
+        ):
+            raise ValueError("Expected a base64 compressed RGBA plane")
+        prefix = ""
+        count = self.meta["layerCount"]
+        if create:
+            if "layer" in r or "layerPath" in r:
+                raise ValueError("Choose a new or existing layer")
+            name = r["layerName"]
+            if (
+                not isinstance(name, str)
+                or not 1 <= len(name.encode()) <= 255
+                or any(ord(c) < 32 or ord(c) == 127 for c in name)
+            ):
+                raise ValueError("Invalid import layer name")
+            layer = count
+            prefix = f"L -1 {name.encode().hex()} "
+        else:
+            if ("layer" in r) == ("layerPath" in r) or "layerName" in r:
+                raise ValueError("Specify layer or layerPath for an existing layer")
+            if "layer" in r:
+                layer = require_int(r["layer"], count - 1)
+            else:
+                matches = [
+                    l["index"]
+                    for l in self.meta["layers"]
+                    if l["path"] == r["layerPath"]
+                ]
+                if len(matches) != 1:
+                    raise ValueError("Missing or ambiguous layer path")
+                layer = matches[0]
+            entry = next(l for l in self.meta["layers"] if l["index"] == layer)
+            name = entry["name"]
+            if (
+                entry["kind"] != "image"
+                or entry["background"]
+                or not entry["effectiveEditable"]
+            ):
+                raise ValueError("Choose an editable non-background image layer")
+        plan = f"{prefix}I {layer} {frame} {x} {y} {w} {h} {int(mode == 'overlay')} {visible} {opacity} {payload}"
+        before = await self.rpc(f"render-rgba {frame}")
+        if authorized and not await authorized():
+            raise ValueError("Access revoked")
+        return self.image_event(user, r, plan), {
+            "layer": layer,
+            "layerName": name,
+            "frame": frame,
+            "width": width,
+            "height": height,
+            "baseRevision": rev,
+            "before": base64.b64encode(before).decode(),
+        }
+
     async def script(self, user, r, rights, authorized):
         rev = len(self.history)
         if "script" not in rights:
@@ -996,10 +1074,14 @@ class Document(NativeWorker):
         }
         if not plan:
             return None, result
-        event = {
+        return self.image_event(user, r, plan), result
+
+    def image_event(self, user, r, plan):
+        rev = len(self.history)
+        return {
             "author": user,
             "op": r["id"],
-            "action": "lua",
+            "action": r["action"],
             "revision": rev + 1,
             "source": rev + 1,
             "structure": f"S1 {rev + 1} script -1 -1 -1 -1 -1 -1 {plan}",
@@ -1007,7 +1089,6 @@ class Document(NativeWorker):
             "beforeFrames": self.frame_ids.copy(),
             "pixels": [],
         }
-        return event, result
 
     async def request(self, user, rights, r, authorized=None):
         rev = len(self.history)
@@ -1105,7 +1186,9 @@ class Document(NativeWorker):
         if action == "discard":
             return await self.discard(user, r, key)
         result = {}
-        if action == "lua":
+        if action == "import-layer":
+            event, result = await self.import_layer(user, r, authorized)
+        elif action == "lua":
             event, result = await self.script(user, r, rights, authorized)
             if not event:
                 return dict(result, after=result["before"], revision=rev)
@@ -1113,7 +1196,7 @@ class Document(NativeWorker):
             event = self.prepare(user, r)
         try:
             event["before"] = await self.apply(event)
-            if action == "lua":
+            if action in ("lua", "import-layer"):
                 result["after"] = base64.b64encode(
                     await self.rpc(f"render-rgba {result['frame']}")
                 ).decode()
@@ -1463,7 +1546,7 @@ async def run(
             client,
             **({"sock": listener} if listener else {"host": "127.0.0.1", "port": port}),
             origins=None if config.get("managedLocal") else [None, *config["origins"]],
-            max_size=2**21,
+            max_size=24 << 20,  # One compressed 4 Mi-pixel RGBA plane in base64.
             max_queue=8,
             subprotocols=["besprited.v1"],
             compression=None,

@@ -578,7 +578,7 @@ static void emitWorkshopFrameAsync(bool waitPresent)
 static std::string workshopEdit;
 extern "C" EMSCRIPTEN_KEEPALIVE char* reserveWorkshopEdit(unsigned size)
 {
-  if (!size || size > 2 * 1024 * 1024)
+  if (!size || size > 24 * 1024 * 1024)
     return nullptr;
   workshopEdit.resize(size);
   return workshopEdit.data();

@@ -22,6 +22,9 @@
 #include "app/transaction.h"
 #include "app/util/expand_cel_canvas.h"
 #include "doc/blend_mode.h"
+#include "doc/blend_funcs.h"
+#include "base/base64.h"
+#include <zlib.h>
 #include "doc/cel.h"
 #include "doc/layer.h"
 #include "doc/palette.h"
@@ -463,6 +466,87 @@ static void applyScript(doc::Sprite* sprite, DocumentApi& api, Transaction& tx, 
         if (tag->color() != tint)
           tx.execute(new cmd::SetFrameTagColor(tag, tint));
       }
+    }
+    else if (op == "I")
+    {
+      // A single compressed, straight-alpha RGBA plane. The authority and
+      // WASM peers perform identical native blending, including indexed lookup.
+      auto* target = dynamic_cast<doc::LayerImage*>(layer());
+      if (!target || !target->isEditableHierarchy() || target->isBackground())
+        throw std::runtime_error("Import requires an editable non-background image layer");
+      const int f = frame();
+      auto cel = target->cel(f);
+      if (cel && cel->links())
+        throw std::runtime_error("Unlink the target cel before importing");
+      const int x = number(-32768, 32767), y = number(-32768, 32767);
+      const int w = number(1, 65535), h = number(1, 65535);
+      const bool overlay = number(0, 1);
+      const int visible = number(-1, 1), opacity = number(-1, 255);
+      gfx::Rect bounds(x, y, w, h);
+      if (overlay && cel)
+        bounds |= cel->bounds();
+      if (bounds.w > 65535 || bounds.h > 65535 || (budget -= int64_t(bounds.w) * bounds.h) < 0)
+        throw std::runtime_error("Import exceeds cel size limit");
+      std::string encoded;
+      if (!(stream >> encoded) || encoded.size() > (24u << 20))
+        throw std::runtime_error("Invalid import data");
+      base::buffer compressed;
+      base::decode_base64(encoded, compressed);
+      base::buffer pixels(size_t(w) * h * 4);
+      uLongf size = pixels.size();
+      if (compressed.empty() || uncompress(pixels.data(), &size, compressed.data(), compressed.size()) != Z_OK ||
+          size != pixels.size())
+        throw std::runtime_error("Invalid compressed RGBA plane");
+
+      const bool indexed = sprite->pixelFormat() == doc::IMAGE_INDEXED;
+      if (!indexed && sprite->pixelFormat() != doc::IMAGE_RGB)
+        throw std::runtime_error("Import requires an RGB or indexed sprite");
+      const auto mask = indexed ? doc::color_t(sprite->transparentColor()) : doc::color_t(0);
+      auto* palette = sprite->palette(f);
+      doc::ImageRef image(doc::Image::create(sprite->pixelFormat(), bounds.w, bounds.h));
+      image->setMaskColor(mask);
+      clear_image(image.get(), mask);
+      if (overlay && cel)
+        copy_image(image.get(), cel->image(), cel->x() - bounds.x, cel->y() - bounds.y);
+      for (int row = 0; row < h; ++row)
+        for (int col = 0; col < w; ++col)
+        {
+          const auto* p = pixels.data() + 4 * (row * w + col);
+          if (overlay && !p[3])
+            continue;
+          const int dx = x + col - bounds.x, dy = y + row - bounds.y;
+          auto color = doc::rgba(p[0], p[1], p[2], p[3]);
+          if (overlay && p[3] < 255)
+          {
+            auto old = get_pixel(image.get(), dx, dy);
+            if (indexed)
+            {
+              if (old != mask && old >= unsigned(palette->size()))
+                throw std::runtime_error("Existing pixel outside palette");
+              old = old == mask ? 0 : palette->getEntry(old);
+            }
+            color = doc::rgba_blender_normal(old, color, 255);
+          }
+          if (indexed)
+            color = resolvePaintColor(sprite, target, f, PaintPixel{dx, dy, color});
+          put_pixel(image.get(), dx, dy, color);
+        }
+      if (cel)
+      {
+        api.replaceImage(sprite, cel->imageRef(), image);
+        api.setCelPosition(sprite, cel, bounds.x, bounds.y);
+      }
+      else
+      {
+        auto created = std::make_shared<doc::Cel>(f, image);
+        created->setPosition(bounds.x, bounds.y);
+        api.addCel(target, created);
+      }
+      if (visible >= 0 && visible != target->isVisible())
+        tx.execute(
+            new cmd::SetLayerFlags(target, doc::LayerFlags(int(target->flags()) ^ int(doc::LayerFlags::Visible))));
+      if (opacity >= 0 && opacity != target->opacity())
+        tx.execute(new cmd::SetLayerOpacity(target, opacity));
     }
     else if (op == "C")
     {

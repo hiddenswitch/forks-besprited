@@ -14,6 +14,7 @@ _ACTIONS = frozenset(
         "layers",
         "receipt",
         "lua",
+        "import-layer",
         "paint",
         "structure",
         "discard",
