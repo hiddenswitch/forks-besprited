@@ -54,6 +54,7 @@
 #include "app/document_peer.h"
 #include "app/transaction.h"
 #include "app/ui/editor/drawing_state.h"
+#include "app/ui/preview_editor.h"
 #include "app/ui/timeline.h"
 #include "app/ui/workspace_tabs.h"
 #include "app/util/expand_cel_canvas.h"
@@ -561,6 +562,81 @@ extern "C" EMSCRIPTEN_KEEPALIVE char* reserveWorkshopEdit(unsigned size)
   return workshopEdit.data();
 }
 
+static std::string replicaFile(int slot)
+{
+  return slot ? "/workshop-" + std::to_string(slot) + "-tab.aseprite" : "/tmp/project.aseprite";
+}
+
+// Only the host can mount numbered in-memory checkpoints. A slot never
+// changes document identity, even when the native tab order changes.
+static void workspaceCommand(UIContext* ctx, const std::string& command)
+{
+  try
+  {
+    if (ExpandCelCanvas::busy())
+      throw std::runtime_error("Finish the active stroke first");
+    // Preserve the precise screen-space offset from the viewport center.
+    // An inactive view may have missed several host layout changes.
+    static std::unordered_map<int, gfx::Point> offsets;
+    auto offset = [](Editor* editor)
+    { return editor->editorToScreen(gfx::Point(0, 0)) - View::getView(editor)->viewportBounds().center(); };
+    if (auto* editor = ctx->activeEditor())
+      offsets[sharedSlot] = offset(editor);
+    if (command == "initial" || command == "minimal" || command == "full")
+    {
+      sharedViewer = command != "full";
+      App::instance()->mainWindow()->setMode(sharedViewer ? MainWindow::ViewerMode : MainWindow::NormalMode);
+    }
+    else if (command.starts_with("select:"))
+    {
+      const int slot = std::stoi(command.substr(7));
+      if (slot < 0 || slot >= 512)
+        throw std::runtime_error("Invalid document slot");
+      const auto name = replicaFile(slot);
+      app::Document* found = nullptr;
+      for (auto* doc : ctx->documents())
+        if (doc->filename() == name)
+          found = static_cast<app::Document*>(doc);
+      if (found)
+        ctx->setActiveDocument(found);
+      else
+      {
+        Params params;
+        params.set(param::kFilename, name.c_str());
+        auto* open = CommandsModule::instance()->getCommandByName(CommandId::OpenFile);
+        open->loadParams(params);
+        open->execute(ctx);
+      }
+      if (!ctx->activeDocument() || ctx->activeDocument()->filename() != name)
+        throw std::runtime_error("Could not activate workspace document");
+      sharedSlot = slot;
+    }
+    else
+      throw std::runtime_error("Unknown workspace command");
+    if (auto* editor = ctx->activeEditor())
+    {
+      App::instance()->mainWindow()->getPreviewEditor()->updateUsingEditor(editor);
+      auto* view = View::getView(editor);
+      if (sharedViewer)
+      {
+        editor->showMouseCursor(kScrollCursor);
+        view->hideScrollBars();
+      }
+      else if (Preferences::instance().editor.showScrollbars())
+        view->showScrollBars();
+      if (auto it = offsets.find(sharedSlot); it != offsets.end())
+        editor->setEditorScroll(view->viewScroll() + offset(editor) - it->second);
+    }
+    manager->invalidate();
+    if (command != "initial")
+      emitWorkshopResultAsync("{}");
+  }
+  catch (const std::exception& e)
+  {
+    emitWorkshopFailedAsync(e.what());
+  }
+}
+
 // Enter through the normal UI event queue so paints share the editor's undo history.
 static void handleWorkshopEdit(UIContext* ctx, bool capture)
 {
@@ -568,7 +644,7 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
   try
   {
     auto* document = ctx->activeDocument();
-    if (!document || document->filename() != "/tmp/project.aseprite")
+    if (!document || document->filename() != replicaFile(sharedSlot))
       throw std::runtime_error("Activate the project document in Besprited.");
     if (capture)
     {
@@ -582,7 +658,8 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     std::istringstream input(std::move(workshopEdit));
     if (input.peek() == 'S')
     {
-      static DocumentEngine replica(*ctx);
+      static std::unordered_map<int, DocumentEngine> replicas;
+      auto& replica = replicas.try_emplace(sharedSlot, *ctx).first->second;
       auto* editor = ctx->activeEditor();
       int frame = editor ? editor->frame() : -1;
       replica.structure(input, sharedProject, &frame);
@@ -670,7 +747,7 @@ static void handleWorkshopLayers(UIContext* ctx)
   try
   {
     auto* document = ctx->activeDocument();
-    if (!document || document->filename() != "/tmp/project.aseprite")
+    if (!document || document->filename() != replicaFile(sharedSlot))
       throw std::runtime_error("Activate the project document in Besprited.");
 
     std::string json;
@@ -698,7 +775,7 @@ static void handleWorkshopLayerProps(UIContext* ctx)
   try
   {
     auto* document = ctx->activeDocument();
-    if (!document || document->filename() != "/tmp/project.aseprite")
+    if (!document || document->filename() != replicaFile(sharedSlot))
       throw std::runtime_error("Activate the project document in Besprited.");
 
     std::ifstream input("/tmp/workshop-layer-props");
@@ -772,7 +849,7 @@ static void handleWorkshopCommand(UIContext* ctx)
   try
   {
     auto* document = ctx->activeDocument();
-    if (!document || document->filename() != "/tmp/project.aseprite")
+    if (!document || document->filename() != replicaFile(sharedSlot))
       throw std::runtime_error("Activate the project document in Besprited.");
     std::ifstream input("/tmp/workshop-command");
     std::string action;
@@ -829,7 +906,7 @@ static void handleWorkshopInspect(UIContext* ctx)
   try
   {
     auto* document = ctx->activeDocument();
-    if (!document || document->filename() != "/tmp/project.aseprite")
+    if (!document || document->filename() != replicaFile(sharedSlot))
       throw std::runtime_error("Activate the project document in Besprited.");
 
     std::string responseJson;
@@ -877,6 +954,12 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
     for (const auto& fn : files)
     {
 #ifdef __EMSCRIPTEN__
+      constexpr std::string_view workspacePrefix = "besprited:workspace:";
+      if (sharedProject && fn.starts_with(workspacePrefix))
+      {
+        workspaceCommand(ctx, fn.substr(workspacePrefix.size()));
+        continue;
+      }
       constexpr std::string_view tabsPrefix = "besprited:tabs:";
       if (sharedProject && fn.starts_with(tabsPrefix))
       {

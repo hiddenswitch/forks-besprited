@@ -456,7 +456,8 @@ void MainWindow::configureWorkspaceLayout()
   bool isDoc = (getDocView() != nullptr);
 
   m_menuBar->setVisible(normal);
-  m_tabsBar->setVisible(normal);
+  menuBarPlaceholder()->setVisible(m_mode != ViewerMode);
+  m_tabsBar->setVisible(normal || m_mode == ViewerMode);
   colorBarPlaceholder()->setVisible(normal && isDoc);
   m_touchBar->setVisible(normal && isDoc && Preferences::instance().touchBar.visible());
   m_toolBar->setVisible(normal && isDoc);

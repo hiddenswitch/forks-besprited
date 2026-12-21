@@ -2,7 +2,10 @@
 if (typeof window !== 'undefined' && window.parent !== window) {
   let connection;
   let shared = false;
-  Module.documentIntent = json => connection.postMessage({type:'document-intent', intent:JSON.parse(json)});
+  let minimal = /[?&]chrome=minimal(?:&|$)/.test(location.search || '');
+  Module.documentIntent = (json, slot) => {
+    connection.postMessage({type:'document-intent', slot, intent:JSON.parse(json)});
+  };
   const file = '/tmp/project.aseprite';
   const pending = new Map();
   let serial = 0;
@@ -424,6 +427,10 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       if (waiting) Module.workshopFailed(message);
       connection.postMessage({ type: 'open-failed', message });
     } else {
+      if (minimal) {
+        if (!tabList) window.bespritedSetTabs([{id:'first', name:'Document', writable:false}], 'first');
+        dispatch('besprited:workspace:initial');
+      }
       queueTabs();
       if (waiting) dispatch('/tmp/workshop-layers');
     }
@@ -436,6 +443,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       catch (error) { connection.postMessage({type: 'open-failed', message: error.message}); return; }
       if (copyOnly) connection.postMessage({type: 'conversion-required'});
       if (data.shared) {
+        if (data.chrome) minimal = data.chrome === 'minimal';
         openingShared = true;
         shared = true;
         Module._enableSharedDocument();
@@ -457,6 +465,18 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         data.action === 'set-layer-visibility'
       );
       try {
+        if (shared && data.action === 'workspace') {
+          if (data.chrome === 'full' || data.chrome === 'minimal') {
+            dispatch('besprited:workspace:' + data.chrome);
+          } else if (Number.isInteger(data.slot) && data.slot >= 0 && data.slot < 512) {
+            if (data.bytes instanceof ArrayBuffer && data.slot) {
+              needsConvertedCopy(data.bytes);
+              FS.writeFile('/workshop-' + data.slot + '-tab.aseprite', new Uint8Array(data.bytes));
+            }
+            dispatch('besprited:workspace:select:' + data.slot);
+          } else throw Error('Invalid workspace command');
+          return;
+        }
         const selectionOnly = data.action === 'set-layer-visibility' && data.select === true &&
           !data.save && data.visible === undefined && data.editable === undefined && data.collapsed === undefined;
         if (shared && !selectionOnly && !['capture','list-layers','inspect-document','apply-commit'].includes(data.action))

@@ -10,6 +10,7 @@
 #endif
 
 #include "app/ui/preview_editor.h"
+#include "app/document_peer.h"
 
 #include "app/app.h"
 #include "app/document.h"
@@ -335,6 +336,10 @@ void PreviewEditorWindow::onPopupSpeed()
 
 void PreviewEditorWindow::updateUsingEditor(Editor* editor)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedViewer)
+    editor = nullptr;
+#endif
   if (!m_isEnabled || !editor)
   {
     hideWindow();

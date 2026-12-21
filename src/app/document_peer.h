@@ -6,7 +6,9 @@
 #include <string>
 namespace app
 {
-// A browser iframe owns one project. Only the editor thread touches its model.
+// Only the editor thread touches the selected native document.
+inline bool sharedViewer = false;
+inline int sharedSlot = 0;
 inline std::atomic<bool> sharedProject{false};
 void sendDocumentIntent(const std::string& json);
 }

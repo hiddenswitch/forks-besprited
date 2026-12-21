@@ -251,6 +251,46 @@ async def check(worker, source):
             assert final["snapshotRevision"] == 5 and not final["changes"]
             assert final["bytes"] == target.read_bytes()
             assert subscriber.get_nowait() == {"type": "exported", "saved": 5}
+            # Cancel through the journal without exporting or rolling back
+            # another peer. Retrying cannot discard a second time.
+            original = target.read_bytes()
+            await edit("viewer", "v1", 5, 4)
+            await edit("viewer", "v2", 6, 4)
+            await edit("peer", "p1", 7, 5)
+            discard = {
+                "action": "discard",
+                "generation": doc.generation,
+                "id": "cancel",
+                "expectedRevision": 8,
+                "expectedSaved": 5,
+            }
+            await denied(doc.request("viewer", ["read"], discard), "Edit denied")
+            await denied(
+                doc.request("viewer", ["edit"], dict(discard, expectedSaved=4)),
+                "changed",
+            )
+            await denied(
+                doc.request("viewer", ["edit"], dict(discard, expectedRevision=7)),
+                "changed",
+            )
+            assert (await doc.request("viewer", ["edit"], discard))["revision"] == 9
+            assert doc.history[-1]["pixels"] == doc.history[5]["before"]
+            assert (await doc.request("viewer", ["edit"], discard))["duplicate"]
+            assert target.read_bytes() == original
+            assert not doc.undo["viewer"] and len(doc.undo["peer"]) == 1
+            await doc.start()
+            assert doc.saved == 5 and len(doc.history) == 9
+            await edit("viewer", "v3", 9, 6)
+            await edit("peer", "p2", 10, 6)
+            await denied(
+                doc.request(
+                    "viewer", ["edit"], dict(discard, id="again", expectedRevision=11)
+                ),
+                "Another author",
+            )
+            assert len(doc.history) == 11 and target.read_bytes() == original
+            while not subscriber.empty():
+                subscriber.get_nowait()
             await doc.close()
             target.write_bytes(b"external change")
             await denied(edit("a", "a5", 4, 1, "save"), "External edit detected")

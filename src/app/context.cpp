@@ -73,6 +73,8 @@ void Context::executeCommand(Command* command, const Params& params)
       MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(1, 0); });
       return;
     }
+    if (sharedViewer && id != "Zoom" && id != "FitScreen" && !id.starts_with("Scroll"))
+      return;
     if (id == "Undo" || id == "Redo" || id == "SaveFile")
     {
       sendDocumentIntent(id == "Undo"   ? R"({"action":"undo"})"

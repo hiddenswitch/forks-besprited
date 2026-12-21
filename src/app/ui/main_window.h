@@ -49,6 +49,7 @@ public:
   {
     NormalMode,
     ContextBarAndTimelineMode,
+    ViewerMode,
     EditorOnlyMode
   };
 

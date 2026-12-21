@@ -710,6 +710,8 @@ extern "C" EMSCRIPTEN_KEEPALIVE void enableSharedDocument()
 }
 void app::sendDocumentIntent(const std::string& json)
 {
+  if (sharedViewer)
+    return;
   auto* data = strdup(json.c_str());
   if (!data)
     throw std::bad_alloc();
@@ -717,13 +719,13 @@ void app::sendDocumentIntent(const std::string& json)
       {
         try
         {
-          Module.documentIntent(UTF8ToString($0));
+          Module.documentIntent(UTF8ToString($0), $1);
         }
         finally
         {
           _free($0);
         }
       },
-      data);
+      data, app::sharedSlot);
 }
 #endif

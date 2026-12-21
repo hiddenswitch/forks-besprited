@@ -452,7 +452,14 @@ class Document(NativeWorker):
             self.touched[key] = event["revision"]
             self.writers[key][event["author"]] = event["revision"]
         author = event["author"]
-        if event["action"] == "undo":
+        if event["action"] == "discard":
+            while (
+                self.undo[author]
+                and self.undo[author][-1]["revision"] > event["discardAfter"]
+            ):
+                self.undo[author].pop()
+            self.redo[author].clear()
+        elif event["action"] == "undo":
             self.undo[author].pop()
             self.redo[author].append(event)
         else:
@@ -557,6 +564,91 @@ class Document(NativeWorker):
         finally:
             if tmp is not None:
                 Path(tmp.name).unlink(missing_ok=True)
+
+    async def discard(self, user, r, key):
+        """Compensate only this author's unsaved strokes, as one journal transaction."""
+        rev = len(self.history)
+        if self.read_lock.locked():
+            raise ValueError("Wait for the current export or read to finish")
+        if (
+            require_int(r["expectedRevision"], rev) != rev
+            or require_int(r["expectedSaved"], rev) != self.saved
+        ):
+            raise ValueError("Document changed. Review before discarding")
+        # Snapshot under the writer lock. A save cannot capture a partial
+        # discard, and a peer cannot change the checked pixels mid-operation.
+        pending = []
+        for event in reversed(self.history[self.saved :]):
+            if event["author"] != user:
+                continue
+            if event["action"] == "discard":
+                break
+            pending.append(event)
+        if not pending:
+            return {"revision": rev, "saved": self.saved}
+        if self.structure_revision >= pending[-1]["revision"]:
+            raise ValueError("Cannot discard across layer or frame changes")
+        seen = set()
+        batches = []
+        # Keep the first preimage of each cell, including linked cels.
+        # Pack long drawing sessions into a few ordinary replica commits.
+        for event in reversed(pending):
+            frame = event["frame"]
+            for point in event["before"]:
+                layer, x, y, _ = point
+                cell = self.pixel_key(frame, layer, x, y)
+                if cell in seen:
+                    continue
+                if any(
+                    writer != user and number > event["revision"]
+                    for writer, number in self.writers[cell].items()
+                ):
+                    raise ValueError("Another author changed a draft pixel")
+                seen.add(cell)
+                if (
+                    not batches
+                    or frame != batches[-1][0]
+                    or len(batches[-1][1]) >= 16384
+                    or len(batches[-1][2]) >= 64
+                ):
+                    batches.append((frame, [], {}))
+                batches[-1][1].append(point)
+                batches[-1][2][str(layer)] = event["layerIds"][str(layer)]
+        changes = []
+        try:
+            for offset, (frame, pixels, layers) in enumerate(batches, 1):
+                inverse = {
+                    "action": "discard",
+                    "author": user,
+                    "op": r["id"] if offset == len(batches) else secrets.token_hex(24),
+                    "frame": frame,
+                    "frameId": self.frame_ids[frame],
+                    "layerIds": layers,
+                    "native": True,
+                    "pixels": pixels,
+                    "revision": rev + offset,
+                    "discardAfter": self.saved,
+                }
+                inverse["before"] = await self.apply(inverse)
+                changes.append(inverse)
+            with self.db:
+                self.db.executemany(
+                    "INSERT INTO edits VALUES(?,?,?,?,?)",
+                    [
+                        (e["revision"], user, e["op"], key, json.dumps(e))
+                        for e in changes
+                    ],
+                )
+            for change in changes:
+                self.record(change)
+        except BaseException:
+            await self.close()
+            raise
+        for index, change in enumerate(changes):
+            if index and index % 16 == 0:
+                await asyncio.sleep(0)
+            self.broadcast(self.change(change))
+        return {"revision": len(self.history), "saved": self.saved}
 
     def prepare(self, user, r):
         action = r["action"]
@@ -879,6 +971,8 @@ class Document(NativeWorker):
             if row[1] != key:
                 raise ValueError("Operation ID reused")
             return {"revision": row[0], "duplicate": True}
+        if action == "discard":
+            return await self.discard(user, r, key)
         event = self.prepare(user, r)
         try:
             event["before"] = await self.apply(event)
@@ -948,6 +1042,8 @@ def static_routes(config):
                 return HTTPStatus.FORBIDDEN, [], b""
         if headers.get("Upgrade", "").lower() == "websocket":
             return None
+        if path.startswith("/besprited.html?"):
+            path = "/besprited.html"
         if path not in files:
             return HTTPStatus.NOT_FOUND, [], b""
         kind, file = files[path]

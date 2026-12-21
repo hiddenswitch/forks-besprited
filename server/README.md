@@ -204,3 +204,22 @@ The document service needs no collector connection or extra dependencies.
 The envelope is removed before operation hashing. Retransmission with a
 different trace context retains the original receipt. Telemetry is excluded
 from edit history, broadcasts, persistent grants and authorization decisions.
+
+### Workshop workspace
+
+The web bundle accepts `?chrome=minimal` for shared projects. The v0.5
+`connectSharedWorkspaceIframe` helper owns a single same-origin iframe and
+its native document slots. Each slot has an independent verified subscription.
+Only the active slot consumes the editor command queue. Slot numbers are local
+to this iframe and never authorize a document operation.
+
+An editor may request `{"action":"discard","expectedRevision":8,"expectedSaved":5}`
+with the usual generation, operation ID and base. The server checks both
+revision guards and restores the first recorded preimage of each pixel changed
+by this author since the last export or discard. Another author's overlapping
+writes, changes in structure since the first stroke, and an in-flight export
+or read cause rejection. Review and retry after synchronization. A discard
+is a journal transaction, with one or more new native paint commits. Revisions
+stay monotonic and the saved watermark stays at the last actual file export.
+Other authors' disjoint work remains live. Discard does not export the file,
+undo structural edits, or delete rejected strokes from browser draft storage.

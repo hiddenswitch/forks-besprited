@@ -15,6 +15,7 @@ _ACTIONS = frozenset(
         "receipt",
         "paint",
         "structure",
+        "discard",
         "undo",
         "redo",
         "recover",

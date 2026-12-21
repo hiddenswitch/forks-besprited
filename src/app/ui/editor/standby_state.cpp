@@ -115,7 +115,11 @@ bool StandbyState::checkForScroll(Editor* editor, MouseMessage* msg)
   tools::Ink* clickedInk = editor->getCurrentEditorInk().get();
 
   // Start scroll loop
-  if (msg->middle() || clickedInk->isScrollMovement())
+  if (
+#ifdef __EMSCRIPTEN__
+      sharedViewer ||
+#endif
+      msg->middle() || clickedInk->isScrollMovement())
   { // TODO msg->middle() should be customizable
     EditorStatePtr newState(new ScrollingState());
     editor->setState(newState);
@@ -355,6 +359,10 @@ bool StandbyState::onMouseUp(Editor* editor, MouseMessage* msg)
 
 bool StandbyState::onMouseMove(Editor* editor, MouseMessage* msg)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedViewer)
+    return true;
+#endif
   // We control eyedropper tool from here. TODO move this to another place
   if (msg->left() || msg->right())
   {
@@ -379,6 +387,12 @@ bool StandbyState::onMouseMove(Editor* editor, MouseMessage* msg)
 
 bool StandbyState::onDoubleClick(Editor* editor, MouseMessage* msg)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedViewer)
+  {
+    return true;
+  }
+#endif
   if (editor->hasCapture())
     return false;
 
@@ -404,6 +418,13 @@ bool StandbyState::onDoubleClick(Editor* editor, MouseMessage* msg)
 
 bool StandbyState::onSetCursor(Editor* editor, const gfx::Point& mouseScreenPos)
 {
+#ifdef __EMSCRIPTEN__
+  if (sharedViewer)
+  {
+    editor->showMouseCursor(kScrollCursor);
+    return true;
+  }
+#endif
   tools::Ink* ink = editor->getCurrentEditorInk().get();
 
   // See if the cursor is in some selection handle.
