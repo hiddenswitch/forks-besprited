@@ -223,3 +223,28 @@ is a journal transaction, with one or more new native paint commits. Revisions
 stay monotonic and the saved watermark stays at the last actual file export.
 Other authors' disjoint work remains live. Discard does not export the file,
 undo structural edits, or delete rejected strokes from browser draft storage.
+
+### Lua drawing on a shared document
+
+Install the Linux Lua 5.4 shared library (Debian/Ubuntu package
+`liblua5.4-0`) beside Python. Give trusted script clients the `read`,
+`edit` and `script` rights. Managed MCP clients receive these rights.
+Widget links do not receive `script`. Add `export` to save.
+
+Send `action: "lua"` with the normal operation ID, generation, base,
+matching `expectedRevision`, a text `source`, optional string map `params`
+and zero-based `layer` and `frame`. Lua sees one-based frames and
+cel-local pixels. A successful change makes one undoable revision.
+The supervisor sends the same declarative transaction to native and
+WASM peers. Replay never runs the user's code. A read-only script adds
+no revision. Results contain stdout, base64 RGBA composites before and
+after, optional inline PNG exports and a saveRequested flag. The client
+must issue a revision-checked save when that flag is set.
+
+The drawing subset is implemented in `drawing.lua`. Scripts have no
+host file or module API. A disposable child limits CPU to four seconds,
+wall time to seven seconds and address space to 512 MiB. Keep using OS
+isolation for untrusted tenants. Limits include 64 KiB of source, 4 Mi
+pixels in the cel snapshot and 1.9 MB of encoded edits. Test with
+`python3 server/test_lua.py /absolute/path/to/besprited-document-server`
+and Aseprite on PATH.

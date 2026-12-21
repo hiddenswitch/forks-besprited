@@ -562,6 +562,20 @@ extern "C" EMSCRIPTEN_KEEPALIVE char* reserveWorkshopEdit(unsigned size)
   return workshopEdit.data();
 }
 
+static void initialWorkshopZoom(UIContext* ctx)
+{
+  if (auto* editor = ctx->activeEditor())
+  {
+    auto* sprite = editor->sprite();
+    if (sprite && sprite->width() <= 128 && sprite->height() <= 128)
+    {
+      editor->setZoom(render::Zoom(8, 1));
+      editor->updateEditor();
+      editor->setDefaultScroll();
+    }
+  }
+}
+
 static std::string replicaFile(int slot)
 {
   return slot ? "/workshop-" + std::to_string(slot) + "-tab.aseprite" : "/tmp/project.aseprite";
@@ -606,6 +620,7 @@ static void workspaceCommand(UIContext* ctx, const std::string& command)
         auto* open = CommandsModule::instance()->getCommandByName(CommandId::OpenFile);
         open->loadParams(params);
         open->execute(ctx);
+        initialWorkshopZoom(ctx);
       }
       if (!ctx->activeDocument() || ctx->activeDocument()->filename() != name)
         throw std::runtime_error("Could not activate workspace document");
@@ -1035,6 +1050,8 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
       {
         const auto* active = ctx->activeDocument();
         const bool opened = active && active->filename() == fn;
+        if (opened)
+          initialWorkshopZoom(ctx);
         MAIN_THREAD_ASYNC_EM_ASM({ Module.sharedProjectOpened($0); }, opened);
       }
 #endif

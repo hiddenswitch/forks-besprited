@@ -5,6 +5,15 @@
 #include "app/document_api.h"
 #include "app/cmd_transaction.h"
 #include "app/cmd/copy_region.h"
+#include <charconv>
+#include "doc/frame_tag.h"
+#include "app/cmd/add_frame_tag.h"
+#include "app/cmd/set_frame_tag_anidir.h"
+#include "app/cmd/set_frame_tag_range.h"
+#include "app/cmd/set_frame_tag_name.h"
+#include "app/cmd/set_frame_tag_color.h"
+#include "app/cmd/set_layer_opacity.h"
+
 #include <algorithm>
 #include "app/cmd/set_layer_name.h"
 #include "app/cmd/set_layer_flags.h"
@@ -298,6 +307,207 @@ static void recoverLayers(DocumentApi& api, doc::Sprite* sprite, int revision, s
   }
 }
 
+// Lua runs only in the supervisor's isolated process. The native authority
+// and every browser execute the same bounded, declarative transaction.
+static void applyScript(doc::Sprite* sprite, DocumentApi& api, Transaction& tx, const std::string& body)
+{
+  std::istringstream stream(body);
+  auto number = [&](int min, int max)
+  {
+    int n;
+    if (!(stream >> n) || n < min || n > max)
+      throw std::runtime_error("Invalid script operand");
+    return n;
+  };
+  auto color = [&]()
+  {
+    uint64_t c;
+    if (!(stream >> c) || c > UINT32_MAX)
+      throw std::runtime_error("Invalid script color");
+    return doc::color_t(c);
+  };
+  auto label = [&]()
+  {
+    std::string hex, text;
+    if (!(stream >> hex) || hex.empty() || hex.size() > 510 || hex.size() % 2)
+      throw std::runtime_error("Expected a name of 1-255 bytes");
+    for (size_t i = 0; i < hex.size(); i += 2)
+    {
+      unsigned byte = 0;
+      if (std::from_chars(hex.data() + i, hex.data() + i + 2, byte, 16).ptr != hex.data() + i + 2 || byte < 32)
+        throw std::runtime_error("Invalid script name");
+      text.push_back(char(byte));
+    }
+    return text;
+  };
+  std::vector<doc::Layer*> order;
+  sprite->getLayersList(order);
+  for (int i = 0; i < int(order.size()); ++i)
+    order[i] = sprite->indexToLayer(doc::LayerIndex(i));
+  auto layer = [&]() { return order[number(0, int(order.size()) - 1)]; };
+  auto folder = [&]()
+  {
+    int p = number(-1, int(order.size()) - 1);
+    auto* group = p < 0 ? sprite->folder() : dynamic_cast<doc::LayerFolder*>(order[p]);
+    if (!group)
+      throw std::runtime_error("Invalid script group");
+    return group;
+  };
+  auto frame = [&]() { return number(0, sprite->totalFrames() - 1); };
+  std::vector<doc::FrameTag*> tags(sprite->frameTags().begin(), sprite->frameTags().end());
+  int64_t budget = 4194304;
+  int ops = 0;
+  std::string op;
+  while (stream >> op)
+  {
+    if (++ops > 8192)
+      throw std::runtime_error("Script transaction too large");
+    if (op == "L" || op == "G")
+    {
+      auto* parent = folder();
+      if (order.size() >= 65535 || parent->ancestorDepth() >= 64)
+        throw std::runtime_error("Layer limit exceeded");
+      std::unique_ptr<doc::Layer> item;
+      if (op == "G")
+        item = std::make_unique<doc::LayerFolder>(sprite);
+      else
+        item = std::make_unique<doc::LayerImage>(sprite);
+      item->setName(label());
+      api.addLayer(parent, item.get(), parent->getLastLayer());
+      order.push_back(item.release());
+    }
+    else if (op == "R")
+    {
+      auto* item = layer();
+      auto* parent = folder();
+      if (item->parent() != parent)
+      {
+        if (!item->isMovable() || item == parent ||
+            (item->isFolder() && parent->hasAncestor(static_cast<doc::LayerFolder*>(item))))
+          throw std::runtime_error("Invalid script layer move");
+        api.restackLayerAfter(item, parent, parent->getLastLayer());
+      }
+      const int visible = number(0, 1);
+      const int opacity = number(0, 255);
+      auto name = label();
+      if (name != item->name())
+        tx.execute(new cmd::SetLayerName(item, name));
+      if (visible != item->isVisible())
+        tx.execute(new cmd::SetLayerFlags(item, doc::LayerFlags(int(item->flags()) ^ int(doc::LayerFlags::Visible))));
+      if (auto* image = dynamic_cast<doc::LayerImage*>(item))
+      {
+        if (opacity != image->opacity())
+          tx.execute(new cmd::SetLayerOpacity(image, opacity));
+      }
+      else if (opacity != static_cast<doc::LayerFolder*>(item)->opacity())
+        throw std::runtime_error("Group opacity changes are unavailable");
+    }
+    else if (op == "F")
+    {
+      if (sprite->totalFrames() >= 65535)
+        throw std::runtime_error("Too many frames");
+      api.addEmptyFrame(sprite, sprite->totalFrames());
+    }
+    else if (op == "D")
+    {
+      auto f = frame();
+      api.setFrameDuration(sprite, f, number(1, 65535));
+    }
+    else if (op == "P")
+    {
+      auto f = frame();
+      auto pal = sprite->palette(f)->clone();
+      const int count = number(1, 256);
+      pal->resize(count);
+      for (int i = 0; i < count; ++i)
+        pal->setEntry(i, color());
+      api.setPalette(sprite, f, pal.get());
+    }
+    else if (op == "M")
+    {
+      if (sprite->pixelFormat() != doc::IMAGE_INDEXED)
+        throw std::runtime_error("Expected indexed document");
+      api.setSpriteTransparentColor(sprite, number(0, 255));
+    }
+    else if (op == "T")
+    {
+      int index = number(-1, int(tags.size()) - 1);
+      int from = frame(), to = frame();
+      if (from > to)
+        throw std::runtime_error("Reversed tag range");
+      int repeat = number(0, 65535);
+      auto dir = doc::AniDir(number(0, 2));
+      auto tint = color();
+      auto name = label();
+      if (index < 0)
+      {
+        auto tag = std::make_unique<doc::FrameTag>(from, to);
+        tag->setName(name);
+        tag->setRepeat(repeat);
+        tag->setAniDir(dir);
+        tag->setColor(tint);
+        tx.execute(new cmd::AddFrameTag(sprite, tag.get()));
+        tag.release();
+      }
+      else
+      {
+        auto* tag = tags[index];
+        if (tag->repeat() != repeat)
+          throw std::runtime_error("Cannot change an existing repeat count");
+        if (tag->fromFrame() != from || tag->toFrame() != to)
+          tx.execute(new cmd::SetFrameTagRange(tag, from, to));
+        if (tag->name() != name)
+          tx.execute(new cmd::SetFrameTagName(tag, name));
+        if (tag->aniDir() != dir)
+          tx.execute(new cmd::SetFrameTagAniDir(tag, dir));
+        if (tag->color() != tint)
+          tx.execute(new cmd::SetFrameTagColor(tag, tint));
+      }
+    }
+    else if (op == "C")
+    {
+      auto* target = dynamic_cast<doc::LayerImage*>(layer());
+      if (!target || !target->isEditableHierarchy())
+        throw std::runtime_error("Invalid or locked script layer");
+      int f = frame();
+      int x = number(-32768, 32767), y = number(-32768, 32767);
+      int w = number(1, 65535), h = number(1, 65535), opacity = number(0, 255);
+      if ((budget -= int64_t(w) * h) < 0)
+        throw std::runtime_error("Script image budget exceeded");
+      if (target->isBackground() && (x || y || w != sprite->width() || h != sprite->height()))
+        throw std::runtime_error("Invalid background bounds");
+      doc::ImageRef image(doc::Image::create(sprite->pixelFormat(), w, h));
+      image->setMaskColor(sprite->transparentColor());
+      for (int i = 0; i < w * h;)
+      {
+        int n = number(1, w * h - i);
+        auto c = color();
+        if (sprite->pixelFormat() == doc::IMAGE_INDEXED && c >= unsigned(sprite->palette(f)->size()))
+          throw std::runtime_error("Script pixel outside palette");
+        for (int stop = i + n; i < stop; ++i)
+          put_pixel(image.get(), i % w, i / w, c);
+      }
+      if (auto cel = target->cel(f))
+      {
+        api.replaceImage(sprite, cel->imageRef(), image);
+        api.setCelPosition(sprite, cel, x, y);
+        api.setCelOpacity(sprite, cel, opacity);
+      }
+      else
+      {
+        auto created = std::make_shared<doc::Cel>(f, image);
+        created->setPosition(x, y);
+        created->setOpacity(opacity);
+        api.addCel(target, created);
+      }
+    }
+    else
+      throw std::runtime_error("Unknown script command");
+  }
+  if (!ops)
+    throw std::runtime_error("Empty script transaction");
+}
+
 std::string DocumentEngine::structure(std::istream& input, bool journaled, int* localFrame)
 {
   std::string version, op, name;
@@ -341,7 +551,9 @@ std::string DocumentEngine::structure(std::istream& input, bool journaled, int* 
       throw std::runtime_error("Repeated structure revision");
     Transaction tx(&m_ctx, "Document structure", journaled ? DoesntModifyDocument : ModifyDocument);
     DocumentApi api(doc, tx);
-    if (op == "recover" && journaled)
+    if (op == "script" && journaled)
+      applyScript(sprite, api, tx, name);
+    else if (op == "recover" && journaled)
       recoverLayers(api, sprite, revision, name);
     else if (op == "insert-frame" || op == "delete-frame" || op == "move-frame")
     {

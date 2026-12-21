@@ -13,6 +13,7 @@ _ACTIONS = frozenset(
         "status",
         "layers",
         "receipt",
+        "lua",
         "paint",
         "structure",
         "discard",
@@ -26,7 +27,9 @@ _ACTIONS = frozenset(
         "acquire",
     ]
 )
-_RPCS = frozenset(["S1", "layers", "inspect", "render-rgba", "save", "paint", "ping"])
+_RPCS = frozenset(
+    ["S1", "lua-state", "layers", "inspect", "render-rgba", "save", "paint", "ping"]
+)
 
 
 @contextmanager

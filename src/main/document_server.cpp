@@ -35,6 +35,71 @@ class WorkerContext final : public app::Context
   }
 };
 
+static void scriptState(std::ostream& out, doc::Sprite* sprite)
+{
+  const bool indexed = sprite->pixelFormat() == doc::IMAGE_INDEXED;
+  if (!indexed && sprite->pixelFormat() != doc::IMAGE_RGB)
+    throw std::runtime_error("Scripts require RGB or indexed sprites");
+  out << R"({"durations":[)";
+  for (int f = 0; f < sprite->totalFrames(); ++f)
+    out << (f ? "," : "") << sprite->frameDuration(f);
+  out << R"(],"palettes":[)";
+  for (int f = 0; f < sprite->totalFrames(); ++f)
+  {
+    auto* pal = sprite->palette(f);
+    if (f && pal == sprite->palette(f - 1))
+      continue;
+    out << (f ? "," : "") << "[" << f;
+    for (int i = 0; i < pal->size(); ++i)
+      out << "," << pal->entry(i);
+    out << "]";
+  }
+  out << R"(],"tags":[)";
+  bool first = true;
+  for (auto* t : sprite->frameTags())
+  {
+    if (!first)
+      out << ",";
+    first = false;
+    out << "[" << t->fromFrame() << "," << t->toFrame() << "," << t->repeat() << "," << int(t->aniDir()) << ","
+        << t->color() << ",\"" << app::escapeWorkshopJsonString(t->name()) << "\"]";
+  }
+  out << R"(],"cels":[)";
+  first = true;
+  constexpr char hex[] = "0123456789abcdef";
+  std::vector<doc::Layer*> layers;
+  sprite->getLayersList(layers);
+  int64_t budget = 4194304;
+  for (auto* layer : layers)
+  {
+    if (!layer->isImage())
+      continue;
+    for (int f = 0; f < sprite->totalFrames(); ++f)
+    {
+      auto cel = layer->cel(f);
+      if (!cel)
+        continue;
+      auto* image = cel->image();
+      if ((budget -= int64_t(image->width()) * image->height()) < 0)
+        throw std::runtime_error("Lua snapshot exceeds 4 Mi pixels");
+      if (!first)
+        out << ",";
+      first = false;
+      out << "[" << int(sprite->layerToIndex(layer)) << "," << f << "," << cel->x() << "," << cel->y() << ","
+          << image->width() << "," << image->height() << "," << cel->opacity() << ",\"";
+      for (int y = 0; y < image->height(); ++y)
+        for (int x = 0; x < image->width(); ++x)
+        {
+          auto c = image->getPixel(x, y);
+          for (int n = indexed ? 4 : 28; n >= 0; n -= 4)
+            out << hex[(c >> n) & 15];
+        }
+      out << "\"]";
+    }
+  }
+  out << "]}";
+}
+
 bool equivalentTag(const doc::FrameTag* a, const doc::FrameTag* b)
 {
   if (a->fromFrame() != b->fromFrame() || a->toFrame() != b->toFrame() || a->name() != b->name() ||
@@ -128,6 +193,8 @@ int app_main(int argc, char** argv)
       std::ostringstream out;
       if (op == "ping")
         out << "true";
+      else if (op == "lua-state")
+        scriptState(out, sprite);
       else if (op == "layers")
         out << engine.layers(sprite, nullptr, 0);
       else if (op == "S1")

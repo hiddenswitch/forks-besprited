@@ -126,7 +126,12 @@ def acquire(options):
         cfg["principals"][digest(token.encode())] = {
             "name": options["actor"],
             "expires": time.time() + 86400,
-            "access": {key: ["read"] if read_only else ["read", "edit", "export"]},
+            "access": {
+                key: ["read"]
+                if read_only
+                else ["read", "edit", "export"]
+                + ([] if options.get("frontend") else ["script"])
+            },
         }
         write(manifest, cfg)
         if launch:

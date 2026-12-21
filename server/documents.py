@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import struct
+import sys
 import tempfile
 import time
 import zlib
@@ -409,7 +410,12 @@ class Document(NativeWorker):
             ]
             frames = self.frame_ids.copy()
             _, _, op, index, _, after, *_ = event["structure"].split(maxsplit=6)
-            if op == "insert-frame":
+            if op == "script":
+                frames.extend(
+                    f"frame-{revision}-{i}"
+                    for i in range(len(frames), meta["totalFrames"])
+                )
+            elif op == "insert-frame":
                 frames.insert(int(index), f"frame-{revision}")
             elif op == "delete-frame":
                 frames.pop(int(index))
@@ -705,6 +711,15 @@ class Document(NativeWorker):
                 if recovering:
                     raise ValueError("Only pixel conflicts can be recovered")
                 return self.structure(user, r, revision, target)
+            # Lua can replace a whole image, including linked cels. Its
+            # inverse is structural and has no per-pixel writer records.
+            if any(
+                e["author"] != user
+                and "structure" in e
+                and self.history[e["source"] - 1]["action"] == "lua"
+                for e in self.history[target["revision"] :]
+            ):
+                raise ValueError("Conflict with another author's Lua transaction")
             indices = {layer: i for i, layer in enumerate(self.layer_ids)}
             if target["frameId"] not in self.frame_ids or not set(
                 target["layerIds"].values()
@@ -896,7 +911,105 @@ class Document(NativeWorker):
         if require_int(r.get("minimumRevision", 0), 2**53 - 1) > rev:
             raise ValueError("Minimum revision unavailable")
 
-    async def request(self, user, rights, r):
+    async def script(self, user, r, rights, authorized):
+        rev = len(self.history)
+        if "script" not in rights:
+            raise ValueError("Lua requires script permission")
+        if r.get("base") != rev or require_int(r["expectedRevision"], 2**53 - 1) != rev:
+            raise ValueError("Stale Lua revision")
+        source = r["source"]
+        params = r.get("params", {})
+        if (
+            not isinstance(source, str)
+            or not 0 < len(source.encode()) <= 65536
+            or not isinstance(params, dict)
+            or len(json.dumps(params)) > 16384
+            or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in params.items()
+            )
+        ):
+            raise ValueError("Invalid Lua source or params")
+        frame = require_int(r.get("frame", 0), self.meta["totalFrames"] - 1)
+        layer = require_int(r.get("layer", 0), self.meta["layerCount"] - 1)
+        width, height = self.meta["width"], self.meta["height"]
+        if width * height > 4194304:
+            raise ValueError("Lua requires a canvas of at most 4 Mi pixels")
+        state = await self.rpc("lua-state")
+        data = {
+            "source": source,
+            "params": params,
+            "meta": self.meta,
+            "state": state,
+            "frame": frame,
+            "layer": layer,
+            "name": self.path.name,
+        }
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            str(Path(__file__).resolve().with_name("lua_runner.py")),
+            env={},
+            cwd=self.state,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            out, err = await asyncio.wait_for(
+                proc.communicate(json.dumps(data).encode()), 7
+            )
+        except BaseException:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode:
+            raise ValueError(
+                err.decode(errors="replace")[:2048]
+                or "Lua time or memory limit exceeded"
+            )
+        log, save, plan, images = out.decode().split("\n", 3)
+        if len(plan) > 1900000 or not re.fullmatch(r"[A-Za-z0-9 -]*", plan):
+            raise ValueError("Lua command stream invalid or exceeds 1.9 MB")
+        if save == "1" and "export" not in rights:
+            raise ValueError("Export denied")
+        exports = []
+        for image in images.splitlines():
+            w, h, raw = image.split()
+            exports.append(png(int(w), int(h), bytes.fromhex(raw)))
+        before = await self.rpc(f"render-rgba {frame}")
+        if authorized and not await authorized():
+            raise ValueError("Access revoked")
+        result = {
+            "stdout": bytes.fromhex(log).decode(errors="replace"),
+            "saveRequested": save == "1",
+            "exports": exports,
+            "width": width,
+            "height": height,
+            "frame": frame,
+            "before": base64.b64encode(before).decode(),
+            "baseRevision": rev,
+        }
+        if not plan:
+            return None, result
+        event = {
+            "author": user,
+            "op": r["id"],
+            "action": "lua",
+            "revision": rev + 1,
+            "source": rev + 1,
+            "structure": f"S1 {rev + 1} script -1 -1 -1 -1 -1 -1 {plan}",
+            "beforeLayers": self.layer_ids.copy(),
+            "beforeFrames": self.frame_ids.copy(),
+            "pixels": [],
+        }
+        return event, result
+
+    async def request(self, user, rights, r, authorized=None):
         rev = len(self.history)
         action = r["action"]
         if action == "join":
@@ -973,9 +1086,21 @@ class Document(NativeWorker):
             return {"revision": row[0], "duplicate": True}
         if action == "discard":
             return await self.discard(user, r, key)
-        event = self.prepare(user, r)
+        result = {}
+        if action == "lua":
+            event, result = await self.script(user, r, rights, authorized)
+            if not event:
+                return dict(result, after=result["before"], revision=rev)
+        else:
+            event = self.prepare(user, r)
         try:
             event["before"] = await self.apply(event)
+            if action == "lua":
+                result["after"] = base64.b64encode(
+                    await self.rpc(f"render-rgba {result['frame']}")
+                ).decode()
+                if authorized and not await authorized():
+                    raise ValueError("Access revoked")
             with self.db:
                 self.db.execute(
                     "INSERT INTO edits VALUES(?,?,?,?,?)",
@@ -987,7 +1112,7 @@ class Document(NativeWorker):
             await self.close()
             raise
         self.broadcast(self.change(event))
-        return {"revision": rev + 1}
+        return dict(result, revision=rev + 1)
 
     def broadcast(self, event, subscribers=None):
         for queue in self.clients if subscribers is None else subscribers:
@@ -1282,7 +1407,7 @@ async def run(
                         try:
                             if not doc.proc or doc.proc.returncode is not None:
                                 await doc.start()
-                            result = await doc.request(user, rights, r)
+                            result = await doc.request(user, rights, r, authorized)
                         except PixelConflict as error:
                             result = {
                                 "error": str(error),
