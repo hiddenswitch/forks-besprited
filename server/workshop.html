@@ -19,6 +19,19 @@ main{flex:1;position:relative}main img{object-fit:contain;image-rendering:pixela
 #compare{max-width:96vw;max-height:92dvh}
 #compare div{display:flex;gap:1em;overflow:auto;max-height:56dvh;margin:1em 0}
 #compare figure{margin:0}#compare canvas{image-rendering:pixelated;background:repeating-conic-gradient(#78767d 0 25%,#5e5c64 0 50%) 0/16px 16px}
+header[data-loading]>button {display:none}
+header[data-loading]>div {margin:auto}
+header[native] {display:none}
+header[native].popup:not([hidden]) {
+  display:flex; position:fixed; z-index:3; inset:3rem auto auto 1rem;
+  flex-direction:column; align-items:stretch; min-width:13em;
+  max-width:calc(100vw - 2rem); max-height:calc(100dvh - 4rem);
+  flex-wrap:nowrap; overflow:auto; border:1px solid #65636e; border-radius:6px;
+  box-shadow:0 8px 24px #0008
+}
+header[native] [data-doc],header[native] #save,header[native] #leave {display:none}
+header[native] button {text-align:left}
+header[native]>div {margin:0}
 </style>
 <form id="login">
   <label>Workshop access token <input id="key" type="password" required minlength="32" autocomplete="off"></label>
@@ -232,7 +245,7 @@ copyButton.onclick=async()=>{
 function error(name,err,draft){
   alertBox.hidden=false;
   const line=document.createElement("div");
-  line.textContent=name+" · "+err.message;
+  line.textContent=displayName(name)+" · "+err.message;
   alertBox.append(line);
   if(err.conflictRanges?.length){
     const details=document.createElement("details"),summary=document.createElement("summary");
@@ -349,9 +362,70 @@ function compareDraft(view,apply){
   compare.showModal();
 }
 const draftItems=new Map();
+const toolbar=document.querySelector("header");
+function displayName(id){
+  const tab=tabs.find(t=>t.dataset.doc===id);
+  return tab?.dataset.filename||tab?.textContent||id;
+}
+let closeFromEditor;
+function syncEditorTabs(){
+  const selected=sessions.get(active);
+  const native=local&&selected?.opened&&!selected.offline&&
+    typeof selected.frame.contentWindow?.bespritedSetTabs==="function";
+  toolbar.removeAttribute("data-loading");
+  toolbar.toggleAttribute("native",!!native);
+  if(!native)toolbar.classList.remove("popup");
+  if(!local||viewOnly)return;
+  const files=tabs.map(tab=>{
+    const id=tab.dataset.doc,entry=sessions.get(id);
+    return {id,name:tab.dataset.filename||tab.textContent,writable:!!entry?.canEdit&&!entry.offline};
+  });
+  document.title=active?files.find(f=>f.id===active)?.name+" · Besprited":"Besprited";
+  for(const [id,entry] of sessions){
+    if(!entry.opened)continue;
+    const win=entry.frame.contentWindow;
+    if(typeof win?.bespritedSetTabs!=="function")continue;
+    win.bespritedSetTabs(files,id);
+    if(entry.boundWindow===win)continue;
+    entry.boundWindow=win;
+    win.addEventListener("pointerdown",()=>toolbar.classList.remove("popup"),true);
+    win.addEventListener("keydown",e=>{
+      if(e.key==="Escape")toolbar.classList.remove("popup");
+      if(e.shiftKey&&e.key==="F10"){
+        e.preventDefault();
+        toggleCommands();
+      }
+    },true);
+  }
+}
+function toggleCommands(){
+  if(toolbar.classList.toggle("popup"))
+    toolbar.querySelector("button:not([data-doc],#save,#leave,[hidden],:disabled)")?.focus();
+}
+toolbar.addEventListener("keydown",e=>{
+  if(e.key==="Escape"){
+    toolbar.classList.remove("popup");
+    sessions.get(active)?.frame.contentWindow?.focus();
+  }
+});
+toolbar.addEventListener("click",e=>{
+  if(e.target.closest("button"))toolbar.classList.remove("popup");
+});
+window.addEventListener("message",async event=>{
+  if(!local||event.origin!==location.origin||event.data?.type!=="besprited-tab"||
+     !event.source||event.source!==sessions.get(active)?.frame.contentWindow)return;
+  const {action,id}=event.data;
+  const tab=tabs.find(t=>t.dataset.doc===id);
+  if(!tab)return;
+  if(action==="close"){closeFromEditor?.(id);return}
+  if(action!=="select"&&action!=="menu")return;
+  if(id!==active||sessions.get(id)?.terminal)await select(tab);
+  if(action==="menu"&&active===id)toggleCommands();
+});
 async function select(tab){
   const name=tab.dataset.doc;
   active=name;
+  toolbar.classList.remove("popup");
   form.hidden=true;
   revisions.hidden=true;
   for(const line of alertBox.querySelectorAll("[data-startup]"))
@@ -359,7 +433,11 @@ async function select(tab){
   alertBox.hidden=!alertBox.children.length;
   copyButton.hidden=true;
   structure.disabled=save.disabled=true;
-  notice.textContent="Connecting…";
+  if(local&&!sessions.get(name)?.opened){
+    toolbar.setAttribute("data-loading","");
+    document.title=displayName(name)+" · Besprited";
+  }
+  notice.textContent="Opening "+displayName(name)+"…";
   for(const other of tabs)other.setAttribute("aria-pressed",String(other===tab));
   const previous=sessions.get(name);
   if(previous?.terminal&&previous.session){
@@ -369,7 +447,7 @@ async function select(tab){
   }
   if(!sessions.has(name)){
     const frame=document.createElement(viewOnly?"img":"iframe");
-    frame.title=tab.textContent;
+    frame.title=tab.dataset.filename||tab.textContent;
     const loaded=new Promise(resolve=>frame.onload=resolve);
     if(viewOnly)frame.alt=frame.title;
     else frame.src="besprited.html";
@@ -392,7 +470,7 @@ async function select(tab){
           previous.remove();
         }
         const item=document.createElement("div"),download=document.createElement("a"),clear=document.createElement("button");
-        item.textContent=name+" · Unsent stroke from revision "+draft.base;
+        item.textContent=displayName(name)+" · Unsent stroke from revision "+draft.base;
         if(persisted===false)item.append(" · Only in this tab. Download before closing.");
         download.href=URL.createObjectURL(new Blob([JSON.stringify(draft)],{type:"application/json"}));
         download.download=name+"-"+draft.id+".json";
@@ -429,7 +507,7 @@ async function select(tab){
             download.remove();
             URL.revokeObjectURL(download.href);
             draftItems.delete(key);
-            item.textContent=name+" · Stroke recovered on hidden layers at revision "+result.revision+". Show them in the timeline to compare.";
+            item.textContent=displayName(name)+" · Stroke recovered on hidden layers at revision "+result.revision+". Show them in the timeline to compare.";
             try{await discard()}catch{error(name,new Error("Recovered draft remains in local storage."))}
           }catch{
             // The session reports a failed recovery and keeps the draft.
@@ -462,6 +540,7 @@ async function select(tab){
         tab.offline=state==="offline";
         if(tab.offline)tab.progress=undefined;
         tab.terminal=terminal;
+        if(tab.opened)syncEditorTabs();
         showCopy();
         if(active!==name||!tab.opened)return;
         showProgress(tab);
@@ -478,10 +557,12 @@ async function select(tab){
   try{
     const session=await ready;
     const current=sessions.get(name);
+    if(current?.frame!==frame){session.close?.();return}
     current.session=session;
     current.opened=true;
     current.canEdit=session.canEdit;
     current.canSave=session.canSave;
+    syncEditorTabs();
     showCopy();
     if(active!==name)return;
     if(viewOnly){await session.show();return}
@@ -504,6 +585,7 @@ async function select(tab){
     alertBox.lastElementChild.dataset.startup=name;
     frame.remove();
     sessions.delete(name);
+    syncEditorTabs();
     if(active===name)notice.textContent="Connection failed · select the tab to retry";
     if(!local&&!sessions.size)form.hidden=false;
   }
@@ -541,7 +623,8 @@ if(local){
     if(!tab){
       tab=document.createElement("button");
       tab.dataset.doc=id;
-      tab.textContent=(fields.get("name")||"Untitled")+" · "+u.port;
+      tab.dataset.filename=fields.get("name")||"Untitled";
+      tab.textContent=tab.dataset.filename+" · "+u.port;
       tab.title=u.origin+" · "+documentId;
       tab.onclick=()=>select(tab);
       tabs.push(tab);
@@ -554,8 +637,9 @@ if(local){
     const link=prompt("Paste the private join URL from besprited_open_browser");
     if(link)addTab(link);
   };
-  leave.onclick=()=>{
-    const entry=sessions.get(active),i=tabs.findIndex(t=>t.dataset.doc===active);
+  leave.onclick=()=>closeFromEditor(active);
+  closeFromEditor=id=>{
+    const entry=sessions.get(id),i=tabs.findIndex(t=>t.dataset.doc===id);
     if(i<0)return;
     if(entry&&!entry.opened){notice.textContent="Wait for connection before closing";return}
     if(entry?.progress?.pending||entry?.offline){
@@ -563,10 +647,12 @@ if(local){
     }
     entry?.session?.close();
     entry?.frame.remove();
-    sessions.delete(active);
-    endpoints.delete(active);
+    sessions.delete(id);
+    endpoints.delete(id);
     tabs.splice(i,1)[0].remove();
+    if(active!==id){syncEditorTabs();return}
     active=undefined;
+    syncEditorTabs();
     if(tabs.length)select(tabs[Math.min(i,tabs.length-1)]);
     else{
       revisions.hidden=copyButton.hidden=true;

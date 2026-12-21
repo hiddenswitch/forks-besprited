@@ -117,6 +117,7 @@ def acquire(options):
             raise ValueError(
                 "Start with BESPRITED_DIR pointing to the web bundle to join a browser"
             )
+        read_only = bool(options.get("frontend") and options.get("readOnly"))
         token = secrets.token_urlsafe(32)
         cfg["principals"] = {
             k: v for k, v in cfg["principals"].items() if v["expires"] > time.time()
@@ -124,7 +125,7 @@ def acquire(options):
         cfg["principals"][digest(token.encode())] = {
             "name": options["actor"],
             "expires": time.time() + 86400,
-            "access": {key: ["read", "edit", "export"]},
+            "access": {key: ["read"] if read_only else ["read", "edit", "export"]},
         }
         write(manifest, cfg)
         if launch:
@@ -158,7 +159,7 @@ def acquire(options):
             else:
                 proc.terminate()
                 raise TimeoutError("Document service startup timed out")
-        return {"origin": origin, "document": key, "token": token}
+        return {"origin": origin, "document": key, "token": token, "readOnly": read_only}
 
 
 if __name__ == "__main__":
