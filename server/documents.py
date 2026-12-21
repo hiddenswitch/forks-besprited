@@ -1048,6 +1048,24 @@ class Document(NativeWorker):
             }
         if r.get("generation") != self.generation:
             raise ValueError("Wrong generation")
+        if action == "history":
+            # Ordinary joins may skip a raster prefix. Replay needs the
+            # original ASE and every operation, including structural undo.
+            if "read" not in rights:
+                raise ValueError("Read denied")
+            end = require_int(r["end"], rev)
+            cursor = require_int(r["cursor"], end)
+            result = {"revision": end, "changes": []}
+            if cursor == 0:
+                result["checkpoint"] = base64.b64encode(self.initial).decode()
+            size = 0
+            for event in self.history[cursor : min(end, cursor + 256)]:
+                commit = self.change(event)
+                result["changes"].append(commit)
+                size += len(commit["body"])
+                if size >= 2 << 20:
+                    break
+            return result
         if action == "receipt":
             row = self.db.execute(
                 "SELECT rev FROM edits WHERE author=? AND op=?", (user, r["op"])

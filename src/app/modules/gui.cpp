@@ -51,6 +51,7 @@
 #ifdef __EMSCRIPTEN__
 #include "app/context_access.h"
 #include "app/document_engine.h"
+#include "app/document_access.h"
 #include "app/document_peer.h"
 #include "app/transaction.h"
 #include "app/ui/editor/drawing_state.h"
@@ -583,6 +584,38 @@ static std::string replicaFile(int slot)
 
 // Only the host can mount numbered in-memory checkpoints. A slot never
 // changes document identity, even when the native tab order changes.
+// The replay slot never belongs to a live endpoint. Its native transactions
+// reference objects in the temporary document and must be released first.
+static constexpr int replaySlot = 512;
+static std::unordered_map<int, DocumentEngine> replicas;
+
+static void applyWorkshopEdit(UIContext* ctx, std::string edit)
+{
+  std::istringstream input(std::move(edit));
+  if (input.peek() == 'S')
+  {
+    auto& replica = replicas.try_emplace(sharedSlot, *ctx).first->second;
+    auto* editor = ctx->activeEditor();
+    int frame = editor ? editor->frame() : -1;
+    replica.structure(input, sharedProject, &frame);
+    if (sharedProject && editor && frame >= 0 && editor->frame() != frame)
+      editor->setFrame(frame);
+    manager->invalidate();
+  }
+  else
+  {
+    auto* viewport = ctx->activeEditor() ? &ctx->activeEditor()->renderEngine() : nullptr;
+    auto result = DocumentEngine(*ctx).paint(readPaintRequest(input), false, viewport);
+    if (!sharedProject)
+      if (auto* editor = ctx->activeEditor())
+      {
+        editor->setFrame(result.frame);
+        if (editor->layer() != result.lastLayer)
+          editor->setLayer(result.lastLayer);
+      }
+  }
+}
+
 static void workspaceCommand(UIContext* ctx, const std::string& command)
 {
   try
@@ -601,16 +634,28 @@ static void workspaceCommand(UIContext* ctx, const std::string& command)
       sharedViewer = command != "full";
       App::instance()->mainWindow()->setMode(sharedViewer ? MainWindow::ViewerMode : MainWindow::NormalMode);
     }
-    else if (command.starts_with("select:"))
+    else if (command.starts_with("replay:") || command.starts_with("select:"))
     {
+      const bool replay = command.starts_with("replay:");
       const int slot = std::stoi(command.substr(7));
-      if (slot < 0 || slot >= 512)
+      if (slot < 0 || (replay ? (!sharedViewer || slot < replaySlot || slot > replaySlot + 1) : slot >= replaySlot))
         throw std::runtime_error("Invalid document slot");
+      auto* previous = ctx->activeEditor();
+      if (!previous)
+        throw std::runtime_error("No editor for workspace switch");
+      const auto zoom = previous->zoom();
+      const auto frame = previous->frame();
+      const int previousSlot = sharedSlot;
+      auto* temporary = previousSlot >= replaySlot ? ctx->activeDocument() : nullptr;
+      if (replay)
+        offsets[slot] = offsets[sharedSlot];
       const auto name = replicaFile(slot);
       app::Document* found = nullptr;
       for (auto* doc : ctx->documents())
         if (doc->filename() == name)
           found = static_cast<app::Document*>(doc);
+      if (replay && found)
+        throw std::runtime_error("Close the previous replay first");
       if (found)
         ctx->setActiveDocument(found);
       else
@@ -625,9 +670,37 @@ static void workspaceCommand(UIContext* ctx, const std::string& command)
       if (!ctx->activeDocument() || ctx->activeDocument()->filename() != name)
         throw std::runtime_error("Could not activate workspace document");
       sharedSlot = slot;
+      if (replay)
+      {
+        auto* editor = ctx->activeEditor();
+        editor->setZoom(zoom);
+        editor->updateEditor();
+        editor->setFrame(std::min(frame, editor->sprite()->totalFrames() - 1));
+      }
+      if (temporary)
+      {
+        DocumentDestroyer destroyer(ctx, temporary, 100);
+        replicas.erase(previousSlot);
+        destroyer.destroyDocument();
+        offsets.erase(previousSlot);
+      }
     }
-    else
+    else if (command != "advance")
       throw std::runtime_error("Unknown workspace command");
+    // Scrubbing skips intermediate presentations. A second temporary slot
+    // keeps the camera on the timeline while rebuilding an earlier position.
+    if (command == "advance" || command.starts_with("replay:"))
+    {
+      if (sharedSlot < replaySlot || !sharedViewer || !ctx->activeDocument() ||
+          ctx->activeDocument()->filename() != replicaFile(sharedSlot))
+        throw std::runtime_error("Expected a replay document");
+      std::ifstream stream("/workshop-replay", std::ios::binary);
+      if (!stream)
+        throw std::runtime_error("Missing replay commands");
+      std::string edit;
+      while (std::getline(stream, edit, '\0'))
+        applyWorkshopEdit(ctx, std::move(edit));
+    }
     if (auto* editor = ctx->activeEditor())
     {
       App::instance()->mainWindow()->getPreviewEditor()->updateUsingEditor(editor);
@@ -670,30 +743,7 @@ static void handleWorkshopEdit(UIContext* ctx, bool capture)
     // the transaction can begin so the bridge can requeue the same event.
     if (ExpandCelCanvas::busy())
       throw std::runtime_error("Document busy");
-    std::istringstream input(std::move(workshopEdit));
-    if (input.peek() == 'S')
-    {
-      static std::unordered_map<int, DocumentEngine> replicas;
-      auto& replica = replicas.try_emplace(sharedSlot, *ctx).first->second;
-      auto* editor = ctx->activeEditor();
-      int frame = editor ? editor->frame() : -1;
-      replica.structure(input, sharedProject, &frame);
-      if (sharedProject && editor && frame >= 0 && editor->frame() != frame)
-        editor->setFrame(frame);
-      manager->invalidate();
-    }
-    else
-    {
-      auto* viewport = ctx->activeEditor() ? &ctx->activeEditor()->renderEngine() : nullptr;
-      auto result = DocumentEngine(*ctx).paint(readPaintRequest(input), false, viewport);
-      if (!sharedProject)
-        if (auto* editor = ctx->activeEditor())
-        {
-          editor->setFrame(result.frame);
-          if (editor->layer() != result.lastLayer)
-            editor->setLayer(result.lastLayer);
-        }
-    }
+    applyWorkshopEdit(ctx, std::move(workshopEdit));
     if (sharedProject)
     {
       manager->flushRedraw();

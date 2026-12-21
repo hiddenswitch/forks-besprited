@@ -1,6 +1,7 @@
 """Exercise real loopback clients against a disposable authority."""
 
 import asyncio
+import base64
 import json
 import secrets
 import shutil
@@ -219,6 +220,24 @@ async def exercise(worker, source, root):
                 status = json.loads(await watcher.recv())
                 assert status["id"] == "state" and status["pending"] == 0
                 assert status["revision"] == 4 and status["head"] == current["head"]
+
+                async def history(cursor, end):
+                    await watcher.send(
+                        json.dumps(
+                            dict(request, action="history", cursor=cursor, end=end)
+                        )
+                    )
+                    return json.loads(await watcher.recv())
+
+                prefix = await history(0, 2)
+                assert base64.b64decode(prefix["checkpoint"]) == Path(source).read_bytes()
+                assert [c["revision"] for c in prefix["changes"]] == [1, 2]
+                suffix = await history(2, 4)
+                assert (
+                    "checkpoint" not in suffix
+                    and suffix["changes"][-1]["chain"] == current["head"]
+                )
+                assert "error" in await history(4, 5)
                 _, restored = await join(3, watchExports=True, headless=True)
                 assert restored["saved"] == restored["revision"] == 4
                 await peers[3][0].send("{")

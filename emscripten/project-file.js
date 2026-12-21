@@ -264,8 +264,17 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     pendingCommit = post;
   }
 
+  // The C++ editor has consumed both files by the time it acknowledges
+  // the operation. Reclaim the temporary MEMFS copies on errors too.
+  const replayFiles = [];
+  function releaseReplayFiles() {
+    while (replayFiles.length) {
+      try { FS.unlink(replayFiles.pop()); } catch {}
+    }
+  }
   let paintDeadline = 0;
   Module.workshopFailed = message => {
+    releaseReplayFiles();
     // A tool loop owns the shared scratch buffers until pointer release.
     // Retry only a pre-transaction refusal, never a failed save or a timeout.
     if (message === 'Document busy' && operation && performance.now() < paintDeadline) {
@@ -288,6 +297,7 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     catch { pendingData = undefined; }
   };
   Module.workshopResult = jsonStr => {
+    releaseReplayFiles();
     if (shared) Module._scheduleImmediatePresent?.();
     if (!operation) return;
     const id = operation;
@@ -468,6 +478,19 @@ if (typeof window !== 'undefined' && window.parent !== window) {
         if (shared && data.action === 'workspace') {
           if (data.chrome === 'full' || data.chrome === 'minimal') {
             dispatch('besprited:workspace:' + data.chrome);
+          } else if (data.replay === true) {
+            if (!Array.isArray(data.batch) || data.batch.length > 64 ||
+                data.batch.some(body => typeof body !== 'string' || !body || body.includes('\0')))
+              throw Error('Invalid replay batch');
+            replayFiles.push('/workshop-replay');
+            FS.writeFile('/workshop-replay', data.batch.join('\0'));
+            if (data.bytes instanceof ArrayBuffer) {
+              needsConvertedCopy(data.bytes);
+              const slot = data.alternate ? 513 : 512;
+              replayFiles.push('/workshop-' + slot + '-tab.aseprite');
+              FS.writeFile('/workshop-' + slot + '-tab.aseprite', new Uint8Array(data.bytes));
+              dispatch('besprited:workspace:replay:' + slot);
+            } else dispatch('besprited:workspace:advance');
           } else if (Number.isInteger(data.slot) && data.slot >= 0 && data.slot < 512) {
             if (data.bytes instanceof ArrayBuffer && data.slot) {
               needsConvertedCopy(data.bytes);
@@ -569,6 +592,17 @@ if (typeof window !== 'undefined' && window.parent !== window) {
   }
 
   window.addEventListener('message', (event) => {
+    // The workspace controller owns playback and its authenticated transport.
+    if (connection && shared && event.origin === location.origin && event.source === parent &&
+        ['besprited:replay-state', 'besprited:replay-error'].includes(event.data?.type)) {
+      parent.postMessage(event.data, location.origin);
+      return;
+    }
+    if (connection && shared && event.origin === location.origin && event.source === parent &&
+        event.data?.type === 'besprited:replay') {
+      parent.postMessage({...event.data, type: 'besprited:replay-request'}, location.origin);
+      return;
+    }
     if (connection || event.origin !== location.origin || event.source !== parent ||
         event.data?.type !== 'besprited:connect' || event.ports.length !== 1) return;
     connection = event.ports[0];

@@ -248,3 +248,19 @@ isolation for untrusted tenants. Limits include 64 KiB of source, 4 Mi
 pixels in the cel snapshot and 1.9 MB of encoded edits. Test with
 `python3 server/test_lua.py /absolute/path/to/besprited-document-server`
 and Aseprite on PATH.
+
+### Native history playback
+
+A client with read access can request `{"action":"history","cursor":0,"end":42}`
+on its joined document socket with the normal generation and request ID.
+The end is inclusive and pinned by the caller. Cursor zero returns the
+original ASE as base64 in `checkpoint` even after a compact join. Each page
+returns `changes` after the cursor, up to 256 records or approximately 2 MiB
+of command bodies. Continue with the last returned revision as the cursor.
+The response revision is the requested end. The workspace verifies the
+checkpoint and chained commits against the head it saw on the live socket.
+
+Reads leave the journal, author undo stacks, saved revision and live
+subscription alone. Treat history as sensitive document content. It can
+include edits that were later undone. The browser mounts a disposable
+native document for playback and applies recorded commands locally.
