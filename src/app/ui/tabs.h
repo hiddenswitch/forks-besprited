@@ -29,6 +29,8 @@ enum class TabIcon
 {
   NONE,
   HOME,
+  FILE,
+  NETWORK,
 };
 
 // Required interface to be implemented by each new tab that is added
@@ -120,6 +122,24 @@ class Tabs : public ui::Widget,
     int x, width;
     int oldX, oldWidth;
     bool modified;
+    bool writable = true;
+    int handle = 0;
+
+#ifdef __EMSCRIPTEN__
+    Tab(int handle, const std::string& label, int flags)
+      : view(nullptr)
+      , text(label)
+      , icon(flags & 4 ? TabIcon::FILE : TabIcon::NETWORK)
+      , x(0)
+      , width(0)
+      , oldX(0)
+      , oldWidth(0)
+      , modified(false)
+      , writable(flags & 2)
+      , handle(handle)
+    {
+    }
+#endif
 
     Tab(TabView* view)
       : view(view)
@@ -163,6 +183,9 @@ public:
   void addTab(TabView* tabView, bool from_drop, int pos = -1);
   void removeTab(TabView* tabView, bool with_animation);
   void updateTabs();
+#ifdef __EMSCRIPTEN__
+  void setHostedTabs(const std::string& rows);
+#endif
 
   // Returns true if the user can select other tab.
   bool canSelectOtherTab() const;
@@ -221,6 +244,14 @@ private:
 
   // List of tabs (pointers to Tab instances).
   TabsList m_list;
+#ifdef __EMSCRIPTEN__
+  // Hosted tabs share the native strip, but sibling documents live in
+  // other WASM instances and must never enter the local workspace.
+  TabsList m_hostTabs;
+  TabPtr m_hostActive;
+  TabPtr m_hostPressed;
+  void selectHostedNeighbor(int delta);
+#endif
 
   // Which tab has the mouse over.
   TabPtr m_hot;

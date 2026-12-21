@@ -22,6 +22,12 @@
 #include "ui/intern.h"
 #include "ui/ui.h"
 
+#ifdef __EMSCRIPTEN__
+#include "app/ui/status_bar.h"
+#include <emscripten.h>
+#include <sstream>
+#endif
+
 #include <algorithm>
 #include <cmath>
 
@@ -150,11 +156,75 @@ void Tabs::removeTab(TabView* tabView, bool with_animation)
   updateTabs();
 }
 
+#ifdef __EMSCRIPTEN__
+void Tabs::setHostedTabs(const std::string& rows)
+{
+  std::istringstream input(rows);
+  int handle, flags;
+  std::string label;
+  TabsList next;
+  TabPtr active;
+  while (input >> handle >> flags && input.get() == ' ' && std::getline(input, label))
+  {
+    next.emplace_back(new Tab(handle, label, flags));
+    if (flags & 1)
+      active = next.back();
+  }
+  if (!active || m_isDragging)
+    return;
+
+  if (hasCapture())
+    releaseMouse();
+  m_hostPressed.reset();
+  m_hot.reset();
+  m_hotCloseButton = m_clickedCloseButton = false;
+  m_hostTabs.swap(next);
+  m_hostActive = active;
+  stopAnimation();
+  updateTabs();
+  invalidate();
+}
+
+void Tabs::selectHostedNeighbor(int delta)
+{
+  const int count = int(m_hostTabs.size());
+  const int index = int(std::find(m_hostTabs.begin(), m_hostTabs.end(), m_hostActive) - m_hostTabs.begin());
+  const auto& next = m_hostTabs[(index + (delta % count) + count) % count];
+  if (next != m_hostActive)
+    MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(0, $0); }, next->handle);
+}
+#endif
+
 void Tabs::updateTabs()
 {
   SkinTheme* theme = static_cast<SkinTheme*>(this->theme());
   double availWidth = bounds().w - m_border * ui::guiscale();
   double defTabWidth = theme->dimensions.tabsWidth();
+#ifdef __EMSCRIPTEN__
+  if (m_hostActive)
+  {
+    int desired = 0;
+    for (const auto& tab : m_hostTabs)
+      desired = std::max(desired, font()->textLength(tab->text));
+    // Center the current document when the strip is too narrow for all
+    // filenames. Wheel and next/previous commands traverse the full list.
+    const int count = int(m_hostTabs.size());
+    const int visible = std::clamp(int(availWidth / (72 * guiscale())), 1, count);
+    const int active = int(std::find(m_hostTabs.begin(), m_hostTabs.end(), m_hostActive) - m_hostTabs.begin());
+    const int start = std::clamp(active - visible / 2, 0, count - visible);
+    const double width =
+        std::min(std::max(defTabWidth, double(desired + 47 * guiscale())), std::max(1.0, availWidth / visible));
+    for (int i = 0; i < count; ++i)
+    {
+      auto& tab = m_hostTabs[i];
+      const int index = std::clamp(i - start, 0, visible);
+      tab->oldX = tab->x = int(index * width);
+      tab->oldWidth = tab->width = i < start || index == visible ? 0 : int((index + 1) * width) - tab->x;
+    }
+    calculateHot();
+    return;
+  }
+#endif
   double tabWidth = defTabWidth;
   if (tabWidth * m_list.size() > availWidth)
   {
@@ -215,6 +285,10 @@ void Tabs::selectTab(TabView* tabView)
 
 void Tabs::selectNextTab()
 {
+#ifdef __EMSCRIPTEN__
+  if (m_hostActive)
+    return selectHostedNeighbor(1);
+#endif
   if (!m_selected)
     return;
 
@@ -236,6 +310,10 @@ void Tabs::selectNextTab()
 
 void Tabs::selectPreviousTab()
 {
+#ifdef __EMSCRIPTEN__
+  if (m_hostActive)
+    return selectHostedNeighbor(-1);
+#endif
   if (!m_selected)
     return;
 
@@ -307,6 +385,58 @@ void Tabs::removeDropViewPreview()
 
 bool Tabs::onProcessMessage(Message* msg)
 {
+#ifdef __EMSCRIPTEN__
+  if (m_hostActive)
+  {
+    switch (msg->type())
+    {
+    case kMouseEnterMessage:
+    case kMouseMoveMessage:
+      calculateHot();
+      return true;
+    case kMouseDownMessage:
+      calculateHot();
+      if (m_hot && !hasCapture())
+      {
+        m_hostPressed = m_hot;
+        m_clickedCloseButton = m_hotCloseButton;
+        captureMouse();
+        invalidate();
+      }
+      return true;
+    case kMouseUpMessage:
+      if (hasCapture())
+      {
+        calculateHot();
+        releaseMouse();
+        const auto* mouse = static_cast<MouseMessage*>(msg);
+        if (m_hot && m_hot == m_hostPressed)
+        {
+          const int handle = m_hot->handle;
+          if (mouse->right())
+            MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(2, $0); }, handle);
+          else if (mouse->middle() || (mouse->left() && m_clickedCloseButton && m_hotCloseButton))
+            MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(1, $0); }, handle);
+          else if (mouse->left() && !m_clickedCloseButton && !m_hotCloseButton)
+            MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(0, $0); }, handle);
+        }
+        m_hostPressed.reset();
+        m_clickedCloseButton = false;
+        invalidate();
+      }
+      return true;
+    case kMouseWheelMessage:
+    {
+      const auto delta = static_cast<MouseMessage*>(msg)->wheelDelta();
+      selectHostedNeighbor(std::clamp(delta.x + delta.y, -1, 1));
+      return true;
+    }
+    case kKeyDownMessage:
+    case kKeyUpMessage:
+      return Widget::onProcessMessage(msg);
+    }
+  }
+#endif
   switch (msg->type())
   {
 
@@ -501,6 +631,16 @@ void Tabs::onPaint(PaintEvent& ev)
   if (!m_docked)
     drawFiller(g, box);
 
+#ifdef __EMSCRIPTEN__
+  if (m_hostActive)
+  {
+    for (const auto& tab : m_hostTabs)
+      if (tab->width > 0)
+        drawTab(g, getTabBounds(tab.get()), tab.get(), 0, tab == m_hot, tab == m_hostActive);
+    return;
+  }
+#endif
+
   // For each tab...
   for (TabPtr& tab : m_list)
   {
@@ -618,6 +758,34 @@ void Tabs::drawTab(Graphics* g, const gfx::Rect& _box, Tab* tab, int dy, bool ho
     {
     case TabIcon::NONE:
       break;
+    case TabIcon::FILE:
+    case TabIcon::NETWORK:
+    {
+      const int scale = guiscale();
+      const int x = box.x + 4 * scale;
+      const int y = box.y + dy + (box.h - 7 * scale) / 2 + scale;
+      auto glyph = [&](int offset, gfx::Color color, const char* pixels)
+      {
+        for (int row = 0; row < 7; ++row)
+          for (int col = 0; col < 8; ++col)
+            if (pixels[row] & (128 >> col))
+              g->fillRect(color, gfx::Rect(x + (offset + col) * scale, y + row * scale, scale, scale));
+      };
+      // A connected pair of nodes or a folded page, then a pencil or lock.
+      const auto ink = selected ? theme->colors.tabActiveText() : theme->colors.tabNormalText();
+      const auto face = selected ? theme->colors.tabActiveFace() : theme->colors.tabNormalFace();
+      const bool dark = gfx::getg(face) < 128;
+      if (icon == TabIcon::NETWORK)
+        glyph(0, ink, "\xE0\xA0\xE0\x40\x47\x7D\x07");
+      else
+        glyph(0, ink, "\x78\x4C\x4E\x42\x42\x42\x7E");
+      if (tab->writable)
+        glyph(10, dark ? gfx::rgba(128, 223, 176) : gfx::rgba(0, 82, 50), "\x06\x0E\x1C\x38\x70\x60\x80");
+      else
+        glyph(10, dark ? gfx::rgba(255, 202, 117) : gfx::rgba(110, 59, 0), "\x3C\x42\x42\xFF\xE7\xE7\xFF");
+      dx = 20 * scale;
+      break;
+    }
     case TabIcon::HOME:
     {
       theme->styles.tabHome()->paint(g, gfx::Rect(box.x, box.y + dy, box.x - dx, box.h), nullptr, state);
@@ -627,7 +795,7 @@ void Tabs::drawTab(Graphics* g, const gfx::Rect& _box, Tab* tab, int dy, bool ho
     }
 
     // Tab with text + clipping the close button
-    if (box.w > 8 * ui::guiscale())
+    if (box.w > dx + 8 * ui::guiscale())
     {
       theme->styles.tabText()->paint(g, gfx::Rect(box.x + dx, box.y + dy, box.w - dx, box.h), tab->text.c_str(), state);
     }
@@ -662,7 +830,7 @@ void Tabs::drawTab(Graphics* g, const gfx::Rect& _box, Tab* tab, int dy, bool ho
       if (m_clickedCloseButton)
         state += skin::Style::clicked();
     }
-    else if (selected)
+    else if (selected || (tab->handle && gfx::getg(theme->colors.tabNormalFace()) < 128))
       state += skin::Style::active();
 
     style->paint(g, closeBox, nullptr, state);
@@ -720,7 +888,12 @@ void Tabs::calculateHot()
   bool hotCloseButton = false;
 
   // For each tab
-  for (TabPtr& tab : m_list)
+#ifdef __EMSCRIPTEN__
+  auto& visibleTabs = m_hostActive ? m_hostTabs : m_list;
+#else
+  auto& visibleTabs = m_list;
+#endif
+  for (TabPtr& tab : visibleTabs)
   {
     if (tab == m_floatingTab)
       continue;
@@ -742,7 +915,14 @@ void Tabs::calculateHot()
     m_hot = hot;
     m_hotCloseButton = hotCloseButton;
 
-    if (m_delegate)
+#ifdef __EMSCRIPTEN__
+    if (m_hostActive && m_hot)
+      StatusBar::instance()->setStatusText(500, "%s · %s · %s", m_hot->text.c_str(),
+                                           m_hot->icon == TabIcon::NETWORK ? "Network" : "Local",
+                                           m_hot->writable ? "Writable" : "Read only");
+    else
+#endif
+        if (m_delegate)
       m_delegate->onMouseOverTab(this, m_hot ? m_hot->view : nullptr);
 
     invalidate();

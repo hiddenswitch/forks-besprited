@@ -206,7 +206,11 @@ std::string DocumentView::getTabText()
 
 TabIcon DocumentView::getTabIcon()
 {
-  return TabIcon::NONE;
+#ifdef __EMSCRIPTEN__
+  if (sharedProject)
+    return TabIcon::NETWORK;
+#endif
+  return TabIcon::FILE;
 }
 
 WorkspaceView* DocumentView::cloneWorkspaceView()

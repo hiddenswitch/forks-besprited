@@ -182,6 +182,47 @@ if (typeof window !== 'undefined' && window.parent !== window) {
     Module._recordBespritedEvent?.('bridge-dispatch', { path });
     Module.canvas.dispatchEvent(new CustomEvent('readFile', {detail:{path}, bubbles:true}));
   };
+  // The editor thread sees numeric handles only. Never reinterpret an opaque
+  // host ID as a file path or recycle a removed tab's handle for a new file.
+  let tabHandles = new Map(), tabIds = new Map(), nextHandle = 1;
+  let tabList, ownHandle, tabsQueued = false;
+  function queueTabs() {
+    if (!shared || openingShared || !tabList || tabsQueued) return;
+    tabsQueued = true;
+    queueMicrotask(() => {
+      tabsQueued = false;
+      dispatch('besprited:tabs:' + tabList);
+    });
+  }
+  window.bespritedSetTabs = (tabs, ownId) => {
+    if (!Array.isArray(tabs) || !tabs.length || tabs.length > 512) return false;
+    const handles = new Map(), ids = new Map(), rows = [];
+    for (const tab of tabs) {
+      if (!tab || typeof tab.id !== 'string' || !tab.id || handles.has(tab.id) ||
+          typeof tab.name !== 'string' || !tab.name || tab.name.length > 1024) return false;
+      const handle = tabHandles.get(tab.id) ?? nextHandle++;
+      handles.set(tab.id, handle);
+      ids.set(handle, tab.id);
+      const flags = (tab.id === ownId ? 1 : 0) | (tab.writable === true ? 2 : 0) | (tab.local === true ? 4 : 0);
+      rows.push(handle + ' ' + flags + ' ' + tab.name.replace(/[\x00-\x1f]/g, ' '));
+    }
+    if (!handles.has(ownId)) return false;
+    tabHandles = handles;
+    tabIds = ids;
+    ownHandle = handles.get(ownId);
+    const list = rows.join('\n');
+    if (tabList !== list) {
+      tabList = list;
+      queueTabs();
+    }
+    return true;
+  };
+  Module.hostTabAction = (code, handle) => {
+    const id = tabIds.get(handle || ownHandle);
+    const action = ['select', 'close', 'menu'][code];
+    if (shared && id && action)
+      parent.postMessage({type: 'besprited-tab', action, id}, location.origin);
+  };
   // Let the worker finish a pan before starting a large paint or replica update.
   // The flip notification can arrive while WASM holds a lock. Only post a task.
   // The timer also releases the edit if the pointer stops moving.
@@ -382,7 +423,10 @@ if (typeof window !== 'undefined' && window.parent !== window) {
       const message = 'Could not open the shared project.';
       if (waiting) Module.workshopFailed(message);
       connection.postMessage({ type: 'open-failed', message });
-    } else if (waiting) dispatch('/tmp/workshop-layers');
+    } else {
+      queueTabs();
+      if (waiting) dispatch('/tmp/workshop-layers');
+    }
   };
 
   function handleHostMessage({ data }) {

@@ -55,6 +55,7 @@
 #include "app/transaction.h"
 #include "app/ui/editor/drawing_state.h"
 #include "app/ui/timeline.h"
+#include "app/ui/workspace_tabs.h"
 #include "app/util/expand_cel_canvas.h"
 #include "doc/blend_internals.h"
 #include "doc/blend_mode.h"
@@ -876,6 +877,12 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
     for (const auto& fn : files)
     {
 #ifdef __EMSCRIPTEN__
+      constexpr std::string_view tabsPrefix = "besprited:tabs:";
+      if (sharedProject && fn.starts_with(tabsPrefix))
+      {
+        App::instance()->mainWindow()->getTabsBar()->setHostedTabs(fn.substr(tabsPrefix.size()));
+        continue;
+      }
       if (sharedProject && fn == "besprited:stroke-rejected")
       {
         // The tool loop dirties only its last segment on release. Earlier

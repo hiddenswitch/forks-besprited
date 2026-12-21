@@ -18,6 +18,10 @@
 #include "app/document.h"
 #include "app/document_peer.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -64,6 +68,11 @@ void Context::executeCommand(Command* command, const Params& params)
   if (sharedProject && activeDocument())
   {
     const auto& id = command->id();
+    if (id == "CloseFile")
+    {
+      MAIN_THREAD_ASYNC_EM_ASM({ Module.hostTabAction(1, 0); });
+      return;
+    }
     if (id == "Undo" || id == "Redo" || id == "SaveFile")
     {
       sendDocumentIntent(id == "Undo"   ? R"({"action":"undo"})"

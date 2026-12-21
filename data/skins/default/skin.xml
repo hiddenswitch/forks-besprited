@@ -82,7 +82,7 @@
     <color id="slider_empty_face" value="#3d3d3d" />
     <color id="slider_full_text" value="#FFFFFF" />
     <color id="slider_full_face" value="#1f1f1f" />
-    <color id="tab_normal_text" value="#000000" />
+    <color id="tab_normal_text" value="#d8d8de" />
     <color id="tab_normal_face" value="#464646" />
     <color id="tab_active_text" value="#FFFFFF" />
     <color id="tab_active_face" value="#1f1f1f" />
