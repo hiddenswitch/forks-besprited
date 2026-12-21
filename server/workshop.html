@@ -386,16 +386,6 @@ function syncEditorTabs(){
     const win=entry.frame.contentWindow;
     if(typeof win?.bespritedSetTabs!=="function")continue;
     win.bespritedSetTabs(files,id);
-    if(entry.boundWindow===win)continue;
-    entry.boundWindow=win;
-    win.addEventListener("pointerdown",()=>toolbar.classList.remove("popup"),true);
-    win.addEventListener("keydown",e=>{
-      if(e.key==="Escape")toolbar.classList.remove("popup");
-      if(e.shiftKey&&e.key==="F10"){
-        e.preventDefault();
-        toggleCommands();
-      }
-    },true);
   }
 }
 function toggleCommands(){
@@ -448,7 +438,21 @@ async function select(tab){
   if(!sessions.has(name)){
     const frame=document.createElement(viewOnly?"img":"iframe");
     frame.title=tab.dataset.filename||tab.textContent;
-    const loaded=new Promise(resolve=>frame.onload=resolve);
+    const loaded=new Promise(resolve=>frame.onload=()=>{
+      if(local&&!viewOnly){
+        const win=frame.contentWindow;
+        win.addEventListener("pointerdown",()=>toolbar.classList.remove("popup"),true);
+        win.addEventListener("keydown",e=>{
+          if(e.key==="Escape")toolbar.classList.remove("popup");
+          if(e.shiftKey&&e.key==="F10"&&toolbar.hasAttribute("native")){
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if(!e.repeat)toggleCommands();
+          }
+        },true);
+      }
+      resolve();
+    });
     if(viewOnly)frame.alt=frame.title;
     else frame.src="besprited.html";
     main.append(frame);
