@@ -27,7 +27,7 @@ function editor(overrides = {}) {
   const window = { parent, addEventListener: (name, fn) => { listeners[name] = fn; } };
   const port = { postMessage: m => events.push(m) };
   const Module = { canvas: { dispatchEvent: e => events.push(e) } };
-  const context = { parent, window, performance, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
+  const context = { parent, window, performance, queueMicrotask, location: { origin }, Module, ArrayBuffer, Uint8Array, Uint8ClampedArray, DataView, setTimeout, clearTimeout,
     requestAnimationFrame: fn => fn(),
     ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
     document: {
@@ -44,7 +44,7 @@ function editor(overrides = {}) {
     FS: { writeFile: (path,data) => files.set(path, data), readFile: path => files.get(path) } };
   vm.runInNewContext(fs.readFileSync(resolve(__dirname, "../../emscripten/project-file.js"), "utf8"), context);
   const attach = (source, senderOrigin) => listeners.message({origin: senderOrigin,source,data:{type:"besprited:connect"},ports:[port]});
-  return { Module, attach, origin, parent, port, events, files, listeners };
+  return { Module, window, attach, origin, parent, port, events, files, listeners };
 }
 
 function frameWithLayerType(layerType) {
@@ -419,4 +419,53 @@ test("Large checkpoints transfer only the pinned range and wait for the host", a
   e.port.onmessage({ data: { type: "saved", id: message.id } });
   assert.equal(await saving, true);
   assert.equal(slot[2], 0);
+});
+
+test("Native tabs wait for the shared document and keep opaque IDs out of the native queue", async () => {
+  const e = editor();
+  const output = [];
+  e.parent.postMessage = (message, origin) => output.push({ ...message, origin });
+  const own = { id: "ws://127.0.0.1:1000/documents#a?b&c", name: "Board.aseprite", writable: true };
+  const peer = { id: "other:\n# % 雲", name: "Draft\n一.aseprite", writable: false };
+  const set = e.window.bespritedSetTabs;
+  assert.equal(set([own, peer], own.id), true);
+  e.Module._enableSharedDocument = () => {};
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007), shared: true } });
+  e.events.length = 0;
+  await Promise.resolve();
+  assert.equal(e.events.length, 0);
+  e.Module.sharedProjectOpened(true);
+  await Promise.resolve();
+  assert.equal(e.events.pop().detail.path, "besprited:tabs:1 3 Board.aseprite\n2 0 Draft 一.aseprite");
+  assert.equal(set([own, own], own.id), false);
+  assert.equal(set([peer], own.id), false);
+  e.Module.hostTabAction(0, 2);
+  e.Module.hostTabAction(2, 2);
+  e.Module.hostTabAction(1, 0);
+  assert.deepEqual(output, [
+    { type: "besprited-tab", action: "select", id: peer.id, origin: e.origin },
+    { type: "besprited-tab", action: "menu", id: peer.id, origin: e.origin },
+    { type: "besprited-tab", action: "close", id: own.id, origin: e.origin },
+  ]);
+  set([own], own.id);
+  set([{ ...peer, writable: true, local: true }, own], own.id);
+  await Promise.resolve();
+  assert.equal(e.events.length, 1);
+  assert.equal(e.events.pop().detail.path, "besprited:tabs:3 6 Draft 一.aseprite\n1 3 Board.aseprite");
+  e.Module.hostTabAction(1, 2);
+  assert.equal(output.length, 3, "late close cannot target a replacement tab");
+});
+
+test("Standalone tab selection stays local", async () => {
+  const e = editor();
+  e.Module.projectFileReady();
+  e.attach(e.parent, e.origin);
+  e.port.onmessage({ data: { type: "open", bytes: frameWith(0x2007) } });
+  e.events.length = 0;
+  e.window.bespritedSetTabs([{ id: "a", name: "File.aseprite", writable: true }], "a");
+  e.Module.hostTabAction(0, 1);
+  await Promise.resolve();
+  assert.equal(e.events.length, 0);
 });
