@@ -99,8 +99,12 @@ async def exercise(worker, source, root):
                 assert all(j["generation"] == generation for _, j in peers)
                 events = [[] for _ in peers]
 
-                async def submit(i, op, base, points):
+                async def submit(i, op, base, points, traced=False):
                     ws = peers[i][0]
+                    carrier = {
+                        "traceparent": f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01",
+                        "baggage": "enduser.id=private-user",
+                    }
                     await ws.send(
                         json.dumps(
                             {
@@ -111,6 +115,7 @@ async def exercise(worker, source, root):
                                 "frame": 0,
                                 "native": True,
                                 "pixels": points,
+                                **({"_otel": carrier} if traced else {}),
                             }
                         )
                     )
@@ -123,13 +128,23 @@ async def exercise(worker, source, root):
 
                 # Each actor edits the same tile from the same initial revision.
                 result = await asyncio.gather(
-                    *(submit(i, "first", 0, [[0, i + 1, 2, 1]]) for i in range(3))
+                    *(
+                        submit(i, "first", 0, [[0, i + 1, 2, 1]], traced=i == 2)
+                        for i in range(3)
+                    )
                 )
                 assert sorted(reply["revision"] for reply in result) == [1, 2, 3]
+                assert "_otel" not in result[0]
+                assert [s["name"] for s in result[2]["_otel"]] == [
+                    "besprited.document.paint",
+                    "besprited.worker.paint",
+                ]
+                assert "private-user" not in json.dumps(result)
                 for i, (ws, _) in enumerate(peers):
                     while len(events[i]) < 3:
                         events[i].append(json.loads(await ws.recv()))
                     assert events[i] == events[0]
+                    assert "_otel" not in json.dumps(events[i])
                     assert [e["revision"] for e in events[i]] == [1, 2, 3]
                 assert (
                     "denied" in (await submit(3, "reader", 3, [[0, 5, 2, 1]]))["error"]

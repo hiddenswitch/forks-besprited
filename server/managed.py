@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from documents import digest, run
+from telemetry import request_trace
 
 
 def blank(width, height):
@@ -159,7 +160,12 @@ def acquire(options):
             else:
                 proc.terminate()
                 raise TimeoutError("Document service startup timed out")
-        return {"origin": origin, "document": key, "token": token, "readOnly": read_only}
+        return {
+            "origin": origin,
+            "document": key,
+            "token": token,
+            "readOnly": read_only,
+        }
 
 
 if __name__ == "__main__":
@@ -167,4 +173,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 4:
         serve(Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
     else:
-        print(json.dumps(acquire(json.load(sys.stdin))))
+        options = json.load(sys.stdin)
+        with request_trace(
+            options, digest(os.fsencode(Path(options["file"]).resolve())), "acquire"
+        ) as finish:
+            print(json.dumps(finish(acquire(options))))

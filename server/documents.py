@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from telemetry import request_trace, worker_trace
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
 
@@ -186,7 +187,8 @@ class NativeWorker:
     async def rpc(self, line):
         self.started_rpc = time.monotonic()
         try:
-            return await self.exchange(line)
+            with worker_trace(line):
+                return await self.exchange(line)
         finally:
             self.started_rpc = None
 
@@ -1099,31 +1101,34 @@ async def run(
             task = asyncio.create_task(sender())
             window = time.monotonic()
             requests = 0
-            async with doc.lock:
-                if not doc.proc or doc.proc.returncode is not None:
-                    await doc.start()
-                queue.put_nowait(
-                    dict(
-                        type="joined",
-                        rights=rights,
-                        watchExports=first.get("watchExports") is True,
-                        **await doc.request(
-                            None,
-                            rights,
-                            {
-                                "action": "join",
-                                "resume": first.get("resume"),
-                                "verified": first.get("verified") is True,
-                                "binary": ws.subprotocol == "besprited.v1",
-                                "headless": ws.subprotocol == "besprited.v1"
-                                and first.get("headless") is True,
-                            },
-                        ),
+            with request_trace(first, name, "join", doc) as finish:
+                async with doc.lock:
+                    if not doc.proc or doc.proc.returncode is not None:
+                        await doc.start()
+                    queue.put_nowait(
+                        finish(
+                            dict(
+                                type="joined",
+                                rights=rights,
+                                watchExports=first.get("watchExports") is True,
+                                **await doc.request(
+                                    None,
+                                    rights,
+                                    {
+                                        "action": "join",
+                                        "resume": first.get("resume"),
+                                        "verified": first.get("verified") is True,
+                                        "binary": ws.subprotocol == "besprited.v1",
+                                        "headless": ws.subprotocol == "besprited.v1"
+                                        and first.get("headless") is True,
+                                    },
+                                ),
+                            )
+                        )
                     )
-                )
-                doc.clients.add(queue)
-                if first.get("watchExports") is True:
-                    doc.export_watchers.add(queue)
+                    doc.clients.add(queue)
+                    if first.get("watchExports") is True:
+                        doc.export_watchers.add(queue)
             async for raw in ws:
                 if time.monotonic() - window >= 1:
                     window = time.monotonic()
@@ -1140,58 +1145,65 @@ async def run(
                     or r.get("action") == "join"
                 ):
                     return
-                if (
-                    r.get("action") == "status"
-                    and doc.proc
-                    and doc.proc.returncode is None
-                    and r.get("generation") == doc.generation
-                ):
-                    # Status can report a busy writer. During recovery the
-                    # partial history is private until replay completes.
-                    if not await authorized():
-                        return
-                    if doc.restored:
-                        queue.put_nowait(
-                            dict(
-                                type="reply",
-                                id=r["id"],
-                                **await doc.request(user, rights, r),
+                with request_trace(r, name, r.get("action"), doc) as finish:
+                    if (
+                        r.get("action") == "status"
+                        and doc.proc
+                        and doc.proc.returncode is None
+                        and r.get("generation") == doc.generation
+                    ):
+                        # Status can report a busy writer. During recovery the
+                        # partial history is private until replay completes.
+                        if not await authorized():
+                            return
+                        if doc.restored:
+                            queue.put_nowait(
+                                finish(
+                                    dict(
+                                        type="reply",
+                                        id=r["id"],
+                                        **await doc.request(user, rights, r),
+                                    )
+                                )
                             )
+                            continue
+                    if r.get("action") in ("save", "render", "inspect"):
+                        try:
+                            result = await doc.query(user, rights, r, authorized)
+                        except (ValueError, KeyError, TypeError) as error:
+                            result = {"error": str(error)}
+                        except (TimeoutError, OSError, sqlite3.Error, RuntimeError):
+                            result = {
+                                "error": "Cannot complete document read or export. Check storage and retry."
+                            }
+                        queue.put_nowait(
+                            finish(dict(type="reply", id=r["id"], **result))
                         )
                         continue
-                if r.get("action") in ("save", "render", "inspect"):
-                    try:
-                        result = await doc.query(user, rights, r, authorized)
-                    except (ValueError, KeyError, TypeError) as error:
-                        result = {"error": str(error)}
-                    except (TimeoutError, OSError, sqlite3.Error, RuntimeError):
-                        result = {
-                            "error": "Cannot complete document read or export. Check storage and retry."
-                        }
-                    queue.put_nowait(dict(type="reply", id=r["id"], **result))
-                    continue
-                async with doc.lock:
-                    if not await authorized():
-                        return
-                    try:
-                        if not doc.proc or doc.proc.returncode is not None:
-                            await doc.start()
-                        result = await doc.request(user, rights, r)
-                    except PixelConflict as error:
-                        result = {
-                            "error": str(error),
-                            "revision": error.revision,
-                            "frame": error.frame,
-                            "conflictRanges": error.ranges,
-                        }
-                        if isinstance(error, UndoConflict):
-                            result["recoveryRevision"] = error.revision
-                    except (ValueError, KeyError, TypeError) as error:
-                        result = {"error": str(error)}
-                    except Exception:
-                        await doc.close()
-                        raise
-                    queue.put_nowait(dict(type="reply", id=r["id"], **result))
+                    async with doc.lock:
+                        if not await authorized():
+                            return
+                        try:
+                            if not doc.proc or doc.proc.returncode is not None:
+                                await doc.start()
+                            result = await doc.request(user, rights, r)
+                        except PixelConflict as error:
+                            result = {
+                                "error": str(error),
+                                "revision": error.revision,
+                                "frame": error.frame,
+                                "conflictRanges": error.ranges,
+                            }
+                            if isinstance(error, UndoConflict):
+                                result["recoveryRevision"] = error.revision
+                        except (ValueError, KeyError, TypeError) as error:
+                            result = {"error": str(error)}
+                        except Exception:
+                            await doc.close()
+                            raise
+                        queue.put_nowait(
+                            finish(dict(type="reply", id=r["id"], **result))
+                        )
         except (ValueError, KeyError, TypeError):
             # A normal close asks established clients to renew. Never loop
             # on an invalid generation, revision or resume digest.

@@ -190,3 +190,17 @@ The matching besprited-mcp CLI automatically runs `managed.py` on open or create
 This Linux launcher serializes startup with a per-path file lock and passes a bound loopback socket to the service. One writer holds the ownership lock until shutdown. The configured service, native worker, authenticated join protocol, journal, conflict handling and exports are reused. The local launcher creates a private manifest with hashed credentials, checks local Host and Origin, and permits connections to other loopback ports for joined tabs. The manually configured service retains its explicit origin list. Never expose a managed local port through a public proxy.
 
 All participants must use one OS account and state root. Only one service may own a path. Keep source files and state together when backing up. After external changes the existing journal may refuse to reopen. Preserve the journal and reconcile before exporting. For an independent new document, use a new filename. The managed service exits after 15 idle minutes without clients by default. The MCP README covers runtime discovery, local tests and the explicit remote mode.
+
+### Per-request tracing
+
+A besprited.v1 join or operation may include an optional `_otel` object with
+W3C `traceparent`, `tracestate` and allowlisted `baggage` strings. The launcher
+accepts the same envelope. Only the requesting peer receives `_otel` timing
+records on the corresponding joined/reply message. The first record is the
+document action and the remaining records are its worker calls (127 maximum).
+MCP reconstructs the parent links, attaches baggage and exports the spans.
+The document service needs no collector connection or extra dependencies.
+
+The envelope is removed before operation hashing. Retransmission with a
+different trace context retains the original receipt. Telemetry is excluded
+from edit history, broadcasts, persistent grants and authorization decisions.
