@@ -242,6 +242,27 @@ int init_module_gui()
   gui_theme = new SkinTheme();
   {
     auto uiScale = Preferences::instance().experimental.uiScale();
+#ifdef __EMSCRIPTEN__
+    // Choose theme pixels once, independently of sprite zoom and display
+    // resolution. The worker's own URL is not the embedding page's URL.
+    if (gui_mode)
+    {
+      // clang-format off
+      const int scaleHint = MAIN_THREAD_EM_ASM_INT({
+        const mode = new URLSearchParams(window.location.search).get('uiScale');
+        if (mode === 'auto') return window.innerWidth < 768 ? 1 : 2;
+        return mode === 'compact' ? 1 : mode === 'normal' ? 2 : 0;
+      });
+      // clang-format on
+      if (scaleHint == 1)
+      {
+        const double dpr = emscripten_get_device_pixel_ratio();
+        uiScale = std::clamp(int(dpr + 0.5), 1, 6);
+      }
+      else if (scaleHint == 2)
+        uiScale = 0; // Use the standard web calculation below, even with a saved preference.
+    }
+#endif
     if (uiScale < 1)
     {
       if (gui_mode)
