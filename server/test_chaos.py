@@ -37,8 +37,8 @@ from websockets.legacy.client import connect
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from documents import Document, digest, run as run_server  # noqa: E402
-from managed import blank  # noqa: E402
+from documents import Document, digest, run as run_server, static_routes  # noqa: E402
+from managed import acquire, blank  # noqa: E402
 
 
 def decode_png_rgba(png_b64):
@@ -553,6 +553,372 @@ def run_managed_flock_stampede(worker):
         print(f"Managed flock stampede (6 concurrent cold opens) serialized cleanly onto {next(iter(origins))}")
 
 
+def _child_worker_pids(worker_bin):
+    me = os.getpid()
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            rparen = stat.rfind(")")
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            if ppid != me:
+                continue
+            cmd = (entry / "cmdline").read_bytes().decode("utf-8", "ignore")
+            if Path(worker_bin).name in cmd:
+                pids.append(int(entry.name))
+        except OSError:
+            continue
+    return pids
+
+
+async def run_sigkill_and_mixed_ops_chaos(worker):
+    """Kill the live C++ worker with SIGKILL mid-storm across paint/lua/import-layer/structure/save."""
+    with tempfile.TemporaryDirectory(prefix="besprited-sigkill-") as tmp:
+        root = Path(tmp)
+        art = root / "crash.aseprite"
+        art.write_bytes(blank(16, 16))
+        state_dir = root / "state"
+        config_path = root / "config.json"
+        port = free_port()
+        origin = f"http://127.0.0.1:{port}"
+        ws_url = f"ws://127.0.0.1:{port}/documents"
+        token = secrets.token_urlsafe(32)
+        cfg = {
+            "documents": {"crash": str(art)},
+            "origins": [origin],
+            "principals": {
+                digest(token.encode()): {
+                    "name": "alice",
+                    "access": {"crash": ["read", "edit", "export", "script"]},
+                }
+            },
+            "idleSeconds": 30,
+        }
+        config_path.write_text(json.dumps(cfg))
+        ready_evt = asyncio.Event()
+        server_task = asyncio.create_task(
+            run_server(cfg, worker, state_dir, port, config_path, ready=ready_evt.set)
+        )
+        await asyncio.wait_for(ready_evt.wait(), 10)
+        acked = []
+        peer = None
+        peer2 = None
+        try:
+            peer = ChaosPeer("alice", token, ws_url, "crash", origin)
+            await peer.connect()
+            # 1. Mixed ops BEFORE SIGKILL: paint, structure (add-layer, flags), lua, import-layer
+            _, r1 = await peer.call(
+                {"action": "paint", "base": peer.revision, "frame": 0, "native": False, "pixels": [[0, 1, 1, pack_rgba(255, 0, 0)]]}
+            )
+            assert "error" not in r1, r1
+            acked.append(("paint", r1["revision"]))
+
+            _, r2 = await peer.call(
+                {"action": "structure", "base": r1["revision"], "expectedRevision": r1["revision"], "kind": "add-layer", "name": "Overlay"}
+            )
+            assert "error" not in r2, r2
+            acked.append(("add-layer", r2["revision"]))
+
+            _, r3 = await peer.call(
+                {"action": "structure", "base": r2["revision"], "expectedRevision": r2["revision"], "kind": "flags", "index": 1, "visible": True, "editable": True}
+            )
+            assert "error" not in r3, r3
+            acked.append(("flags", r3["revision"]))
+
+            _, r4 = await peer.call(
+                {
+                    "action": "lua",
+                    "base": r3["revision"],
+                    "expectedRevision": r3["revision"],
+                    "source": "app.activeSprite.layers[1]:cel(1).image:drawPixel(2, 2, Color(0, 255, 0, 255))",
+                }
+            )
+            assert "error" not in r4, r4
+            acked.append(("lua", r4["revision"]))
+
+            raw_2x2 = bytes([10, 20, 30, 255] * 4)
+            _, r5 = await peer.call(
+                {
+                    "action": "import-layer",
+                    "base": r4["revision"],
+                    "expectedRevision": r4["revision"],
+                    "createLayer": True,
+                    "layerName": "Imported",
+                    "x": 4,
+                    "y": 4,
+                    "width": 2,
+                    "height": 2,
+                    "zrgba": base64.b64encode(zlib.compress(raw_2x2)).decode("ascii"),
+                }
+            )
+            assert "error" not in r5, r5
+            acked.append(("import-layer", r5["revision"]))
+
+            # 2. SIGKILL every live besprited-document-server child!
+            worker_pids = _child_worker_pids(worker)
+            assert worker_pids, "Expected at least one live besprited-document-server child"
+            for pid in worker_pids:
+                os.kill(pid, signal.SIGKILL)
+            await asyncio.sleep(0.15)
+
+            # 3. Reconnect (or continue) and perform post-crash paint + save -> server must respawn worker & replay WAL!
+            await peer.close()
+            peer = None
+            peer2 = ChaosPeer("alice", token, ws_url, "crash", origin)
+            await peer2.connect()
+            assert peer2.revision == r5["revision"], f"Lost revision across SIGKILL: {peer2.revision} != {r5['revision']}"
+
+            _, r6 = await peer2.call(
+                {"action": "paint", "base": peer2.revision, "frame": 0, "native": False, "pixels": [[0, 3, 3, pack_rgba(0, 0, 255)]]}
+            )
+            assert "error" not in r6 and r6["revision"] == r5["revision"] + 1, r6
+
+            _, saved = await peer2.call({"action": "save", "expectedRevision": r6["revision"]})
+            assert "error" not in saved and saved["saved"] == r6["revision"], saved
+
+            _, live = await peer2.call({"action": "render", "frame": 0, "expectedRevision": r6["revision"]})
+            _, _, live_rgba = decode_png_rgba(live["png"])
+            await peer2.close()
+            peer2 = None
+        finally:
+            if peer is not None:
+                await peer.close()
+            if peer2 is not None:
+                await peer2.close()
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+        # Verify cold WAL replay & reopened exported file match live render bit-for-bit
+        cold = Document(worker, art, state_dir / digest(b"crash"))
+        try:
+            await cold.start()
+            assert len(cold.history) == r6["revision"]
+            assert await cold.rpc("render-rgba 0") == live_rgba
+        finally:
+            await cold.shutdown()
+
+        reopened = Document(worker, art, root / "reopen")
+        try:
+            await reopened.start()
+            assert await reopened.rpc("render-rgba 0") == live_rgba
+        finally:
+            await reopened.shutdown()
+        print(f"SIGKILL mid-storm + mixed ops (paint/structure/lua/import-layer/save) recovered cleanly at rev {r6['revision']}")
+
+
+async def run_http_security_and_limits_test(worker):
+    """Exercise documents.py static_routes, Host/Origin checks, rate limits, and idle shutdown."""
+    import urllib.error
+    import urllib.request
+
+    # Invalid origin validation
+    try:
+        static_routes({"origins": ["ftp://bad"], "documents": {}})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for invalid origin")
+
+    with tempfile.TemporaryDirectory(prefix="besprited-http-") as tmp:
+        root = Path(tmp)
+        bundle = root / "bundle"
+        bundle.mkdir()
+        for name in ("besprited.js", "besprited.html", "besprited.data", "besprited.wasm"):
+            (bundle / name).write_bytes(b"ok-" + name.encode())
+        bridge = root / "bridge.js"
+        bridge.write_text("console.log('bridge');")
+        art = root / "sec.aseprite"
+        art.write_bytes(blank(8, 8))
+        state_dir = root / "state"
+        config_path = root / "config.json"
+        port = free_port()
+        origin = f"http://127.0.0.1:{port}"
+        token = secrets.token_urlsafe(32)
+        cfg = {
+            "documents": {"sec": str(art)},
+            "origins": [origin],
+            "principals": {digest(token.encode()): {"name": "alice", "access": {"sec": ["read", "edit"]}}},
+            "bundle": str(bundle),
+            "bridge": str(bridge),
+            "managedLocal": True,
+            "requestsPerSecond": 5,
+            "idleSeconds": 1,
+        }
+        config_path.write_text(json.dumps(cfg))
+        ready_evt = asyncio.Event()
+        server_task = asyncio.create_task(
+            run_server(cfg, worker, state_dir, port, config_path, ready=ready_evt.set)
+        )
+        await asyncio.wait_for(ready_evt.wait(), 10)
+
+        def fetch(path, headers=None):
+            req = urllib.request.Request(f"{origin}{path}", headers=headers or {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as err:
+                return err.code, dict(err.headers), err.read()
+
+        # Valid static routes + COOP/COEP/CSP headers
+        st, hdrs, body = await asyncio.to_thread(fetch, "/local")
+        assert st == 200 and body
+        assert hdrs.get("Cross-Origin-Opener-Policy") == "same-origin"
+        assert hdrs.get("Cross-Origin-Embedder-Policy") == "require-corp"
+        assert "ws://127.0.0.1:*" in hdrs.get("Content-Security-Policy", "")
+
+        st2, _, body2 = await asyncio.to_thread(fetch, "/besprited.html?x=1")
+        assert st2 == 200 and body2 == b"ok-besprited.html"
+
+        # 404 unknown route
+        st404, _, _ = await asyncio.to_thread(fetch, "/nope.txt")
+        assert st404 == 404
+
+        # 403 bad Host header & bad Origin header (managedLocal)
+        st_host, _, _ = await asyncio.to_thread(fetch, "/bridge.js", {"Host": "evil.example:9999"})
+        assert st_host == 403
+        st_orig, _, _ = await asyncio.to_thread(fetch, "/bridge.js", {"Origin": "https://evil.example"})
+        assert st_orig == 403
+
+        # Rate limit (> 5 requests/sec -> 1008 close)
+        ws = await connect(f"ws://127.0.0.1:{port}/documents", origin=origin, subprotocols=["besprited.v1"])
+        hello = await recv_join(ws, "sec", token)
+        gen = hello["generation"]
+        closed_code = None
+        try:
+            for i in range(12):
+                await ws.send(json.dumps({"id": f"rl-{i}", "generation": gen, "action": "status"}))
+            while True:
+                await asyncio.wait_for(ws.recv(), 2)
+        except ConnectionClosed as exc:
+            closed_code = exc.code
+        except TimeoutError:
+            pass
+        finally:
+            await ws.close()
+        assert closed_code == 1008, f"Expected 1008 rate-limit close, got {closed_code}"
+
+        # Idle shutdown: server_task must exit cleanly on its own after idleSeconds=1
+        await asyncio.wait_for(server_task, 6)
+        print("HTTP static routes, Host/Origin guards, rate limiting, and idle shutdown passed")
+
+
+def run_managed_edge_cases(worker):
+    """Cover managed.py validation errors, width/height creation, and readOnly frontend tickets."""
+    with tempfile.TemporaryDirectory(prefix="besprited-managed-edge-") as tmp:
+        root = Path(tmp)
+        old_env = {k: os.environ.get(k) for k in ("BESPRITED_STATE_DIR", "BESPRITED_IDLE_SECONDS")}
+        try:
+            # 1. Bad blank dimensions
+            for bad_dims in ((0, 8), (8, 5000), ("8", 8)):
+                try:
+                    blank(*bad_dims)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ValueError for blank{bad_dims}")
+
+            # 2. Bad suffix & symlink refusal
+            txt = root / "bad.txt"
+            txt.write_text("hi")
+            real = root / "real.aseprite"
+            real.write_bytes(blank(8, 8))
+            sym = root / "link.aseprite"
+            sym.symlink_to(real)
+            for p in (txt, sym):
+                try:
+                    acquire({"file": str(p), "worker": worker, "actor": "a"})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ValueError for {p}")
+
+            # 3. World-writable BESPRITED_STATE_DIR refusal
+            bad_state = root / "bad-state"
+            bad_state.mkdir()
+            os.chmod(bad_state, 0o777)
+            os.environ["BESPRITED_STATE_DIR"] = str(bad_state)
+            try:
+                acquire({"file": str(real), "worker": worker, "actor": "a"})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected ValueError for world-writable state dir")
+
+            # 4. Hardlink refusal
+            good_state = root / "state"
+            good_state.mkdir(mode=0o700)
+            os.environ["BESPRITED_STATE_DIR"] = str(good_state)
+            os.environ["BESPRITED_IDLE_SECONDS"] = "5"
+            hl = root / "hardlink.aseprite"
+            os.link(real, hl)
+            try:
+                acquire({"file": str(hl), "worker": worker, "actor": "a"})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected ValueError for hardlinked file")
+
+            # 5. Create new file via width/height + frontend without bundle error + readOnly ticket + duplicate width error
+            created = root / "fresh.aseprite"
+            bundle = root / "bundle"
+            bundle.mkdir()
+            bridge = root / "bridge.js"
+            bridge.write_text("")
+            res1 = acquire(
+                {
+                    "file": str(created),
+                    "width": 12,
+                    "height": 12,
+                    "worker": worker,
+                    "actor": "creator",
+                    "bundle": str(bundle),
+                    "bridge": str(bridge),
+                    "frontend": True,
+                    "readOnly": True,
+                }
+            )
+            assert created.is_file() and res1["readOnly"] is True
+
+            # Duplicate width/height creation must fail
+            try:
+                acquire({"file": str(created), "width": 12, "height": 12, "worker": worker, "actor": "dup"})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected ValueError for already-managed width/height creation")
+
+            # Missing bundle with frontend=True on a fresh file must fail
+            nobundle = root / "nobundle.aseprite"
+            nobundle.write_bytes(blank(8, 8))
+            try:
+                acquire({"file": str(nobundle), "worker": worker, "actor": "b", "frontend": True})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected ValueError for frontend without bundle")
+        finally:
+            # Clean up any spawned managed daemons under root
+            for pid_dir in Path("/proc").iterdir():
+                if not pid_dir.name.isdigit():
+                    continue
+                try:
+                    cmd = (pid_dir / "cmdline").read_text()
+                    if str(root) in cmd and "managed.py" in cmd:
+                        os.kill(int(pid_dir.name), signal.SIGTERM)
+                except OSError:
+                    pass
+            time.sleep(0.2)
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        print("Managed edge cases (symlink, hardlink, state perms, creation, readOnly, missing bundle) passed")
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", help="Path to besprited-document-server executable")
@@ -562,7 +928,10 @@ async def main():
 
     worker = str(Path(args.worker).resolve())
     await run_chaos_storm(worker, args.seed, args.rounds)
+    await run_sigkill_and_mixed_ops_chaos(worker)
+    await run_http_security_and_limits_test(worker)
     run_managed_flock_stampede(worker)
+    run_managed_edge_cases(worker)
 
 
 if __name__ == "__main__":
