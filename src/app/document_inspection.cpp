@@ -411,6 +411,8 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
           if (!target)
             continue;
           auto& c = robj["rgba"].array();
+          if (!c[0].isNumber() || !c[1].isNumber() || !c[2].isNumber() || !c[3].isNumber())
+            throw std::runtime_error("Invalid recolor RGBA");
           const doc::color_t col =
               doc::rgba(static_cast<int>(c[0]), static_cast<int>(c[1]), static_cast<int>(c[2]), static_cast<int>(c[3]));
           if (target->isFolder())
@@ -447,6 +449,8 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
           }
           if (!obj.contains("rgba"))
             return fallback;
+          if (!obj["rgba"].isArray())
+            throw std::runtime_error("Invalid preview RGBA");
           auto& c = obj["rgba"].array();
           if (c.size() != 4)
             throw std::runtime_error("Invalid preview RGBA");
@@ -472,6 +476,8 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
             if (!pval.isObject())
               throw std::runtime_error("Invalid preview pixel");
             auto& pobj = pval.object();
+            if (!pobj.contains("x") || !pobj.contains("y"))
+              throw std::runtime_error("Invalid preview coordinate or color");
             const int px = integer(pobj["x"], sprite->width());
             const int py = integer(pobj["y"], sprite->height());
             const auto pixel = parseColor(pobj, batchColor);
@@ -490,6 +496,8 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
       if (q.contains("bgRgba") && q["bgRgba"].isArray() && q["bgRgba"].array().size() == 4)
       {
         auto& c = q["bgRgba"].array();
+        if (!c[0].isNumber() || !c[1].isNumber() || !c[2].isNumber() || !c[3].isNumber())
+          throw std::runtime_error("Invalid background RGBA");
         initColor =
             doc::rgba(static_cast<int>(c[0]), static_cast<int>(c[1]), static_cast<int>(c[2]), static_cast<int>(c[3]));
       }
@@ -545,16 +553,20 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
         if (pi > 0)
           os << ",";
         int px = -1, py = -1;
-        if (pts[pi].isArray() && pts[pi].array().size() >= 2)
+        if (pts[pi].isArray() && pts[pi].array().size() >= 2 && pts[pi].array()[0].isNumber() &&
+            pts[pi].array()[1].isNumber())
         {
           px = static_cast<int>(pts[pi].array()[0]);
           py = static_cast<int>(pts[pi].array()[1]);
         }
-        else if (pts[pi].isObject())
+        else if (pts[pi].isObject() && pts[pi].object().contains("x") && pts[pi].object().contains("y") &&
+                 pts[pi].object()["x"].isNumber() && pts[pi].object()["y"].isNumber())
         {
           px = static_cast<int>(pts[pi].object()["x"]);
           py = static_cast<int>(pts[pi].object()["y"]);
         }
+        else
+          throw std::runtime_error("Invalid probe point.");
         if (px < 0 || py < 0 || px >= sprW || py >= sprH)
           throw std::runtime_error("Probe point outside sprite bounds.");
 
@@ -988,8 +1000,25 @@ std::pair<std::string, std::vector<uint8_t>> DocumentEngine::inspect(const doc::
     {
       const std::string snapName =
           (q.contains("name") && q["name"].isString() && !q["name"].string().empty()) ? q["name"].string() : "default";
-      if (g_workshopSnapshots.size() >= 8 && g_workshopSnapshots.find(scope + snapName) == g_workshopSnapshots.end())
-        g_workshopSnapshots.erase(g_workshopSnapshots.begin());
+      const std::string fullKey = scope + snapName;
+      if (g_workshopSnapshots.find(fullKey) == g_workshopSnapshots.end())
+      {
+        size_t scopeCount = 0;
+        auto oldestInScope = g_workshopSnapshots.end();
+        for (auto it = g_workshopSnapshots.begin(); it != g_workshopSnapshots.end(); ++it)
+        {
+          if (it->first.rfind(scope, 0) == 0)
+          {
+            if (oldestInScope == g_workshopSnapshots.end())
+              oldestInScope = it;
+            ++scopeCount;
+          }
+        }
+        if (scopeCount >= 8 && oldestInScope != g_workshopSnapshots.end())
+          g_workshopSnapshots.erase(oldestInScope);
+        else if (g_workshopSnapshots.size() >= 64)
+          g_workshopSnapshots.erase(g_workshopSnapshots.begin());
+      }
 
       WorkshopDocumentSnapshot snap;
       snap.width = sprW;

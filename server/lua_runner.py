@@ -2,10 +2,30 @@
 
 import ctypes as c
 import json
+import os
 import re
 import resource
 import sys
 from pathlib import Path
+
+
+def load_lua_lib():
+    candidates = [
+        os.environ.get("BESPRITED_LUA_LIB"),
+        "liblua5.4.so.0",
+        "liblua-5.4.so",
+        "liblua5.4.so",
+        "liblua.5.4.dylib",
+    ]
+    last_error = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            return c.CDLL(candidate)
+        except OSError as exc:
+            last_error = exc
+    raise OSError(f"Unable to load Lua 5.4 shared library: {last_error}")
 
 
 def literal(obj):
@@ -27,7 +47,7 @@ def literal(obj):
 
 
 def run(data):
-    lua = c.CDLL("liblua5.4.so.0")
+    lua = load_lua_lib()
     ptr = c.c_void_p
 
     def function(name, result, *args):

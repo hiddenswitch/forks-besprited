@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import os
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,7 @@ async def test():
             assert not d.history
             v = await call(
                 source="""local s=app.activeSprite
-assert(os==nil and io==nil and require==nil and debug==nil)
+assert(os==nil and io==nil and require==nil and debug==nil and ("").dump==nil)
 print(_VERSION, s.width, s.height, app.params.hello)
 app.activeImage:drawPixel(3,4, Color{r=200,g=1,b=2})
 local g=s:newGroup();g.name="My Group"
@@ -88,7 +89,7 @@ assert(app.activeImage:getPixel(0,0)==app.pixelColor.rgba(200,1,2) or app.active
             await asyncio.to_thread(
                 subprocess.run,
                 [
-                    "aseprite",
+                    os.environ.get("ASEPRITE", "aseprite"),
                     "-b",
                     "--script-param",
                     f"dest={path}",
@@ -115,8 +116,47 @@ app.activeImage:drawPixel(0,0,7)"""
 assert(s.palettes[1]:getColor(7).red==10 and s.palettes[1]:getColor(7).alpha==85)
 assert(s.transparentColor==42 and app.activeImage:getPixel(0,0)==7)"""
             )
+            await d.close()
+            # Linked cels must be rejected by Lua script cel writes instead of silently mutating sibling frames.
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    os.environ.get("ASEPRITE", "aseprite"),
+                    "-b",
+                    "--script-param",
+                    f"dest={path}",
+                    "--script",
+                    Path(__file__).with_name("linked.lua"),
+                ],
+                timeout=10,
+                check=True,
+            )
+            d = Document(sys.argv[1], path, Path(tmp) / "linked-check")
+            await d.start()
+            try:
+                await call(source="app.activeImage:drawPixel(0,0,app.pixelColor.rgba(1,2,3,255))")
+            except ValueError as e:
+                assert "unlink" in str(e).lower(), str(e)
+            else:
+                raise AssertionError("Expected linked cel Lua write to be rejected")
+            # Malformed inspect payloads must return structured errors without crashing the worker.
+            async def allow():
+                return True
+
+            for bad_query in (
+                {"mode": "composite", "patchBatches": [{"layer": 0, "rgba": "not-an-array", "pixels": [{"x": 0, "y": 0}]}]},
+                {"mode": "composite", "bgRgba": ["bad", 0, 0, 255]},
+                {"mode": "probe-points", "points": [{"x": "nope"}]},
+            ):
+                try:
+                    await d.query("u", ("read",), {"id": "bad-inspect", "generation": d.generation, "action": "inspect", "query": bad_query}, allow)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected malformed inspect query to fail: {bad_query}")
         finally:
             await d.close()
 
 
-asyncio.run(test())
+if __name__ == "__main__":
+    asyncio.run(test())

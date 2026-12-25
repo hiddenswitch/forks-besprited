@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import os
 import subprocess
 import sys
 import tempfile
@@ -102,7 +103,7 @@ assert(c.image:getPixel(1,0)==app.pixelColor.rgba(9,99,88,255))""",
             await asyncio.to_thread(
                 subprocess.run,
                 [
-                    "aseprite",
+                    os.environ.get("ASEPRITE", "aseprite"),
                     "-b",
                     "--script-param",
                     f"dest={path}",
@@ -140,4 +141,5 @@ assert(c.image:getPixel(1,0)==app.pixelColor.rgba(9,99,88,255))""",
             await d.close()
 
 
-asyncio.run(test())
+if __name__ == "__main__":
+    asyncio.run(test())

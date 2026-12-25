@@ -28,10 +28,10 @@ try {
 const { PNG } = require("pngjs");
 
 const webDir = path.resolve(
-  process.argv[2] || path.resolve(__dirname, "../../../.build-cache/build/web/bin")
+  process.argv[2] || process.env.BESPRITED_DIR || path.resolve(__dirname, "../../build/web/bin")
 );
 const screenshotOutDir = process.env.SCREENSHOT_DIR || "";
-const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
+const aseprite = process.env.ASEPRITE || "aseprite";
 const chromeExecutable =
   process.env.CHROMIUM || (fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined);
 

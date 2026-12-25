@@ -30,7 +30,7 @@ const { chromium } = require("playwright-core");
 const { PNG } = require("pngjs");
 
 const webDir = path.resolve(
-  process.argv[2] || "/home/administrator/.cache/besprited/v1.26.12-spellsource.4"
+  process.argv[2] || process.env.BESPRITED_DIR || path.resolve(__dirname, "../../build/web/bin")
 );
 const outDir = path.resolve(
   process.argv[3] || path.resolve(__dirname, "../../../bench-artifacts/before")
@@ -46,7 +46,7 @@ if (extended) {
     "Extended pans require PAN_5K=1 PAN_120HZ=1 PAN_SUSTAINED=1");
 }
 const perfOnly = process.argv.includes("--perf-only");
-const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
+const aseprite = process.env.ASEPRITE || "aseprite";
 const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
 
 function generateLayered1280x720Fixture(tmpDir) {

@@ -623,7 +623,9 @@ bool Timeline::onProcessMessage(Message* msg)
         }
         else
           sendDocumentIntent(R"({"action":"unsupported"})");
+        cleanClk();
         m_state = STATE_STANDBY;
+        releaseMouse();
         invalidate();
         return true;
       }

@@ -25,6 +25,7 @@ _ACTIONS = frozenset(
         "inspect",
         "render",
         "save",
+        "history",
         "acquire",
     ]
 )

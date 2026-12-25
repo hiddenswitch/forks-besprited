@@ -285,6 +285,8 @@ class Document(NativeWorker):
             raise ValueError("Journal belongs to another document")
         self.first_structure = None
         self.raster_checkpoint = None
+        self.restored = False
+        self.history = []
         self.recover_export()
         super().__init__(worker, state, self.initial)
         self.reader = NativeWorker(worker, state / "reader", self.initial)
@@ -374,7 +376,7 @@ class Document(NativeWorker):
             if (
                 not isinstance(name, str)
                 or len(name.encode()) > 255
-                or any(ord(c) < 32 for c in name)
+                or any(ord(c) < 32 or ord(c) == 127 for c in name)
             ):
                 raise ValueError("Invalid name")
             command = f"S1 {original} {op} {index('index')} {index('parent')} {index('after')} {flag('visible')} {flag('editable')} {flag('collapsed')} {name}"
@@ -1479,14 +1481,17 @@ async def run(
                         if not await authorized():
                             return
                         if doc.restored:
-                            queue.put_nowait(
-                                finish(
-                                    dict(
-                                        type="reply",
-                                        id=r["id"],
-                                        **await doc.request(user, rights, r),
+                            await asyncio.wait_for(
+                                queue.put(
+                                    finish(
+                                        dict(
+                                            type="reply",
+                                            id=r["id"],
+                                            **await doc.request(user, rights, r),
+                                        )
                                     )
-                                )
+                                ),
+                                5,
                             )
                             continue
                     if r.get("action") in ("save", "render", "inspect"):
@@ -1498,8 +1503,9 @@ async def run(
                             result = {
                                 "error": "Cannot complete document read or export. Check storage and retry."
                             }
-                        queue.put_nowait(
-                            finish(dict(type="reply", id=r["id"], **result))
+                        await asyncio.wait_for(
+                            queue.put(finish(dict(type="reply", id=r["id"], **result))),
+                            5,
                         )
                         continue
                     async with doc.lock:
@@ -1523,9 +1529,10 @@ async def run(
                         except Exception:
                             await doc.close()
                             raise
-                        queue.put_nowait(
-                            finish(dict(type="reply", id=r["id"], **result))
-                        )
+                    await asyncio.wait_for(
+                        queue.put(finish(dict(type="reply", id=r["id"], **result))),
+                        5,
+                    )
         except (ValueError, KeyError, TypeError):
             # A normal close asks established clients to renew. Never loop
             # on an invalid generation, revision or resume digest.

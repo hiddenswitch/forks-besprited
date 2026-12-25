@@ -15,10 +15,9 @@ const { chromium } = require("playwright-core");
 const { PNG } = require("pngjs");
 
 const webDir = path.resolve(
-  process.argv[2] ||
-    path.resolve(__dirname, "../../../spellsource/spellsource-web/public/static/besprited")
+  process.argv[2] || process.env.BESPRITED_DIR || path.resolve(__dirname, "../../build/web/bin")
 );
-const aseprite = process.env.ASEPRITE || "/home/administrator/.local/bin/aseprite";
+const aseprite = process.env.ASEPRITE || "aseprite";
 const chromeExecutable = process.env.CHROMIUM || "/usr/bin/google-chrome";
 
 const BG = [24, 34, 62, 255];

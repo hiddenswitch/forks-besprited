@@ -291,6 +291,7 @@ for key,lib in pairs{math=math,string=string,table=table,utf8=utf8} do
   env[key]={}
   for k,v in pairs(lib) do if k~="dump" then env[key][k]=v end end
 end
+string.dump=nil
 local chunk,err=load(source,"@workshop","t",env)
 if not chunk then error(err,0) end
 chunk()

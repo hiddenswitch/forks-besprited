@@ -241,6 +241,8 @@ int app_main(int argc, char** argv)
         std::string scope;
         in >> scope;
         const auto [data, bytes] = engine.inspect(sprite, nullptr, 0, in, scope);
+        if (bytes.size() > 30u * 1024u * 1024u)
+          throw std::runtime_error("Inspect response exceeds 30 MiB binary limit");
         constexpr char hex[] = "0123456789abcdef";
         out << R"({"data":)" << data << R"(,"bytes":")";
         for (const auto byte : bytes)
@@ -255,6 +257,8 @@ int app_main(int argc, char** argv)
         const auto size = int64_t(sprite->width()) * sprite->height() * 4;
         if (op == "render-rgba" && size > 64 * 1024 * 1024)
           throw std::runtime_error("Render exceeds 64 MiB");
+        if (op == "render" && size > 30 * 1024 * 1024)
+          throw std::runtime_error("Hex render exceeds 30 MiB; use render-rgba");
         std::unique_ptr<doc::Image> image(doc::Image::create(doc::IMAGE_RGB, sprite->width(), sprite->height()));
         image->clear(0);
         render::Render().renderSprite(image.get(), sprite, frame, gfx::Clip(sprite->bounds()), render::Zoom(1, 1));

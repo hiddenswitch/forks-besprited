@@ -337,7 +337,8 @@ static void applyScript(doc::Sprite* sprite, DocumentApi& api, Transaction& tx, 
     for (size_t i = 0; i < hex.size(); i += 2)
     {
       unsigned byte = 0;
-      if (std::from_chars(hex.data() + i, hex.data() + i + 2, byte, 16).ptr != hex.data() + i + 2 || byte < 32)
+      if (std::from_chars(hex.data() + i, hex.data() + i + 2, byte, 16).ptr != hex.data() + i + 2 || byte < 32 ||
+          byte == 127)
         throw std::runtime_error("Invalid script name");
       text.push_back(char(byte));
     }
@@ -573,6 +574,8 @@ static void applyScript(doc::Sprite* sprite, DocumentApi& api, Transaction& tx, 
       }
       if (auto cel = target->cel(f))
       {
+        if (cel->links())
+          throw std::runtime_error("Unlink the target cel before editing via script");
         api.replaceImage(sprite, cel->imageRef(), image);
         api.setCelPosition(sprite, cel, x, y);
         api.setCelOpacity(sprite, cel, opacity);
