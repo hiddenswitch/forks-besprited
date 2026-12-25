@@ -578,7 +578,12 @@ static void applyScript(doc::Sprite* sprite, DocumentApi& api, Transaction& tx, 
           throw std::runtime_error("Unlink the target cel before editing via script");
         api.replaceImage(sprite, cel->imageRef(), image);
         api.setCelPosition(sprite, cel, x, y);
-        api.setCelOpacity(sprite, cel, opacity);
+        if (cel->opacity() != opacity)
+        {
+          if (!sprite->supportAlpha())
+            throw std::runtime_error("Cannot change cel opacity on a sprite without alpha");
+          api.setCelOpacity(sprite, cel, opacity);
+        }
       }
       else
       {

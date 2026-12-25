@@ -47,8 +47,18 @@ option(WITH_QT_THUMBNAILER          "Enable kde5/qt5 thumnailer" off)
 
 option(ENABLE_MEMLEAK     "Enable memory-leaks detector (only for developers)" off)
 option(ENABLE_TESTS       "Enable the unit tests" off)
+option(ENABLE_COVERAGE    "Enable GCC/Clang code coverage instrumentation" off)
 option(FULLSCREEN_PLATFORM "Enable fullscreen by default" off)
 option(ENABLE_PACKAGING   "Configure CPack for .deb/.rpm package generation" off)
+
+if(ENABLE_COVERAGE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(--coverage -O0 -g)
+    add_link_options(--coverage)
+  else()
+    message(WARNING "ENABLE_COVERAGE is only supported for GCC and Clang")
+  endif()
+endif()
 
 ######################################################################
 # Profile build type

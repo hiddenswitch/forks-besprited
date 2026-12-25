@@ -292,6 +292,14 @@ class Document(NativeWorker):
         self.reader = NativeWorker(worker, state / "reader", self.initial)
         self.read_lock = asyncio.Lock()
 
+    async def shutdown(self):
+        await self.reader.close()
+        await self.close()
+        with suppress(Exception):
+            self.db.close()
+        with suppress(Exception):
+            self.guard.close()
+
     def recover_export(self, published=None):
         if published is None:
             data = self.path.read_bytes()
@@ -573,7 +581,7 @@ class Document(NativeWorker):
             if tmp is not None:
                 Path(tmp.name).unlink(missing_ok=True)
 
-    async def discard(self, user, r, key):
+    async def discard(self, user, r, key, authorized=None):
         """Compensate only this author's unsaved strokes, as one journal transaction."""
         rev = len(self.history)
         if self.read_lock.locked():
@@ -639,6 +647,8 @@ class Document(NativeWorker):
                 }
                 inverse["before"] = await self.apply(inverse)
                 changes.append(inverse)
+            if authorized and not await authorized():
+                raise ValueError("Access revoked")
             with self.db:
                 self.db.executemany(
                     "INSERT INTO edits VALUES(?,?,?,?,?)",
@@ -1186,7 +1196,7 @@ class Document(NativeWorker):
                 raise ValueError("Operation ID reused")
             return {"revision": row[0], "duplicate": True}
         if action == "discard":
-            return await self.discard(user, r, key)
+            return await self.discard(user, r, key, authorized)
         result = {}
         if action == "import-layer":
             event, result = await self.import_layer(user, r, authorized)
@@ -1202,8 +1212,8 @@ class Document(NativeWorker):
                 result["after"] = base64.b64encode(
                     await self.rpc(f"render-rgba {result['frame']}")
                 ).decode()
-                if authorized and not await authorized():
-                    raise ValueError("Access revoked")
+            if authorized and not await authorized():
+                raise ValueError("Access revoked")
             with self.db:
                 self.db.execute(
                     "INSERT INTO edits VALUES(?,?,?,?,?)",
@@ -1308,7 +1318,7 @@ class Access:
         if self.path:
             try:
                 info = self.path.stat()
-                stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+                stamp = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
                 if stamp != self.stamp:
                     new = json.loads(self.path.read_text())
                     if new["documents"] != self.config["documents"] or not isinstance(
@@ -1577,8 +1587,7 @@ async def run(
             task.cancel()
         await asyncio.gather(*probes, return_exceptions=True)
         for doc in docs.values():
-            await doc.reader.close()
-            await doc.close()
+            await doc.shutdown()
 
 
 if __name__ == "__main__":
